@@ -6,7 +6,7 @@ import path from "node:path";
 import test from "node:test";
 
 test("installer rejects a blocking regular CLI file before mutating AGY", (t) => {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), "cc-v20-install-preflight-"));
+  const home = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "cc-v20-install-preflight-")));
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
   const binDir = path.join(home, ".local", "bin");
   fs.mkdirSync(binDir, { recursive: true });
@@ -16,7 +16,7 @@ test("installer rejects a blocking regular CLI file before mutating AGY", (t) =>
 
   const env = { ...process.env, HOME: home, PATH: `${binDir}:${process.env.PATH ?? ""}` };
   for (const extra of [[], ["--mcp-only"]]) {
-    const res = spawnSync(process.execPath, ["scripts/install-agy.mjs", ...extra], { env, encoding: "utf8", timeout: 5000 });
+    const res = spawnSync(process.execPath, [path.resolve(import.meta.dirname, "../..", "scripts/install-agy.mjs"), ...extra], { env, encoding: "utf8", timeout: 5000 });
     assert.notEqual(res.status, 0);
     assert.match(res.stderr, /Refusing to overwrite an existing non-symlink/);
     assert.equal(fs.existsSync(marker), false, `agy must not be called before symlink preflight (${extra.join(" ") || "plugin"})`);
@@ -24,7 +24,7 @@ test("installer rejects a blocking regular CLI file before mutating AGY", (t) =>
 });
 
 test("installer serializes explicit --permission-mode inherit to override ambient env", (t) => {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), "cc-v20-install-inherit-"));
+  const home = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "cc-v20-install-inherit-")));
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
   const binDir = path.join(home, ".local", "bin");
   const captured = path.join(home, "captured-mcp.json");
@@ -41,7 +41,7 @@ test("installer serializes explicit --permission-mode inherit to override ambien
     PATH: `${binDir}:${process.env.PATH ?? ""}`,
     COMMANDCODEX_PERMISSION_MODE: "workspace-write",
   };
-  const res = spawnSync(process.execPath, ["scripts/install-agy.mjs", "--permission-mode", "inherit"], {
+  const res = spawnSync(process.execPath, [path.resolve(import.meta.dirname, "../..", "scripts/install-agy.mjs"), "--permission-mode", "inherit"], {
     env,
     encoding: "utf8",
     timeout: 5000,

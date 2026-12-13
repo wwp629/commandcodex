@@ -7,7 +7,7 @@ import test from "node:test";
 import { shellQuote } from "../src/drivers/shell-quote.js";
 
 function hook(name: string, input: unknown, env: Record<string, string> = {}) {
-  const result = spawnSync(process.execPath, [path.resolve("plugin/hooks", name)], {
+  const result = spawnSync(process.execPath, [path.resolve(import.meta.dirname, "../..", "plugin/hooks", name)], {
     input: typeof input === "string" ? input : JSON.stringify(input), encoding: "utf8", timeout: 3000,
     env: { ...process.env, COMMANDCODEX_BINDINGS_FILE: "", COMMANDCODEX_HOME: "", COMMANDCODEX_RUNS_DIR: "", ...env },
   });
@@ -36,7 +36,7 @@ test("PreToolUse preserves string arguments, scopes exact server names, and pres
 });
 
 test("SessionStart restores the pairing through the exact injectSteps contract without modifying state", (t) => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cc-session-hook-"));
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "cc-session-hook-")));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const file = path.join(dir, "bindings.json");
   const binding = { conversation_id: "pair", worker: "codex", session_id: "session-42", cwd: "/repo with spaces",
@@ -64,13 +64,13 @@ test("SessionStart restores the pairing through the exact injectSteps contract w
   for (const input of ["{malformed", {}, { conversationId: "pair" }]) {
     assert.deepEqual(hook("session-start.mjs", input, { COMMANDCODEX_HOME: dir }), {});
   }
-  const manifest = JSON.parse(fs.readFileSync(path.resolve("plugin/hooks.json"), "utf8"))["commandcodex-conversation-bind"];
+  const manifest = JSON.parse(fs.readFileSync(path.resolve(import.meta.dirname, "../..", "plugin/hooks.json"), "utf8"))["commandcodex-conversation-bind"];
   assert.ok(manifest.PreToolUse.length);
   assert.deepEqual(manifest.SessionStart, [{ type: "command", command: "node ./hooks/session-start.mjs", timeout: 5 }]);
 });
 
 test("SessionStart offers one usable wait action for running jobs and the reply path for completed jobs", (t) => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cc-session-live-"));
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "cc-session-live-")));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const waitDir = path.join(dir, "wait dir");
   const bindingsPath = path.join(dir, "bindings.json");

@@ -7,7 +7,7 @@ import { RunStore, aggregateConversationUsage } from "../src/store/run-store.js"
 import type { JobMeta } from "../src/types.js";
 
 function createStore(t: TestContext, maxLogBytes = 4096): { store: RunStore; jobId: string } {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cc-store-"));
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "cc-store-")));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const store = new RunStore(dir, maxLogBytes);
   const jobId = "test-job";

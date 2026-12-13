@@ -139,7 +139,7 @@ function completingDriver(overrides: Partial<WorkerDriver> = {}): WorkerDriver {
 }
 
 test("JobManager 1:1 paired lifecycle persists across turns, restarts (agy -c), new_session, and worker_session", async (t) => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "cc-jm-paired-"));
+  const tmpDir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "cc-jm-paired-")));
   t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
   const { manager, store, bindingStore, registry, repoDir, config } = setupManager(tmpDir);
 
@@ -224,7 +224,7 @@ test("JobManager 1:1 paired lifecycle persists across turns, restarts (agy -c), 
 });
 
 test("JobManager injects Workspace sync note only when git fingerprint drifts between paired turns", async (t) => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "cc-jm-drift-"));
+  const tmpDir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "cc-jm-drift-")));
   t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
   const { manager, repoDir } = setupManager(tmpDir);
 
@@ -261,7 +261,7 @@ test("JobManager injects Workspace sync note only when git fingerprint drifts be
 });
 
 test("JobManager worker_review reuses paired session by default and isolates fresh_session=true", async (t) => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "cc-jm-review-"));
+  const tmpDir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "cc-jm-review-")));
   t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
   const { manager, bindingStore, repoDir } = setupManager(tmpDir);
 
@@ -293,7 +293,7 @@ test("JobManager worker_review reuses paired session by default and isolates fre
 });
 
 test("JobManager rejects unsupported read-only and resume capabilities cleanly", async (t) => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cc-jm-capabilities-"));
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "cc-jm-capabilities-")));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const driver = completingDriver({ capabilities: { resume: false, readOnly: false } });
   const start = t.mock.method(driver, "start");
@@ -317,7 +317,7 @@ test("JobManager rejects unsupported read-only and resume capabilities cleanly",
 });
 
 test("JobManager delegates inherited review argument sanitization to the selected driver", async (t) => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cc-jm-sanitizer-"));
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "cc-jm-sanitizer-")));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const requests: WorkerRunRequest[] = [];
   const base = completingDriver();
@@ -338,7 +338,7 @@ test("JobManager delegates inherited review argument sanitization to the selecte
 });
 
 test("JobManager restores takeover commands through the registry and tolerates unavailable drivers", async (t) => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cc-jm-takeover-"));
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "cc-jm-takeover-")));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const { manager, store, bindingStore, registry, config } = setupCustomManager(dir, completingDriver());
   const initial = await manager.send({ cwd: dir, message: "create stored session" });
@@ -358,7 +358,7 @@ test("JobManager restores takeover commands through the registry and tolerates u
 
 for (const stream of ["events", "stderr"] as const) {
   test(`JobManager persists and surfaces ${stream} truncation once while continuing to parse output`, async (t) => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), `cc-jm-cap-${stream}-`));
+    const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), `cc-jm-cap-${stream}-`)));
     t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
     let callbacks!: DriverCallbacks;
     const driver = completingDriver({
@@ -408,7 +408,7 @@ for (const stream of ["events", "stderr"] as const) {
 }
 
 test("JobManager enforces serial execution, Auto-Async wait, and cancel", async (t) => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "cc-jm-async-"));
+  const tmpDir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "cc-jm-async-")));
   t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
   const { manager, repoDir } = setupManager(tmpDir);
 
@@ -448,7 +448,7 @@ test("JobManager enforces serial execution, Auto-Async wait, and cancel", async 
 });
 
 test("JobManager handles finalization I/O errors and synchronous spawn rollback without lock leaks", async (t) => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "cc-jm-err-"));
+  const tmpDir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "cc-jm-err-")));
   t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
   const { manager, store, repoDir } = setupManager(tmpDir);
 
@@ -487,7 +487,7 @@ test("JobManager handles finalization I/O errors and synchronous spawn rollback 
 });
 
 test("JobManager shutdown escalates to SIGKILL for SIGTERM-ignoring workers and cancel->shutdown orphans", async (t) => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "cc-jm-shutdown-"));
+  const tmpDir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "cc-jm-shutdown-")));
   t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
   const { manager, repoDir } = setupManager(tmpDir);
 

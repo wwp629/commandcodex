@@ -17,7 +17,7 @@ const deadPid = 2147483647;
 const stamp = "2026-01-01T00:00:00.000Z";
 
 function fixture(t: TestContext) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cc-wave-a-"));
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "cc-wave-a-")));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const waitDir = path.join(dir, "wait ' dir");
   const config = loadConfig({ COMMANDCODEX_HOME: dir, COMMANDCODEX_WAIT_DIR: waitDir });
@@ -267,7 +267,7 @@ test("watch and takeover use terminal bridge evidence, dead PIDs and cross-names
   const job = meta(id, { status: "running", owner_pid: deadPid, pid: deadPid });
   store.createRun(job, "test");
   const record = path.join(waitDir, "jobs", id + ".json");
-  const cli = (...args: string[]) => spawnSync(process.execPath, [path.resolve("dist/index.js"), ...args], {
+  const cli = (...args: string[]) => spawnSync(process.execPath, [path.resolve(import.meta.dirname, "../..", "dist/index.js"), ...args], {
     encoding: "utf8", timeout: 5000, env: { ...process.env, COMMANDCODEX_HOME: dir, COMMANDCODEX_RUNS_DIR: config.runsDir,
       COMMANDCODEX_BINDINGS_FILE: config.bindingsFile, COMMANDCODEX_WAIT_DIR: waitDir, COMMANDCODEX_CODEX_BIN: "codex" },
   });
@@ -301,7 +301,7 @@ test("the installer stages runnable hooks for a minimal PATH and preserves an ex
     "Object.defineProperty(process, 'execPath', {value: process.env.CC_WAVE_A_NODE});";
   const env = { ...process.env, CC_WAVE_A_HOME: dir, CC_WAVE_A_NODE: node, CC_WAVE_A_STAGED: installed,
     NODE_OPTIONS: "--import=data:text/javascript," + encodeURIComponent(preload), PATH: bin + path.delimiter + process.env.PATH };
-  const install = () => spawnSync(process.execPath, ["scripts/install-agy.mjs"], { env, encoding: "utf8", timeout: 5000 });
+  const install = () => spawnSync(process.execPath, [path.resolve(import.meta.dirname, "../..", "scripts/install-agy.mjs")], { env, encoding: "utf8", timeout: 5000 });
   const result = install();
   assert.equal(result.status, 0, result.stderr);
   const hooks = JSON.parse(fs.readFileSync(path.join(installed, "hooks.json"), "utf8"))["commandcodex-conversation-bind"];
@@ -336,7 +336,7 @@ test("SessionStart restores the newest running job before binding creation or po
   store.writeMeta(meta("elsewhere", { conversation_id: "other", created_at: "2026-03-01T00:00:00Z", status: "running" }));
   const id = "newest-a";
   const notice = () => {
-    const result = spawnSync(process.execPath, ["plugin/hooks/session-start.mjs"], { encoding: "utf8", timeout: 3000,
+    const result = spawnSync(process.execPath, [path.resolve(import.meta.dirname, "../..", "plugin/hooks/session-start.mjs")], { encoding: "utf8", timeout: 3000,
       input: JSON.stringify({ conversationId: "pair" }), env: { ...process.env, COMMANDCODEX_HOME: dir,
         COMMANDCODEX_BINDINGS_FILE: config.bindingsFile, COMMANDCODEX_RUNS_DIR: config.runsDir, COMMANDCODEX_WAIT_DIR: waitDir } });
     assert.equal(result.status, 0, result.stderr);

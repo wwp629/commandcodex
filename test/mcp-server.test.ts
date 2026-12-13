@@ -32,7 +32,7 @@ process.stdin.on("end", () => {
 }
 
 test("MCP Stdio server exposes 7 paired tools and runs 1:1 send/review/session/status/inspect end-to-end", async () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "cc-mcp-e2e-"));
+  const tmpDir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "cc-mcp-e2e-")));
   const mockBin = createMockCodex(tmpDir);
   const runsDir = path.join(tmpDir, "runs");
   const bindingsFile = path.join(tmpDir, "bindings.json");
@@ -159,7 +159,7 @@ test("MCP Stdio server exposes 7 paired tools and runs 1:1 send/review/session/s
 });
 
 test("MCP loads configured workers, keeps warnings on stderr, and reports capped logs end-to-end", async () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "cc-mcp-generic-"));
+  const tmpDir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "cc-mcp-generic-")));
   const scriptPath = path.join(tmpDir, "generic.mjs");
   fs.writeFileSync(scriptPath, `
 const args = process.argv.slice(2);

@@ -8,7 +8,7 @@ import test from "node:test";
 import { isProcessAlive } from "../src/store/file-lock.js";
 
 test("MCP resumes with workspace-write and stdin EOF shuts down its worker without stdout pollution", { timeout: 15000 }, async (t) => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cc-mcp-eof-"));
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "cc-mcp-eof-")));
   const worker = path.join(dir, "worker.mjs");
   fs.writeFileSync(worker, `#!/usr/bin/env node
 const args = process.argv.slice(2);
@@ -23,7 +23,7 @@ process.stdin.on("end", () => {
   console.log(JSON.stringify({ type: "turn.completed" }));
 });
 `, { mode: 0o755 });
-  const child = spawn(process.execPath, [path.resolve("dist/index.js"), "mcp"], {
+  const child = spawn(process.execPath, [path.resolve(import.meta.dirname, "../..", "dist/index.js"), "mcp"], {
     env: { ...process.env, COMMANDCODEX_HOME: dir, COMMANDCODEX_RUNS_DIR: path.join(dir, "runs"),
       COMMANDCODEX_BINDINGS_FILE: path.join(dir, "bindings.json"), COMMANDCODEX_CODEX_BIN: worker,
       COMMANDCODEX_WORKERS_FILE: path.join(dir, "absent.json"), COMMANDCODEX_WORKERS_JSON: "",

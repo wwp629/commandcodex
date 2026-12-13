@@ -22,7 +22,7 @@ import { RunStore, type RunQuery } from "../src/store/run-store.js";
 import type { DriverCallbacks, DriverExitResult, JobMeta, SessionBinding, WorkerHandle } from "../src/types.js";
 
 function fixture(t: TestContext) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cc-wave1-"));
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "cc-wave1-")));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const config = loadConfig({ COMMANDCODEX_HOME: dir, COMMANDCODEX_WAIT_DIR: path.join(dir, "wait") });
   const store = new RunStore(config.runsDir);
@@ -452,7 +452,7 @@ test("hooks scope inspections and only restore waits with a live heartbeat", (t)
     ServerName: "commandcodex", ToolName: "worker_inspect",
     Arguments: JSON.stringify({ job_id: "job", section: "prompt", conversation_id: "other" }),
   } } };
-  const inject = spawnSync(process.execPath, ["plugin/hooks/inject-conversation.mjs"], { input: JSON.stringify(input), encoding: "utf8" });
+  const inject = spawnSync(process.execPath, [path.resolve(import.meta.dirname, "../..", "plugin/hooks/inject-conversation.mjs")], { input: JSON.stringify(input), encoding: "utf8" });
   assert.equal(inject.status, 0, inject.stderr);
   assert.deepEqual(JSON.parse(inject.stdout), { decision: "allow", overwrite: {
     Arguments: { job_id: "job", section: "prompt", conversation_id: "pair" },
@@ -465,7 +465,7 @@ test("hooks scope inspections and only restore waits with a live heartbeat", (t)
   const wait = path.join(waitDir, "jobs", "job.json");
   const heartbeat = "supervisor-12345.hb";
   const notice = () => {
-    const hook = spawnSync(process.execPath, ["plugin/hooks/session-start.mjs"], {
+    const hook = spawnSync(process.execPath, [path.resolve(import.meta.dirname, "../..", "plugin/hooks/session-start.mjs")], {
       input: '{"conversationId":"pair"}', encoding: "utf8",
       env: { ...process.env, COMMANDCODEX_RUNS_DIR: config.runsDir, COMMANDCODEX_BINDINGS_FILE: config.bindingsFile,
         COMMANDCODEX_WAIT_DIR: waitDir },

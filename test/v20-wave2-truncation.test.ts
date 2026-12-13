@@ -17,7 +17,7 @@ import { historyRow, RunStore, safeSliceHead, safeSliceTail, truncateHead, trunc
 import type { DriverCallbacks, JobBrief, JobMeta } from "../src/types.js";
 
 function tempDir(t: TestContext) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cc-wave2-"));
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "cc-wave2-")));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   return dir;
 }

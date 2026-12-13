@@ -25,7 +25,7 @@ const reconnect = "Reconnecting... waiting for network";
 const itemError = (message: string) => ({ type: "item.completed", item: { type: "error", message } });
 
 function fixture(t: TestContext) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cc-v124-"));
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "cc-v124-")));
   const cwd = path.join(dir, "repo");
   fs.mkdirSync(cwd);
   const originalCodexHome = process.env.CODEX_HOME;
@@ -330,7 +330,7 @@ console.log(JSON.stringify({ type: "thread.started", thread_id: args.includes("r
 console.log(JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: JSON.stringify(args) } }));
 console.log(JSON.stringify({ type: "turn.completed" }));
 `, { mode: 0o755 });
-  const manager = new JobManager(f.config, f.store, f.bindings, f.registry, { detachedRunnerEntry: path.resolve("dist/index.js") });
+  const manager = new JobManager(f.config, f.store, f.bindings, f.registry, { detachedRunnerEntry: path.resolve(import.meta.dirname, "../..", "dist/index.js") });
   t.after(() => manager.shutdown(100));
   const binding = () => f.bindings.get(send.conversation_id!)!;
   const cold = await manager.review({ cwd: f.cwd, freshSession: true, structured: false, async: true });

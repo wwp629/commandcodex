@@ -24,7 +24,7 @@ const successfulExit = { exitCode: 0, signal: null };
 const usageFields = ["turn_usage_unavailable_reason", "usage_delta_since_last_recorded", "usage_delta_since_job_id"];
 
 function fixture(t: TestContext, options: { detached?: boolean; maxLogBytes?: number } = {}) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cc-wave3-"));
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "cc-wave3-")));
   const cwd = path.join(dir, "workspace");
   const waitDir = path.join(dir, "wait");
   fs.mkdirSync(cwd);
@@ -46,7 +46,7 @@ function fixture(t: TestContext, options: { detached?: boolean; maxLogBytes?: nu
     },
   };
   registry.register(driver);
-  const runner = { detachedRunnerEntry: path.resolve("dist/index.js") };
+  const runner = { detachedRunnerEntry: path.resolve(import.meta.dirname, "../..", "dist/index.js") };
   const manager = new JobManager(config, store, bindings, registry, options.detached ? runner : {});
   t.after(async () => {
     await manager.shutdown(100);

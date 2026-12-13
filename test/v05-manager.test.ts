@@ -19,7 +19,7 @@ async function git(cwd: string, args: string[]): Promise<string> {
 }
 
 async function setup(t: TestContext, repository = false) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cc-v05-"));
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "cc-v05-")));
   const cwd = path.join(dir, "repo");
   fs.mkdirSync(cwd);
   if (repository) {

@@ -24,7 +24,7 @@ const exec = promisify(execFile);
 const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 function fixture(t: TestContext) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cc-v08-"));
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "cc-v08-")));
   const cwd = path.join(dir, "repo");
   fs.mkdirSync(cwd);
   const config = loadConfig({ COMMANDCODEX_HOME: dir, COMMANDCODEX_WAIT_DIR: path.join(dir, "wait"), COMMANDCODEX_DEFAULT_WAIT_SECONDS: "0" });
@@ -287,14 +287,14 @@ if (args[1] === "install") fs.copyFileSync(path.join(args[2], "mcp_config.json")
     COMMANDCODEX_PERMISSION_MODE: "workspace-write", COMMANDCODEX_EXTRA_ARGS: "[]", COMMANDCODEX_WORKSPACE_NETWORK: "true", COMMANDCODEX_WAIT_DIR: f.config.waitDir!,
     COMMANDCODEX_HOME: f.dir, COMMANDCODEX_DEFAULT_WAIT_SECONDS: "3", COMMANDCODEX_MAX_WAIT_SECONDS: "100",
     COMMANDCODEX_DEFAULT_TIMEOUT_SECONDS: "0", COMMANDCODEX_DEFAULT_IDLE_TIMEOUT_SECONDS: "600" };
-  await assert.rejects(exec(process.execPath, ["scripts/install-agy.mjs"], { env: { ...env, CC_VALIDATE_FAIL: "1" } }));
+  await assert.rejects(exec(process.execPath, [path.resolve(import.meta.dirname, "../..", "scripts/install-agy.mjs")], { env: { ...env, CC_VALIDATE_FAIL: "1" } }));
   assert.equal(fs.readlinkSync(link), "/old/commandcodex"); assert.equal(fs.existsSync(installed), false);
   fs.unlinkSync(calls);
-  await exec(process.execPath, ["dist/index.js", "install"], { env });
+  await exec(process.execPath, [path.resolve(import.meta.dirname, "../..", "dist/index.js"), "install"], { env });
   const stages = fs.readFileSync(calls, "utf8").trim().split("\n").map((line) => JSON.parse(line));
   assert.deepEqual(stages.map((stage) => stage.args[1]), ["validate", "install"]);
   assert.ok(stages.every((stage) => stage.link === "/old/commandcodex"));
-  assert.equal(fs.readlinkSync(link), path.resolve("dist/index.js"));
+  assert.equal(fs.readlinkSync(link), path.resolve(import.meta.dirname, "../..", "dist/index.js"));
   const saved = JSON.parse(fs.readFileSync(installed, "utf8")).mcpServers.commandcodex.env;
   for (const name of ["COMMANDCODEX_PERMISSION_MODE", "COMMANDCODEX_EXTRA_ARGS", "COMMANDCODEX_WORKSPACE_NETWORK", "COMMANDCODEX_WAIT_DIR", "COMMANDCODEX_HOME", "COMMANDCODEX_DEFAULT_WAIT_SECONDS", "COMMANDCODEX_MAX_WAIT_SECONDS", "COMMANDCODEX_DEFAULT_TIMEOUT_SECONDS", "COMMANDCODEX_DEFAULT_IDLE_TIMEOUT_SECONDS"]) {
     assert.equal(saved[name], env[name as keyof typeof env]);

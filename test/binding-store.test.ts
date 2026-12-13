@@ -9,7 +9,7 @@ import { BindingStore } from "../src/store/binding-store.js";
 import type { SessionBinding } from "../src/types.js";
 
 test("BindingStore persists, lists newest-first, deletes, and recovers from corrupt JSON", (t) => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cc-bindings-"));
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "cc-bindings-")));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const filePath = path.join(dir, "bindings.json");
   const store = new BindingStore(filePath);
@@ -67,7 +67,7 @@ test("BindingStore persists, lists newest-first, deletes, and recovers from corr
 
 
 test("BindingStore backs up corrupt/invalid records before recovery and enforces reverse uniqueness", (t) => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cc-binding-recovery-"));
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "cc-binding-recovery-")));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const file = path.join(dir, "bindings.json");
   const store = new BindingStore(file);
@@ -90,7 +90,7 @@ test("BindingStore backs up corrupt/invalid records before recovery and enforces
 });
 
 test("BindingStore serializes competing process writers without losing pairings", async (t) => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cc-binding-writers-"));
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "cc-binding-writers-")));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const file = path.join(dir, "bindings.json");
   const moduleUrl = pathToFileURL(path.resolve("dist/store/binding-store.js")).href;

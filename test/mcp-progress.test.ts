@@ -50,7 +50,7 @@ test("MCP progress honors token zero, throttles, swallows send failures, and clo
 });
 
 test("MCP send/review/wait integrate progress, typed inputs, artifacts and compact usage history", { timeout: 15000 }, async (t) => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cc-mcp-v05-"));
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "cc-mcp-v05-")));
   const cwd = path.join(dir, "repo");
   fs.mkdirSync(cwd);
   const exec = promisify(execFile);

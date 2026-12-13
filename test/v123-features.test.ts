@@ -17,7 +17,7 @@ import type { DriverCallbacks, JobBrief, JobMeta, WorkerDriver, WorkerRunRequest
 const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 function fixture(t: TestContext) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cc-v123-"));
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "cc-v123-")));
   const cwd = path.join(dir, "repo");
   fs.mkdirSync(cwd);
   const config = loadConfig({

@@ -13,7 +13,7 @@ import { RunStore } from "../src/store/run-store.js";
 import type { DriverCallbacks, JobBrief, JobMeta, WorkerDriver, WorkerRunRequest } from "../src/types.js";
 
 function setup(t: TestContext) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cc-v04-manager-"));
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "cc-v04-manager-")));
   const cwd = path.join(dir, "repo");
   fs.mkdirSync(cwd);
   const config = loadConfig({ COMMANDCODEX_HOME: dir, COMMANDCODEX_MAX_LOG_BYTES: "4096", COMMANDCODEX_DEFAULT_WAIT_SECONDS: "2" });

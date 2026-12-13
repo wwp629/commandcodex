@@ -40,7 +40,7 @@ async function withTimeout<T>(promise: Promise<T>, ms: number, label: string): P
 }
 
 function fixture(t: TestContext) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cc-v07-"));
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "cc-v07-")));
   const cwd = path.join(dir, "repo");
   fs.mkdirSync(cwd);
   const config = loadConfig({ COMMANDCODEX_HOME: dir, COMMANDCODEX_WAIT_DIR: path.join(dir, "wait"), COMMANDCODEX_DEFAULT_WAIT_SECONDS: "0" });

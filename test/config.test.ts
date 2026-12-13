@@ -26,7 +26,7 @@ test("loadConfig supplies bounded log limits and worker configuration sources", 
 });
 
 test("loadGenericWorkerConfigs combines validated file and inline workers", (t) => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cc-config-"));
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "cc-config-")));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const workersFile = path.join(dir, "workers.json");
   const fileWorker = { name: "file-worker", command: "file-bin", args: ["--base"] };
@@ -41,7 +41,7 @@ test("loadGenericWorkerConfigs combines validated file and inline workers", (t) 
 });
 
 test("missing worker files are silent and do not prevent inline configuration", (t) => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cc-config-missing-"));
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "cc-config-missing-")));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const config = { ...loadConfig({}), workersFile: path.join(dir, "missing.json") };
   const stdout = t.mock.method(process.stdout, "write", () => true);
@@ -60,7 +60,7 @@ test("missing worker files are silent and do not prevent inline configuration", 
 });
 
 test("malformed worker JSON, invalid shapes, and file errors warn only on stderr", (t) => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cc-config-invalid-"));
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "cc-config-invalid-")));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const config = { ...loadConfig({}), workersFile: undefined };
   const stdout = t.mock.method(process.stdout, "write", () => true);
@@ -132,6 +132,9 @@ test("v0.6 charter, maxBriefChars, and maxWaitSeconds (up to 300s) bounds", () =
   assert.match(defaults.executorCharter!, /paper-trail\/explanatory comments/);
   assert.match(defaults.executorCharter!, /Sanity-check fitted parameters/);
   assert.match(defaults.executorCharter!, /never copy node_modules/);
+  assert.match(defaults.executorCharter!, /ONE batched command/);
+  assert.match(defaults.executorCharter!, /NEVER run the full test suite/);
+  assert.match(defaults.executorCharter!, /realpathSync\.native/);
   assert.equal(defaults.maxBriefChars, 6000);
   assert.equal(defaults.detachJobs, true);
   assert.equal(loadConfig({ COMMANDCODEX_DETACH_JOBS: "false" }).detachJobs, false);

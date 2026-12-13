@@ -29,7 +29,7 @@ const tokens = (input_tokens: number, cached_input_tokens: number, output_tokens
   ({ input_tokens, cached_input_tokens, output_tokens });
 
 function fixture(t: TestContext, envOverrides: Record<string, string> = {}, usageMode?: "cumulative" | "turn") {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cc-v12-"));
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "cc-v12-")));
   const cwd = path.join(dir, "repo");
   fs.mkdirSync(cwd);
   const config = loadConfig({
@@ -143,7 +143,7 @@ process.stdin.on("end", async () => {
 async function connectMcp(env: Record<string, string>) {
   const transport = new StdioClientTransport({
     command: process.execPath,
-    args: [path.resolve("dist/index.js"), "mcp"],
+    args: [path.resolve(import.meta.dirname, "../..", "dist/index.js"), "mcp"],
     env,
     stderr: "pipe",
   });
@@ -166,7 +166,7 @@ async function connectMcp(env: Record<string, string>) {
 }
 
 test("detached job survives MCP server restart, keeps wait.mjs alive, re-attaches via new MCP, and releases locks cleanly", { timeout: 20000 }, async (t) => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cc-v12-detach-"));
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "cc-v12-detach-")));
   const repoDir = path.join(dir, "repo");
   const waitDir = path.join(dir, "wait");
   const gateFile = path.join(dir, "release.gate");
@@ -289,7 +289,7 @@ test("detached job survives MCP server restart, keeps wait.mjs alive, re-attache
 test("a peer MCP started before the job keeps cancellation pending until the worker and its descendants exit", {
   timeout: 15000, skip: process.platform === "win32",
 }, async (t) => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cc-v12-detach-cancel-"));
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "cc-v12-detach-cancel-")));
   const repoDir = path.join(dir, "repo");
   fs.mkdirSync(repoDir);
   const workerBin = createGateCodexScript(dir);
@@ -445,7 +445,7 @@ test("relative programmatic config reaches the runner, including worker config a
     workersFile: relative(f.config.workersFile!),
   };
   const manager = new JobManager(config, new RunStore(config.runsDir), new BindingStore(config.bindingsFile), f.registry, {
-    detachedRunnerEntry: path.resolve("dist/index.js"),
+    detachedRunnerEntry: path.resolve(import.meta.dirname, "../..", "dist/index.js"),
   });
   t.after(() => manager.shutdown(100));
   const done = await manager.send({ cwd: f.cwd, conversationId: "relative", worker: worker.name, message: "run", waitSeconds: 5 });
@@ -466,7 +466,7 @@ test("detached runner appends a real bootstrap failure to the job stderr artifac
     fs.appendFileSync(f.store.artifactPath(meta.job_id, "stderr.log"), "existing stderr\n");
   });
   const manager = new JobManager({ ...f.config, workersJson: "[]" }, f.store, f.bindings, f.registry, {
-    detachedRunnerEntry: path.resolve("dist/index.js"),
+    detachedRunnerEntry: path.resolve(import.meta.dirname, "../..", "dist/index.js"),
   });
   t.after(() => manager.shutdown(100));
   const failed = await manager.send({ cwd: f.cwd, worker, message: "fail during runner setup", waitSeconds: 5 });
@@ -483,7 +483,7 @@ test("detached runner appends a real bootstrap failure to the job stderr artifac
 test("a Linux zombie-only group no longer reserves its file lock", {
   skip: process.platform !== "linux", timeout: 6000,
 }, async (t) => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cc-v12-zombie-"));
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "cc-v12-zombie-")));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { detached: true, stdio: "ignore" });
   const exited = once(child, "exit");
@@ -513,7 +513,7 @@ test("a Linux zombie-only group no longer reserves its file lock", {
 });
 
 test("stale lock reclamation serializes contenders and recovers an expired reclaim guard", (t) => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cc-v12-reclaim-"));
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "cc-v12-reclaim-")));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const file = path.join(dir, "held.lock");
   const guard = `${file}.reclaim`;
@@ -581,7 +581,7 @@ test("Linux PID reuse cannot hold a stale lease or signal the replacement proces
 });
 
 test("lock owner updates replace an intact file and a partial write leaves the old owner usable", (t) => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cc-v12-atomic-lock-"));
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "cc-v12-atomic-lock-")));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const file = path.join(dir, "active.lock");
   const lock = acquireFileLock(file, 0);
@@ -1221,12 +1221,12 @@ if (args[1] === "install") fs.copyFileSync(path.join(args[2], "mcp_config.json")
   };
 
   // Default install keeps 'inherit' (no forced COMMANDCODEX_PERMISSION_MODE override).
-  await exec(process.execPath, ["scripts/install-agy.mjs"], { env: baseEnv });
+  await exec(process.execPath, [path.resolve(import.meta.dirname, "../..", "scripts/install-agy.mjs")], { env: baseEnv });
   let savedConfig = JSON.parse(fs.readFileSync(installedPath, "utf8")).mcpServers.commandcodex;
   assert.equal(savedConfig.env, undefined);
 
   // Direct --permission-mode bypass works without extra confirmation flags and persists env vars.
-  await exec(process.execPath, ["scripts/install-agy.mjs", "--permission-mode", "bypass"], {
+  await exec(process.execPath, [path.resolve(import.meta.dirname, "../..", "scripts/install-agy.mjs"), "--permission-mode", "bypass"], {
     env: {
       ...baseEnv,
       COMMANDCODEX_MAX_BRIEF_CHARS: "5000",
@@ -1252,7 +1252,7 @@ if (args[1] === "install") fs.copyFileSync(path.join(args[2], "mcp_config.json")
   assert.equal(savedConfig.env.COMMANDCODEX_WORKERS_FILE, path.resolve("state/workers.json"));
   assert.equal(savedConfig.env.COMMANDCODEX_DEFAULT_MODEL, "gpt-6.2-sol");
 
-  await exec(process.execPath, ["scripts/install-agy.mjs"], { env: { ...baseEnv, COMMANDCODEX_CODEX_BIN: "codex" } });
+  await exec(process.execPath, [path.resolve(import.meta.dirname, "../..", "scripts/install-agy.mjs")], { env: { ...baseEnv, COMMANDCODEX_CODEX_BIN: "codex" } });
   savedConfig = JSON.parse(fs.readFileSync(installedPath, "utf8")).mcpServers.commandcodex;
   assert.deepEqual(savedConfig.env, { COMMANDCODEX_CODEX_BIN: "codex" });
 
@@ -1419,15 +1419,15 @@ process.stdout.write(JSON.stringify({ type: "item.completed", item: { type: "age
 
   // 7. CLI subcommand --help exits 0 cleanly and invalid list arg exits non-zero.
   for (const sub of ["watch", "history", "gc", "takeover", "list", "diff", "doctor"]) {
-    const res = await exec(process.execPath, ["dist/index.js", sub, "--help"]);
+    const res = await exec(process.execPath, [path.resolve(import.meta.dirname, "../..", "dist/index.js"), sub, "--help"]);
     assert.match(res.stderr, /Usage:/);
   }
-  await assert.rejects(exec(process.execPath, ["dist/index.js", "list", "not-a-number"]));
+  await assert.rejects(exec(process.execPath, [path.resolve(import.meta.dirname, "../..", "dist/index.js"), "list", "not-a-number"]));
 
   // 8. SessionStart falls back to ../mcp_config.json env when process.env lacks COMMANDCODEX_HOME.
   const stagedPlugin = path.join(f.dir, "staged-plugin");
   fs.mkdirSync(path.join(stagedPlugin, "hooks"), { recursive: true });
-  fs.copyFileSync(path.resolve("plugin/hooks/session-start.mjs"), path.join(stagedPlugin, "hooks", "session-start.mjs"));
+  fs.copyFileSync(path.resolve(import.meta.dirname, "../..", "plugin/hooks/session-start.mjs"), path.join(stagedPlugin, "hooks", "session-start.mjs"));
   fs.writeFileSync(path.join(stagedPlugin, "mcp_config.json"), JSON.stringify({
     mcpServers: { commandcodex: { command: process.execPath, args: ["dist/index.js", "mcp"], env: { COMMANDCODEX_HOME: f.dir } } },
   }));

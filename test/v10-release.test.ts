@@ -143,22 +143,22 @@ os.homedir = () => process.env.CC_TEST_HOME;
 console.log = (...args) => fs.writeSync(1, args.join(" ") + "\\n");
 console.error = (...args) => fs.writeSync(2, args.join(" ") + "\\n");`);
   const env = { ...process.env, CC_TEST_HOME: f.dir, NODE_OPTIONS: `--import=${preload}`, COMMANDCODEX_PERMISSION_MODE: "inherit" };
-  for (const args of [["scripts/install-agy.mjs", "--help"], ["scripts/install-agy.mjs", "-h"], ["dist/index.js", "install", "--help"]]) {
+  for (const args of [[path.resolve(import.meta.dirname, "../..", "scripts/install-agy.mjs"), "--help"], [path.resolve(import.meta.dirname, "../..", "scripts/install-agy.mjs"), "-h"], [path.resolve(import.meta.dirname, "../..", "dist/index.js"), "install", "--help"]]) {
     assert.match((await exec(process.execPath, args, { env })).stdout, /Usage: commandcodex install/);
   }
   assert.equal(fs.existsSync(path.join(f.dir, ".local")), false);
   assert.equal(fs.existsSync(path.join(f.dir, ".gemini")), false);
   for (const [args, expected] of [[["--typo"], /Unknown/], [["--permission-mode", "invalid"], /Invalid --permission-mode/], [["--permission-mode"], /incomplete/]] as const) {
-    await assert.rejects(exec(process.execPath, ["scripts/install-agy.mjs", ...args], { env }), (err: unknown) => {
+    await assert.rejects(exec(process.execPath, [path.resolve(import.meta.dirname, "../..", "scripts/install-agy.mjs"), ...args], { env }), (err: unknown) => {
       assert.match((err as { stderr: string }).stderr, expected); return true;
     });
   }
   const cached = path.join(f.dir, "_npx", "cache", "node_modules", "commandcodex", "scripts"); fs.mkdirSync(cached, { recursive: true });
-  const script = path.join(cached, "install-agy.mjs"); fs.copyFileSync("scripts/install-agy.mjs", script);
+  const script = path.join(cached, "install-agy.mjs"); fs.copyFileSync(path.resolve(import.meta.dirname, "../..", "scripts/install-agy.mjs"), script);
   await assert.rejects(exec(process.execPath, [script], { env }), (err: unknown) => {
     assert.match((err as { stderr: string }).stderr, /ephemeral npx cache.*npm i -g commandcodex/); return true;
   });
-  assert.equal(JSON.parse(fs.readFileSync("package.json", "utf8")).scripts.prepack, "npm run build");
+  assert.equal(JSON.parse(fs.readFileSync(path.resolve(import.meta.dirname, "../..", "package.json"), "utf8")).scripts.prepack, "npm run build");
 });
 
 test("MCP cancellation is compact and session binding view preserves persisted file list", async (t) => {

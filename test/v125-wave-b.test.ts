@@ -15,7 +15,7 @@ import { RunStore } from "../src/store/run-store.js";
 import type { DriverExitResult, WorkerRunRequest } from "../src/types.js";
 
 function tempDir(t: TestContext): string {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cc-wave-b-"));
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "cc-wave-b-")));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   return dir;
 }

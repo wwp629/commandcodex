@@ -11,7 +11,7 @@ import { RunStore } from "../src/store/run-store.js";
 import type { DriverCallbacks, WorkerDriver, WorkerRunRequest } from "../src/types.js";
 
 function setup(t: TestContext, envOverrides: Record<string, string> = {}) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cc-v06-"));
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "cc-v06-")));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const cwd = path.join(dir, "repo");
   fs.mkdirSync(cwd);

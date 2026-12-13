@@ -153,7 +153,7 @@ test("fresh inherit and explicit permission modes ignore the resumed defaults", 
 });
 
 test("CodexExecDriver reads the configured CODEX_HOME and restores defaults in spawned resume argv", async (t) => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cc-codex-defaults-"));
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "cc-codex-defaults-")));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   fs.writeFileSync(path.join(dir, "config.toml"), [
     '\uFEFFsandbox_mode = "danger-full-access"',
@@ -224,7 +224,7 @@ test("takeover uses the configured binary and safely quotes cwd and session ID",
 });
 
 test("buildCodexArgs auto-adds --skip-git-repo-check only for existing non-git directories", (t) => {
-  const nonGitDir = fs.mkdtempSync(path.join(os.tmpdir(), "cc-nongit-"));
+  const nonGitDir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "cc-nongit-")));
   t.after(() => fs.rmSync(nonGitDir, { recursive: true, force: true }));
   const args = buildCodexArgs(makeReq({ cwd: nonGitDir }));
   assert.deepEqual(args, ["exec", "--json", "--skip-git-repo-check", "-"]);

@@ -15,7 +15,7 @@ async function git(args: string[], cwd: string, input?: string): Promise<string>
 }
 
 async function repository(t: TestContext): Promise<string> {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cc-git-"));
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "cc-git-")));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   await git(["init", "-q"], dir);
   return dir;

@@ -13,7 +13,7 @@ import { spawnSync } from "node:child_process";
 
 for (const configured of [true, false]) {
   test(`watch uses the recorded worker for messages and ${configured ? "configured" : "unavailable"} takeover commands`, async (t) => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cc-watch-"));
+    const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "cc-watch-")));
     t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
     const config = {
       ...loadConfig({}), runsDir: dir, workersFile: undefined,
@@ -43,7 +43,7 @@ for (const configured of [true, false]) {
 }
 
 test("watch waits before the first job, follows sends and reviews, survives watcher errors, and detaches", async (t) => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cc-continuous-watch-"));
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "cc-continuous-watch-")));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const config = { ...loadConfig({ COMMANDCODEX_HOME: dir }), workersFile: undefined };
   const store = new RunStore(config.runsDir);
@@ -91,7 +91,7 @@ test("watch waits before the first job, follows sends and reviews, survives watc
 });
 
 test("watch --once waits for a terminal job and removes its signal listener", async (t) => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cc-once-watch-"));
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "cc-once-watch-")));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const config = loadConfig({ COMMANDCODEX_HOME: dir });
   const store = new RunStore(config.runsDir);
@@ -109,7 +109,7 @@ test("watch --once waits for a terminal job and removes its signal listener", as
 });
 
 test("takeover refuses running work, supports binding-only handoff, and history CLI filters", (t) => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cc-handoff-"));
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "cc-handoff-")));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const config = loadConfig({ COMMANDCODEX_HOME: dir, COMMANDCODEX_CODEX_BIN: "/custom path/codex" });
   const store = new RunStore(config.runsDir);
@@ -136,12 +136,12 @@ test("takeover refuses running work, supports binding-only handoff, and history 
   assert.deepEqual(JSON.parse(output.pop()!).jobs.map((job: JobMeta) => job.job_id), ["running"]);
   const env = { ...process.env, COMMANDCODEX_HOME: dir, COMMANDCODEX_RUNS_DIR: config.runsDir,
     COMMANDCODEX_BINDINGS_FILE: config.bindingsFile, COMMANDCODEX_CODEX_BIN: config.codexBin };
-  const history = spawnSync(process.execPath, ["dist/index.js", "history", "--conversation", "pair", "--limit", "1", "--json"], { encoding: "utf8", env, timeout: 5000 });
+  const history = spawnSync(process.execPath, [path.resolve(import.meta.dirname, "../..", "dist/index.js"), "history", "--conversation", "pair", "--limit", "1", "--json"], { encoding: "utf8", env, timeout: 5000 });
   assert.equal(history.status, 0, history.stderr);
   assert.equal(JSON.parse(history.stdout).jobs[0].job_id, "running");
-  const once = spawnSync(process.execPath, ["dist/index.js", "watch", "running", "--once"], { encoding: "utf8", env, timeout: 5000 });
+  const once = spawnSync(process.execPath, [path.resolve(import.meta.dirname, "../..", "dist/index.js"), "watch", "running", "--once"], { encoding: "utf8", env, timeout: 5000 });
   assert.equal(once.status, 0, once.stderr);
-  const takeover = spawnSync(process.execPath, ["dist/index.js", "takeover", "--conversation", "pair"], { encoding: "utf8", env, timeout: 5000 });
+  const takeover = spawnSync(process.execPath, [path.resolve(import.meta.dirname, "../..", "dist/index.js"), "takeover", "--conversation", "pair"], { encoding: "utf8", env, timeout: 5000 });
   assert.equal(takeover.status, 0, takeover.stderr);
   assert.match(takeover.stdout, /'\/custom path\/codex' resume session/);
 });

@@ -12,7 +12,7 @@ import { RunStore, aggregateConversationUsage } from "../src/store/run-store.js"
 import type { JobMeta } from "../src/types.js";
 
 function fixture(t: TestContext) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cc-v05-cli-"));
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "cc-v05-cli-")));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const config = loadConfig({ COMMANDCODEX_HOME: dir });
   const store = new RunStore(config.runsDir);
@@ -61,11 +61,11 @@ test("CLI diff and JSON history commands expose persisted patches and full-conve
   const exec = promisify(execFile);
   const env = { ...process.env, COMMANDCODEX_HOME: dir, COMMANDCODEX_RUNS_DIR: config.runsDir,
     COMMANDCODEX_BINDINGS_FILE: config.bindingsFile, COMMANDCODEX_WORKERS_FILE: path.join(dir, "absent.json"), COMMANDCODEX_WORKERS_JSON: "" };
-  const diff = await exec(process.execPath, ["dist/index.js", "diff", "first"], { env });
+  const diff = await exec(process.execPath, [path.resolve(import.meta.dirname, "../..", "dist/index.js"), "diff", "first"], { env });
   assert.equal(diff.stdout, patch);
-  const absent = await exec(process.execPath, ["dist/index.js", "diff", "second"], { env });
+  const absent = await exec(process.execPath, [path.resolve(import.meta.dirname, "../..", "dist/index.js"), "diff", "second"], { env });
   assert.match(absent.stdout, /No persisted turn diff/);
-  const history = await exec(process.execPath, ["dist/index.js", "history", "--conversation", "pair", "--limit", "1", "--json"], { env });
+  const history = await exec(process.execPath, [path.resolve(import.meta.dirname, "../..", "dist/index.js"), "history", "--conversation", "pair", "--limit", "1", "--json"], { env });
   const json = JSON.parse(history.stdout);
   assert.equal(json.jobs.length, 1);
   assert.equal(json.usage_totals.total_input_tokens, 1000);
@@ -73,7 +73,7 @@ test("CLI diff and JSON history commands expose persisted patches and full-conve
 });
 
 test("commandcodex gc removes old runs while protecting active and bound jobs", async (t) => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cc-gc-"));
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "cc-gc-")));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const config = loadConfig({ COMMANDCODEX_HOME: dir });
   const store = new RunStore(config.runsDir);
@@ -107,7 +107,7 @@ test("commandcodex gc removes old runs while protecting active and bound jobs", 
     COMMANDCODEX_WORKERS_FILE: path.join(dir, "absent.json"),
     COMMANDCODEX_WORKERS_JSON: "",
   };
-  const res = await exec(process.execPath, ["dist/index.js", "gc", "--keep", "0"], { env });
+  const res = await exec(process.execPath, [path.resolve(import.meta.dirname, "../..", "dist/index.js"), "gc", "--keep", "0"], { env });
   assert.match(res.stdout, /Removed 1 old run\(s\)/);
   assert.equal(fs.existsSync(store.runDir("oldest")), false);
   assert.equal(fs.existsSync(store.runDir("older-bound")), true);

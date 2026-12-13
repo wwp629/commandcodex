@@ -209,7 +209,7 @@ test("macOS process identity detects PID reuse, handles nonexistent PIDs, and re
   skip: process.platform !== "darwin",
   timeout: 8000,
 }, async (t) => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cc-v21-lock-"));
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "cc-v21-lock-")));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
 
   assert.equal(readProcessIdentity(2147483647), undefined);
@@ -2442,7 +2442,7 @@ test("strict identity refusals settle attached and detached timeouts and runner 
 });
 
 test("PreToolUse hook supports prefixed mcp_commandcodex worker tools while rejecting unrelated prefixes", () => {
-  const hookScript = path.resolve("plugin/hooks/inject-conversation.mjs");
+  const hookScript = path.resolve(import.meta.dirname, "../..", "plugin/hooks/inject-conversation.mjs");
   const runHook = (toolName: string, args: Record<string, unknown> = {}) => {
     const res = spawnSync(process.execPath, [hookScript], {
       input: JSON.stringify({ conversationId: "pair-v21", toolCall: { name: toolName, args } }),
@@ -2463,7 +2463,7 @@ test("PreToolUse hook supports prefixed mcp_commandcodex worker tools while reje
     assert.deepEqual(runHook(unrelated, { cwd: "/repo" }), { decision: "allow" });
   }
 
-  const hooksJson = JSON.parse(fs.readFileSync(path.resolve("plugin/hooks.json"), "utf8"));
+  const hooksJson = JSON.parse(fs.readFileSync(path.resolve(import.meta.dirname, "../..", "plugin/hooks.json"), "utf8"));
   const matcher = new RegExp(`^(?:${hooksJson["commandcodex-conversation-bind"].PreToolUse[0].matcher})$`);
   for (const allowed of ["call_mcp_tool", "worker_send", "mcp_commandcodex_worker_send", "mcp_commandcodex_commandcodex_worker_inspect"]) {
     assert.equal(matcher.test(allowed), true, `expected matcher to accept ${allowed}`);

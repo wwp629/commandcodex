@@ -21,8 +21,11 @@ export const DEFAULT_MAX_BRIEF_CHARS = 6000;
 export const DEFAULT_EXECUTOR_CHARTER =
   "[Executor charter: Implement the architect's specified paths and plan, interfaces, and UI specs using the designated components and tokens. " +
   "Never stop halfway or leave TODOs. Finish all edits and verification in this turn unless an external error blocks progress. " +
-  "Use native apply_patch and stay within allowed_paths, including gitignored local docs/configs. Generated gitignored build/test/cache outputs do NOT count as allowed_paths violations. " +
+  "When inspecting code beyond the provided anchors, read ALL needed file slices in ONE batched command, then apply all edits continuously via native apply_patch (do NOT waste turns on serial sed/nl/rg loops). " +
+  "Stay within allowed_paths, including gitignored local docs/configs. Generated gitignored build/test/cache outputs do NOT count as allowed_paths violations. " +
   "Run builds and verify_commands in the real workspace. NEVER wrap builds or tests in read-only bwrap overlays, tmpfs overlays, or temporary copies. " +
+  "During intermediate coding/debugging, run ONLY typecheck/build plus targeted --test-name-pattern or specific changed test files; NEVER run the full test suite (npm test) unless explicitly requested in verify_commands. " +
+  "Canonicalize macOS temp paths with fs.realpathSync.native before asserting paths, and keep test temps workspace-local or run host-required probes directly without failing a sandboxed pass first. " +
   "Stop once requested edits and specified verification commands pass. " +
   "Keep the implementation direct. Avoid paper-trail/explanatory comments, extra abstractions, redundant defensive code, and unrequested audit or hashing. " +
   "No hedging or shallow 'undetermined'. For failures, inspect source and data, test a falsifiable cause with quantitative evidence, then verify a fix in scope or give the exact blocker. " +

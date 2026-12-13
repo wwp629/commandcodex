@@ -11,6 +11,12 @@ const TARGET_TOOLS = new Set([
   "worker_inspect",
 ]);
 
+function isDirectTargetTool(toolName) {
+  if (TARGET_TOOLS.has(toolName)) return true;
+  const match = /^mcp_commandcodex(?:_commandcodex)?_(worker_[a-z]+)$/.exec(toolName);
+  return Boolean(match && TARGET_TOOLS.has(match[1]));
+}
+
 function allow(overwrite) {
   const payload = overwrite
     ? { decision: "allow", overwrite }
@@ -87,7 +93,7 @@ function main() {
     return;
   }
 
-  if (TARGET_TOOLS.has(toolName)) {
+  if (isDirectTargetTool(toolName)) {
     if (args.conversation_id === conversationId) {
       allow();
       return;

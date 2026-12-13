@@ -7,6 +7,7 @@ description: Collaborate serially with a persistent paired Codex CLI session thr
 
 ## 主从分工与防污染铁律
 
+**职责划界**：单步轻量只读代码审查按用户显式指令走对应独立审查流程（如 `/codex-review`）；持续多轮实现、批量重构与测试协作通过 `commandcodex` 执行。
 **AGY 占绝对主导地位，Codex 是执行脏累活的 1:1 结对伙伴（不是设计决策者）**。为了防止 Codex 的防御官僚风格反过来污染 AGY 或代码库：
 - **守住风格锚点**：核心接口/类型、架构骨架、UI 视觉布局与共享组件/设计 token 由 AGY 把持定调；多文件批量改造、迁移重构、测试补全、长批跑等脏累活派给 Codex。
 - **上下文隔离**：默认只看精简工具返回体（`detail:"compact"` 仅省略全仓无关脏文件列表、已完成作业命令明细等冗余字段，**不会压缩对话上下文**），不主动把 Codex 的 `reasoning` 或冗长免责辩解拉进 AGY 主对话；对 Codex 主动提出的“建议增加防御层/校验壳”默认按官僚惯性过滤，除非有真机故障证据。
@@ -37,10 +38,11 @@ Codex 的真实画像：**后端逻辑与多文件写代码极强，但骨子里
 
 1. **波次粒度与 AGY 自做阈值**：
    - **甜点波次**：单轮聚焦 1–2 个强耦合子目标、控制在 **4–8 个文件**（墙钟耗时通常在 **5–15 分钟**）；避免把 3–4 个松耦合算法修复或跨栈大杂烩硬塞进同一轮（高思考配置下极易拉长到 35–40 分钟）。
-   - **自做阈值**：**≤50 行、1–2 个文件**的精准小修（包括单轮交付后偶尔漏掉的 import、几行 CSS、UI 像素微调或真机联调微调），直接由 AGY 本地修改并验证，不付 Codex 数分钟的推理前摇；下一轮 `worker_send` 会通过 `Workspace sync note` 自动把本地未提交/已提交改动文件精确同步给 Codex，不会覆写 AGY 的修改。把 Codex 留给多文件重改造、复杂重构和大批量测试补齐。
+   - **自做阈值（严防角色反转）**：**≤50 行、1–2 个文件**的精准小修（包括单轮交付后偶尔漏掉的 import、几行 CSS、UI 像素微调或真机联调微调），直接由 AGY 本地修改并验证，不付 Codex 数分钟的推理前摇；下一轮 `worker_send` 会通过 `Workspace sync note` 自动把本地未提交/已提交改动文件精确同步给 Codex，不会覆写 AGY 的修改。**严禁 AGY 亲自大改多文件源码或撰写上百行单测、反把 Codex 当成挑刺考官**——重改造、跨文件修 Bug 和大批量测试补齐必须交由 `worker_send` 执行。
+   - **测试分层**：开发与逐轮修复期间仅运行受影响模块的定向单测与 `tsc --noEmit`；全仓全并发慢跑测试仅在最后封版收尾时跑一次，避免每轮耗 1–2 分钟并诱发无关并发时序抖动。
 2. 使用 `worker_send`，传当前 `conversation_id`、`cwd`、事无巨细的修改规格和 `allowed_paths`（相对 `cwd`，Git 仓库内子目录共享互斥）。
 3. **首轮上下文与环境避坑清单**：首轮传 `context_packet`（`goal` / `decisions` / `constraints` / `files` / `verify_commands`），**务必把本仓库已知的本地工具链避坑项一次性写进 `context_packet.constraints`**（如直接调用的本地二进制 `./node_modules/.bin/*` / venv python、离线会卡死的包管理器、可写临时目录变量 `ROS_LOG_DIR=/tmp/...` / `TMPDIR` 等），避免 Codex 首轮花 3–5 分钟现摸环境或被迫套 `bwrap`。后续继续同一个绑定，只有明确需要全新上下文才传 `new_session`。
-4. **每轮硬验收契约**（首轮和续聊均生效）：按需在 `worker_send` 顶层传 `acceptance_criteria`（逐条硬验收条件）、`verify_commands`（必跑并贴实跑输出的命令；直接写命令本身即可，无需再外包 `bash -lc`）和 `on_failure`（`"diagnose_and_fix"` 逼它在 `allowed_paths` 内深挖根因并闭环修复最多 3 次 / `"report"` 立即深挖源码给可证伪根因与量化证据）。对高推理但官僚/惰性严重的模型，每轮带上硬契约还能就近刷新“禁半途停工、禁打太极”约束。涉及核心算法、阈值拟合或评分/物理逻辑时，要求 Codex 结束前附 3–5 行 `Self-Audit`（边界退化、异常分支、真实样本回归）。
+4. **每轮硬验收契约**（首轮和续聊均生效）：按需在 `worker_send` 顶层传 `acceptance_criteria`（逐条硬验收条件）、`verify_commands`（必跑并贴实跑输出的命令；直接写命令本身即可，无需再外包 `bash -lc`）和 `on_failure`（`"diagnose_and_fix"` 逼它在 `allowed_paths` 内深挖根因并闭环修复最多 3 次 / `"report"` 立即深挖源码给可证伪根因与量化证据）。同时严禁 Codex 未经用户指令擅自执行 `git commit`、`git push` 或破坏性历史改写。对高推理但官僚/惰性严重的模型，每轮带上硬契约还能就近刷新“禁半途停工、禁打太极”约束。涉及核心算法、阈值拟合或评分/物理逻辑时，要求 Codex 结束前附 3–5 行 `Self-Audit`（边界退化、异常分支、真实样本回归）。
 5. **多模态看图施工 & 前端 UI 前置自检模板**：UI 调整、布局排障或图表核对时，直接通过 `images: ["/abs/or/relative/screenshot.png", ...]` 把 Playwright 截图或设计稿传给 `worker_send` / `worker_review`（底层透传 Codex 原生 `--image`）。凡涉及弹窗、Tabs、动态主题切换或多断点布局的派工，在 `verify_commands` / `acceptance_criteria` 中顺带加上前端前置自检项，先在 Codex 侧拦掉明显叠层与裁切：
    - **Tabs/浮层互斥**：非激活 `TabsContent` / 已关闭抽屉不可见且无重叠（避免多余 `forceMount`）；
    - **动态主题切换**：在已渲染页面实时切换浅/深色后，检查激活态按钮/Toggle 背景与文字对比度（警惕动画库缓存浅色 inline `backgroundColor`）；
@@ -63,9 +65,12 @@ MCP progress 只在当前请求期间有效。
 
 - 默认使用精简工具返回体（`detail:"compact"`，仅省略全仓无关脏文件列表、已完成作业命令明细与 `head_commit` 等冗余字段，**不压缩对话上下文**）；需要全量工具返回时传 `detail:"full"`。启动回包、终态 compact JSON 与 `history` 均透出生效 `model`；跨模型续聊的非致命提醒归入 `warnings: ["model_mismatch_on_resume"]`，不污染 `errors` / `last_error`。`last_message` 默认上限 6000 字符并按 Markdown 代码块/表格/段落边界安全切分；被截断时调 `worker_inspect(job_id, section="last_message", offset=..., max_chars=200000)` 分页续读（返回含 `total_chars` / `next_offset`，同时附带 `last_message_file` 路径）。`turn_diff`、`reasoning`、`failed_commands` 用于定点查看（`worker_inspect` 同样受 `conversation_id` 会话隔离保护）；`summary` 是完整持久化摘要，`diff` 是实时工作区。
 - `worker_session(get/history).recent_trend` 只用于观察成本、缓存与耗时；不自动重置会话。
-- `git_evidence.removed_untracked_files` 表示删除原有未跟踪文件，不触发越界；`edited_ignored_files` 仅根据手工编辑事件补报忽略文件并参与 `allowed_paths` 校验（正常构建生成的 `.gitignore` 产物不触发越界），其内容不进入 patch。若返回体含 `warnings: ["isolated_bwrap_run_detected"]`，说明本轮有命令在 `bwrap` 隔离覆盖层内执行，终验前务必核对或在真实工作区重跑构建。
+- `git_evidence.removed_untracked_files` 表示删除原有未跟踪文件，不触发越界；`edited_ignored_files` 仅根据手工编辑事件补报忽略文件并参与 `allowed_paths` 校验（正常构建生成的 `.gitignore` 产物不触发越界），其内容不进入 patch。若返回体含 `warnings: ["isolated_bwrap_run_detected"]`，说明本轮有命令在 `bwrap` 隔离覆盖层内执行，终验前务必核对或在真实工作区重跑构建；若含 `"verify_commands_unverified"`，说明存在漏跑、异常退出或被 `||`/`|` 等绕过的验证命令，禁止直接放行，须核查 `failed_commands` 或补跑验证。
 - `turn_usage` 为已知本轮增量，`session_usage` 为会话累计；`usage` 保留原始兼容值。超时后、手动 `bind` 或基线异常时诚实省略 `turn_usage`，同时透出 `turn_usage_unavailable_reason` 与跨轮参考 `usage_delta_since_last_recorded`（及 `usage_delta_since_job_id`），绝不拿跨轮差值冒充单轮。`recent_trend` 仅采样已知单轮，会话总量不重复累加累计值。
-- `worker_review` 可传 `base_ref` 做只读分支复核、`images` 做截图核对、`fresh_session:true` 做冷会话盲审；`adversarial` 模式会主动排查未验证宣称、退化参数、互相遮蔽阈值、概率单纯形/归一化违规与指标假阳性。AGY 判断 findings，继续通过 `worker_send` 修正。
+- `worker_review` 可传 `base_ref` 做只读分支复核、`images` 做截图核对、`fresh_session:true` 做冷会话盲审；`adversarial` 模式会主动排查未验证宣称、退化参数、互相遮蔽阈值、概率单纯形/归一化违规与指标假阳性。结构化裁决含 `APPROVE` / `REQUEST_CHANGES` / `INCOMPLETE`（缺失/非法 JSON 或非 `completed` 运行均归入 `INCOMPLETE`）。**防无限盲审硬熔断（最多 2 轮）**：
+  1. **严禁无限冷盲审打地鼠**：同一阶段的 `worker_review` 硬上限 **2 轮**。仅 Round 1 可按需开启 `fresh_session: true`；Round 2 复验原则上**复用 Round 1 审阅会话**（或在 `focus` 明确限定“仅复验上一轮已采纳条目，严禁扩写新 Scope/假想边角”），不得以 `fresh_session: true` 开启第 3 轮；
+  2. **AGY 对 Findings 的裁决豁免权**：收到 `REQUEST_CHANGES` 后由 AGY 判断取舍——**Critical/High 真实功能或安全故障必修**；对 `Low`/`Info`、手工解析无穷边缘特例或极低概率假设性容错（与工作量显著不成比例），**AGY 有权直接裁决“延后/不修”**并在交付时注明边界，不再为凑形式上的 `APPROVE` 持续膨胀代码体量；
+  3. **封口收尾**：第 2 轮复核确认已采纳项解决、且本地验证通过后直接交付收尾（`APPROVE` 或 AGY 裁决豁免剩余低风险项均视为可交付）。
 - 同一问题连续失败 3 次时，停止继续空耗轮次，向用户总结具体阻塞并给出 `takeover_command`。
 - 验收必须覆盖实际浏览器布局（Playwright + 目视）、本地 venv/二进制依赖，以及真实回环 HTTP/E2E；不能拿纯单测/类型检查冒充。
 

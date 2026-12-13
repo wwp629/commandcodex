@@ -2,7 +2,7 @@
   "commandcodex-conversation-bind": {
     "PreToolUse": [
       {
-        "matcher": "call_mcp_tool|worker_.*",
+        "matcher": "call_mcp_tool|(?:mcp_commandcodex(?:_commandcodex)?_)?worker_.*",
         "hooks": [
           {
             "type": "command",

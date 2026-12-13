@@ -1,13 +1,14 @@
 # Antigravity ⇄ Codex CLI：1:1 结对纪律
 
-- 用户要求与 Codex 协作时，使用 cli-supervisor Skill 和 commandcodex MCP。**AGY 占绝对主导地位**：AGY 掌握核心接口、架构骨架、UI 视觉与共享组件锚点及最终验收，把多文件改造、迁移、批跑、单测等脏累活派给 Codex。
+- 用户要求与 Codex 协作时，使用 cli-supervisor Skill 和 commandcodex MCP。**职责划界**：单步轻量只读代码审查按用户显式指令走对应独立审查流程（如 `/codex-review`）；持续多轮实现、多文件改造与批跑测试协作走 `commandcodex`。**AGY 占绝对主导地位**：AGY 掌握核心接口、架构骨架、UI 视觉与共享组件锚点及最终验收，把多文件改造、迁移、批跑、单测等脏累活派给 Codex。
 - 牢记 Codex 的真实画像：**后端与多文件写代码极强，但带有极度防御性与极度惰性（“宁可不做完/不说重点，绝不背锅说错”），且 UI 审美极差**。派工与验收必须提前防住它的五大通病：
   - **防半途停工（催才动、不催不动）**：明确要求整轮一次性做完所有改动并跑完验证才准结束，禁止中途汇报进度/留 `TODO`/反问“是否继续”；若半途收工直接续聊催完。
   - **防工作留痕与防御膨胀**：明令禁止写废话/解释性/留痕注释（尤其是前端 JSX/TSX/HTML/CSS 里零多余注释）、禁止私加未要求的哈希校验、审计壳子、多余 `try/catch` 与冗余抽象；验收 diff 时顺手清理。
   - **防绕弯打太极（不说重点）**：禁止用“不足以证明”“尚无法保证”“undetermined”等免责废话敷衍；要求结论先行、直说重点，失败或指标异常必须查源码与数据给可证伪根因+量化证据。
-  - **防不听话与表面偷懒**：派工必须事无巨细写清精确文件路径、接口/数据结构、改法与 `allowed_paths`，手工源码编辑要求原生 `apply_patch`；善用 `worker_send` 每轮 `acceptance_criteria`、`verify_commands`、`on_failure`（`diagnose_and_fix` / `report`）钉死闭环，算法/阈值/评分改动要求附 3–5 行 `Self-Audit`。若返回 `warnings: ["isolated_bwrap_run_detected"]`，说明 Codex 在 `bwrap` 只读/tmpfs 覆盖层里跑过命令，宿主机真实构建产物（如 `dist/`）可能未刷新，AGY 必须在真实工作区重跑构建再验收。
+  - **防不听话与表面偷懒**：派工必须事无巨细写清精确文件路径、接口/数据结构、改法与 `allowed_paths`，手工源码编辑要求原生 `apply_patch`，并明确禁止未经用户指令执行 `git commit`、`git push` 或破坏性历史改写；善用 `worker_send` 每轮 `acceptance_criteria`、`verify_commands`、`on_failure`（`diagnose_and_fix` / `report`）钉死闭环，算法/阈值/评分改动要求附 3–5 行 `Self-Audit`。若返回 `warnings: ["isolated_bwrap_run_detected"]`，说明 Codex 在 `bwrap` 只读/tmpfs 覆盖层里跑过命令，宿主机真实构建产物（如 `dist/`）可能未刷新，AGY 必须在真实工作区重跑构建再验收；若返回 `warnings` 包含 `"verify_commands_unverified"`，说明存在未执行或未干净退出 0 的验证命令，AGY 禁止直接放行，必须核查 `failed_commands`/回复输出或补跑验证。
   - **防 UI 审美翻车**：严禁放手让 Codex 自由发挥 UI 设计或绕开既有组件/设计 token；UI 任务必须由 AGY 先定精确布局层级、复用组件/类名、断点与对比度，并用 `images` 直传 Playwright 现状截图或设计稿让 Codex 看图施工，在 `verify_commands` 前置检查 Tabs 互斥/深浅色动态切换/多断点溢出与裁切，改完仍须由 AGY 跑 Playwright 截屏目视验收。
-- **把控波次粒度与环境预设**：单轮聚焦 1–2 个强耦合子目标、4–8 个文件（5–15 分钟甜点），勿把多个松耦合问题硬塞进一轮；≤50 行、1–2 个文件的精准小修（含单轮交付后的小尾巴如漏 import、几行 CSS、UI 像素微调）由 AGY 本地直接闭环，不付 Codex 高推理前摇，下一轮自动注入的 `Workspace sync note` 会精确列出改动/已提交文件通知 Codex。首轮把本仓库已知的工具链/环境避坑项（本地二进制路径、可写临时目录变量、离线卡死的包管理器等）一次性写入 `context_packet.constraints`，大文件下载、拉起常驻服务或重试循环必须自带显式 `timeout` 上限并在退出前清理后台进程。
+- **把控波次粒度与环境预设**：单轮聚焦 1–2 个强耦合子目标、4–8 个文件（5–15 分钟甜点），勿把多个松耦合问题硬塞进一轮；**严格执行 AGY 自做阈值（仅 ≤50 行、1–2 个文件的精准小修由 AGY 本地直接闭环；禁止 AGY 越位亲手改写大段多文件源码或海量单测、反让 Codex 只当考官）**，下一轮自动注入的 `Workspace sync note` 会精确列出改动/已提交文件通知 Codex。首轮把本仓库已知的工具链/环境避坑项（本地二进制路径、可写临时目录变量、离线卡死的包管理器等）一次性写入 `context_packet.constraints`，大文件下载、拉起常驻服务或重试循环必须自带显式 `timeout` 上限并在退出前清理后台进程。
+- **测试分层节流**：开发与逐轮修复期间仅运行与改动直接相关的模块/用例级定向测试和类型检查，禁止每轮重跑耗时全仓测试套件（既烧时间又易因高并发挤压触发时序抖动误报）；全仓回归仅在最终封版收尾前执行一次。
 - **防 Codex 坏习惯污染 AGY 与代码库**：
   - 不主动把 Codex 的 `reasoning` 和冗长官僚辩解拉入 AGY 主对话，不轻信其主动提出的“防御性加抽象/加校验层”建议（除非有真机故障证据，一律由 AGY 拍板）；
   - 每轮合入前扫一遍 `turn_diff`，清掉废话/留痕注释、多余 `try/catch`、无意义哈希校验或绕开设计系统的硬编码样式，绝不让坏习惯沉淀进 git 成为后续先验。
@@ -16,4 +17,4 @@
 - 中大型任务用 `async:true` 或 `wait_seconds:0` 快速派发，通过 `await_command` 后台完成通知直接接回结果（`WaitMsBeforeAsync:500`，**省略 `NotificationTimeoutSeconds`**，不设盲定时唤醒、不快速轮询；操作见 cli-supervisor）。`timeout_seconds` 默认 3600（0 关闭墙钟），`idle_timeout_seconds` 默认 0（可显式设 600）。
 - 作业默认以独立进程运行（`COMMANDCODEX_DETACH_JOBS=true`），可跨宿主/MCP 重启存活；重启后按 `SessionStart` 提示的 `await_command`（或 `worker_wait`）无缝接续，异常硬中断会保留 `commands_run`、`recent_activity` 与 `stderr_tail`，且 `turn_number` 单调递增不重复。
 - 默认使用精简工具返回体（`detail:"compact"`，仅省略全仓无关脏文件列表、已完成作业命令明细与 `head_commit` 等冗余元数据，**不压缩任何对话上下文**；透出生效 `model`；摘要默认上限 6000 字符按 Markdown 代码块/表格/段落边界安全切分，被截断时用 `worker_inspect(section="last_message", offset=..., max_chars=200000)` 无限分页读取或读 `last_message_file`）；`wait.mjs` 实时播报 `verifying` 验证里程碑、`files=N` 改动数与 `same cmd Xm` / `repeated xN` / `timeout in Xm` 预警；`removed_untracked_files` 清理原有未跟踪文件不触发越界，`edited_ignored_files` 补报手工编辑的忽略文件（正常构建生成的 `.gitignore` 产物不触发越界）；`turn_usage` 为已知本轮增量，`session_usage` 为会话累计，超时缺基线时透出 `turn_usage_unavailable_reason` 与 `usage_delta_since_last_recorded`。
-- 最终通过与否始终由 AGY 按真实运行环境、真实 HTTP/E2E 和真实浏览器视觉截图判定，不轻信纯单测汇报。
+- 最终通过与否始终由 AGY 按真实运行环境、真实 HTTP/E2E 和真实浏览器视觉截图判定，不轻信纯单测汇报；`worker_review` 结构化裁决含 `APPROVE` / `REQUEST_CHANGES` / `INCOMPLETE`（缺失/非法 JSON 或非 `completed` 状态均落入 `INCOMPLETE`）。**审查 2 轮硬熔断与 AGY 裁决权**：严禁因连续 `fresh_session: true` 冷盲审陷入无限返工循环；同一任务链的 `worker_review` 最多执行 **2 轮**（Round 1 盲审暴露问题 → AGY 仅裁剪采纳真实核心缺陷派修 → Round 2 原则上复用审阅会话且仅按 Round 1 清单复验，禁止第 2 轮扩写新 Scope）。`REQUEST_CHANGES` 中的 `Low`/`Info` 与无真机故障证据的极端假设性防御挑剔，**由 AGY 直接行使裁决豁免权跳过不修**，并在最终交付注明边界；第 2 轮完成且本地定向/封版验证通过后即行收尾，不得继续第 3 轮冷盲审循环。

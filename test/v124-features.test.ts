@@ -285,6 +285,7 @@ test("read-only send filters inherited flags and sandbox notices follow the pair
   const first = await f.send("discuss", { permissionMode: "read-only" });
   assert.deepEqual(f.request.extraArgs, ["-c", "model=safe"]);
   assert.match(f.request.prompt, /Sandbox environment: mode=read-only/);
+  assert.match(f.request.prompt, /Avoid shell heredocs \(<<\)/);
   f.emit({ type: "thread.started", thread_id: "paired" });
   await f.finish(first);
   const next = await f.send("implement");
@@ -370,23 +371,26 @@ test("all seven MCP input schemas retain their constraints while optional nulls 
   const integer = (minimum: number, maximum: number) => ({ type: "integer", minimum, maximum });
   const timeout = { anyOf: [{ type: "number", const: 0 }, { type: "number", minimum: 10, maximum: 86400 }] };
   const detail = choices("compact", "full");
-  const control = { detail, job_id: string, conversation_id: string };
+  const lane = { type: "string", pattern: "^[a-z0-9][a-z0-9_-]{0,31}$" };
+  const prevReview = { type: "string", pattern: "^[a-zA-Z0-9_-]+$" };
+  const control = { detail, job_id: string, conversation_id: string, lane };
   const launch = {
-    detail, cwd: nonempty, conversation_id: string, worker: string, model: string, extra_args: strings, images: nonemptyStrings,
+    detail, cwd: nonempty, conversation_id: string, lane, worker: string, model: string, extra_args: strings, images: nonemptyStrings,
     reasoning_effort: choices("low", "medium", "high", "xhigh", "max"), wait_seconds: { type: "number", minimum: 0, maximum: 300 },
     timeout_seconds: timeout, idle_timeout_seconds: timeout, async: bool,
   };
   const packet = { goal: string, decisions: strings, constraints: strings, files: strings, verify_commands: strings };
   const properties: Record<string, Record<string, unknown>> = {
-    worker_send: { ...launch, message: nonempty, new_session: bool, network_access: bool, allowed_paths: nonemptyStrings,
+    worker_send: { ...launch, message: nonempty, new_session: bool, isolated: bool, network_access: bool, allowed_paths: nonemptyStrings,
       permission_mode: choices("inherit", "read-only", "workspace-write", "bypass"), on_failure: choices("report", "diagnose_and_fix"),
       acceptance_criteria: nonemptyStrings, verify_commands: nonemptyStrings, context_packet: { type: "object", properties: packet, additionalProperties: false } },
-    worker_review: { ...launch, base_ref: nonempty, structured: bool, fresh_session: bool, mode: choices("adversarial", "standard"), scope_hint: string, focus: string },
-    worker_session: { verbose: bool, action: choices("get", "reset", "bind", "list", "history"), conversation_id: string,
+    worker_review: { ...launch, base_ref: nonempty, structured: bool, fresh_session: bool, session_mode: choices("paired", "isolated", "fresh"),
+      previous_review_job: prevReview, mode: choices("adversarial", "standard"), scope_hint: string, focus: string },
+    worker_session: { verbose: bool, action: choices("get", "reset", "bind", "list", "history"), conversation_id: string, lane,
       session_id: string, cwd: string, worker: string, limit: integer(1, 200), offset: { type: "integer", minimum: 0 } },
     worker_status: { ...control, limit: integer(1, 50) }, worker_cancel: control,
     worker_wait: { ...control, wait_seconds: { type: "number", minimum: 1, maximum: 300 } },
-    worker_inspect: { job_id: nonempty, conversation_id: string,
+    worker_inspect: { job_id: nonempty, conversation_id: string, lane,
       section: choices("summary", "last_message", "events", "stderr", "prompt", "diff", "reasoning", "turn_diff", "failed_commands"),
       tail_lines: integer(1, 1000), offset: { type: "integer", minimum: 0 }, max_chars: integer(500, 200000) },
   };

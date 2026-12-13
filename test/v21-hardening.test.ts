@@ -16,6 +16,7 @@ import { forceKillProcessGroup, LINE_TRUNCATED_SUFFIX } from "../src/drivers/pro
 import { canonicalizeExistingPath, collectTouchedIgnoredFiles, findUnexpectedChangedFiles } from "../src/git/inspector.js";
 import { JobManager, projectBriefForMcp, type SendInput } from "../src/jobs/manager.js";
 import { COMPACT_BRIEF_MAX_BYTES } from "../src/jobs/projection.js";
+import { formatReviewFollowup } from "../src/jobs/review.js";
 import { createMcpServer } from "../src/mcp/server.js";
 import {
   acquireFileLock,
@@ -37,6 +38,17 @@ import { RunStore } from "../src/store/run-store.js";
 import type { DriverCallbacks, DriverExitResult, JobBrief, JobMeta, WorkerDriver, WorkerRunRequest } from "../src/types.js";
 
 const exec = promisify(execFile);
+
+test("previous_review_job distinguishes empty findings from missing or malformed evidence", () => {
+  assert.throws(() => formatReviewFollowup("old", undefined), /structured review findings/);
+  assert.throws(() => formatReviewFollowup("old", {
+    verdict: "INCOMPLETE", findings: [], parse_error: "bad JSON",
+  }), /structured review findings/);
+  const clean = formatReviewFollowup("old", { verdict: "APPROVE", findings: [] });
+  assert.match(clean, /APPROVE, 0 findings/);
+  assert.doesNotMatch(clean, /F1\./);
+  assert.match(clean, /current pinned scope/);
+});
 
 async function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
   let timer: NodeJS.Timeout | undefined;
@@ -1628,6 +1640,37 @@ test("MCP worker_send validates verify_commands minLength=1 while preserving esc
   assert.ok((await f.finish(missedJob)).warnings?.includes("verify_commands_unverified"));
 });
 
+test("verify_commands only removes exact handoff duplicates and preserves shell whitespace", async (t) => {
+  const f = managerFixture(t);
+  const job = await f.send({
+    contextPacket: { goal: "verify", verify_commands: ["npm run check", "echo foo\\ ", "npm run docs"] },
+    verifyCommands: ["npm run check", "echo foo\\", "npm run lint"],
+  });
+  const [handoff, contract] = f.requests[0].prompt.split("[Turn contract]");
+  assert.doesNotMatch(handoff, /npm run check/);
+  assert.ok(handoff.includes("- echo foo\\ \n- npm run docs"));
+  assert.ok(contract.includes("- npm run check\n- echo foo\\\n- npm run lint"));
+  await f.finish(job);
+});
+
+test("review prompts sample large scopes without changing the stored file set", async (t) => {
+  const f = managerFixture(t);
+  const git = (...args: string[]) => exec("git", args, { cwd: f.cwd, timeout: 5000 });
+  await git("init", "-q");
+  await git("-c", "user.name=Test", "-c", "user.email=test@example.test", "commit", "-qm", "base", "--allow-empty");
+  for (let i = 0; i < 25; i++) fs.writeFileSync(path.join(f.cwd, `file-${i}.ts`), "change");
+  await git("add", "-A");
+  const job = await f.manager.review({ cwd: f.cwd, baseRef: "HEAD", waitSeconds: 0 });
+  const evidence = f.requests[0].prompt.split("\n").find(line => line.startsWith("{\""))!;
+  const scope = JSON.parse(evidence);
+  assert.equal(scope.scope_files_count, 25);
+  assert.equal(scope.scope_files_sample.length, 20);
+  assert.equal(scope.scope_files, undefined);
+  assert.ok(scope.head_sha && scope.base_sha);
+  assert.equal(f.store.getMeta(job.job_id)?.review_scope?.scope_files?.length, 25);
+  await f.finish(job);
+});
+
 test("review prompts explicitly advertise INCOMPLETE alongside APPROVE and REQUEST_CHANGES", async (t) => {
   const f = managerFixture(t);
   for (const mode of ["standard", "adversarial"] as const) {
@@ -1638,6 +1681,7 @@ test("review prompts explicitly advertise INCOMPLETE alongside APPROVE and REQUE
     await f.finish(job);
     const req = f.requests.at(-1)!;
     assert.match(req.prompt, /APPROVE, REQUEST_CHANGES, or INCOMPLETE/);
+    assert.match(req.prompt, /only one JSON object/);
   }
 });
 
@@ -2148,6 +2192,32 @@ test("structured review rejects a clipped latest reply until a complete newer re
   }
 });
 
+test("projection preserves waiting, audit and failure evidence ahead of oversized details", () => {
+  const brief = {
+    job_id: "waiting", kind: "send", worker: "codex", status: "running", cwd: "/repo",
+    turn_number: 2, duration_ms: 90, session_id: "paired", phase: "testing", await_command: "node wait.mjs waiting",
+    current_activity: "🙂".repeat(40000), warnings: ["outside"], failed_commands: ["check"],
+    logs_truncated: true, reasoning_truncated: true, last_message_truncated: true,
+    watch_command: "watch", artifacts_dir: "/runs", git_evidence: {
+      is_git_repo: true, unexpected_changed_files: ["outside.ts"], error: "audit failed",
+      turn_changed_files: Array(3000).fill("large/path"),
+    },
+  } satisfies JobBrief & { failed_commands: string[] };
+  const projected = projectBriefForMcp(brief);
+  assert.ok(Buffer.byteLength(JSON.stringify(projected)) <= COMPACT_BRIEF_MAX_BYTES);
+  assert.equal(projected.await_command, brief.await_command);
+  assert.deepEqual(projected.git_evidence?.unexpected_changed_files, ["outside.ts"]);
+  assert.equal(projected.git_evidence?.error, "audit failed");
+  assert.deepEqual(projected.warnings, ["outside"]);
+  assert.deepEqual(projected.failed_commands, ["check"]);
+  assert.ok(projected.logs_truncated && projected.reasoning_truncated && projected.last_message_truncated);
+  assert.equal(projected.watch_command, undefined);
+  const oversized = projectBriefForMcp({ ...brief, warnings: ["x".repeat(37000), "important"] });
+  assert.ok(oversized.warnings?.includes("important"));
+  assert.equal(oversized.await_command, brief.await_command);
+  assert.ok(Buffer.byteLength(JSON.stringify(oversized)) <= COMPACT_BRIEF_MAX_BYTES);
+});
+
 test("compact MCP review fits the byte budget and inspect retains every finding", async (t) => {
   const f = managerFixture(t);
   const findings = [
@@ -2177,6 +2247,13 @@ test("compact MCP review fits the byte budget and inspect retains every finding"
   assert.equal(output, JSON.stringify(compact));
   assert.ok(Buffer.byteLength(output) <= COMPACT_BRIEF_MAX_BYTES);
   assert.equal(compact.review_result?.verdict, "REQUEST_CHANGES");
+  assert.equal(compact.last_message, undefined);
+  assert.equal(projectBriefForMcp({ ...done, review_result: { verdict: "APPROVE", findings: [] } }).last_message, undefined);
+  const incomplete = projectBriefForMcp({ ...done, last_message: "broken",
+    review_result: { verdict: "INCOMPLETE", findings: [], parse_error: "invalid" } });
+  assert.equal(incomplete.last_message, "broken");
+  assert.equal(incomplete.review_result?.parse_error, "invalid");
+  assert.equal(projectBriefForMcp({ ...done, review_result: undefined, last_message: "plain" }).last_message, "plain");
   assert.deepEqual(compact.review_result?.finding_counts, { critical: 1, high: 5, medium: 0, low: 36, info: 0 });
   assert.deepEqual(compact.review_result?.findings.map((item) => item.severity), ["critical", "high", "high", "high"]);
   assert.equal(compact.review_result?.findings_truncated, true);
@@ -2190,6 +2267,15 @@ test("compact MCP review fits the byte budget and inspect retains every finding"
   assert.ok(Buffer.byteLength(JSON.stringify(large)) <= COMPACT_BRIEF_MAX_BYTES);
   assert.equal(large.last_message_truncated, true);
   assert.deepEqual(large.review_result?.finding_counts, compact.review_result?.finding_counts);
+
+  const jobs = Array.from({ length: 50 }, (_, i) => ({ ...done, job_id: "job-" + i }));
+  t.mock.method(f.manager, "status", () => ({ binding: null, active_job_id: null, jobs }));
+  const list = await call("worker_status", { limit: 50 });
+  assert.ok(Buffer.byteLength(list) <= COMPACT_BRIEF_MAX_BYTES);
+  const result = JSON.parse(list);
+  assert.equal(result.truncated, true);
+  assert.deepEqual(result.jobs.map((row: JobBrief) => row.job_id), jobs.map(row => row.job_id));
+  assert.equal(result.jobs[0].review_result.verdict, "REQUEST_CHANGES");
 });
 
 test("a bwrap command that fails with exit 127 leaves job status, metadata and bridge clean", async (t) => {

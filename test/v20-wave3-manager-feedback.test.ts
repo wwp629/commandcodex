@@ -85,6 +85,71 @@ async function until(check: () => boolean, ms = 4000) {
   assert.ok(check());
 }
 
+test("only capable read-only jobs avoid stash and unchanged diff work, with pinned review and external edits", async (t) => {
+  const f = fixture(t);
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: f.cwd, timeout: 5000, encoding: "utf8" }).trim();
+  git("init", "-q");
+  for (const name of ["dirty", "external"]) fs.writeFileSync(path.join(f.cwd, name), "base\n");
+  git("add", "-A");
+  git("-c", "user.name=Test", "-c", "user.email=test@example.test", "commit", "-qm", "base");
+  const head = git("rev-parse", "HEAD");
+  fs.writeFileSync(path.join(f.cwd, "dirty"), "preexisting\n");
+  const trace = path.join(f.dir, "git-trace");
+  const old = process.env.GIT_TRACE;
+  process.env.GIT_TRACE = trace;
+  t.after(() => { if (old === undefined) delete process.env.GIT_TRACE; else process.env.GIT_TRACE = old; });
+  const commands = () => fs.readFileSync(trace, "utf8");
+  const readOnly = await f.send({ permissionMode: "read-only" });
+  const unchanged = await f.finish(readOnly);
+  assert.deepEqual(unchanged.git_evidence?.turn_changed_files, []);
+  assert.equal(unchanged.has_turn_diff, undefined);
+  assert.doesNotMatch(commands(), /stash create|diff --stat|diff --binary/);
+  const review = await f.manager.review({ conversationId: "pair", cwd: f.cwd, baseRef: "HEAD", waitSeconds: 0 });
+  fs.writeFileSync(path.join(f.cwd, "external"), "new\n");
+  const changed = await f.finish(review);
+  assert.equal(changed.review_scope?.head_sha, head);
+  assert.equal(changed.review_scope?.base_sha, head);
+  assert.deepEqual(changed.review_scope?.scope_files, ["dirty"]);
+  assert.deepEqual(changed.git_evidence?.turn_changed_files, ["external"]);
+  assert.doesNotMatch(commands(), /stash create/);
+  const write = await f.send({ permissionMode: "workspace-write", allowedPaths: [] });
+  fs.writeFileSync(path.join(f.cwd, "external"), "later\n");
+  const complete = await f.finish(write);
+  assert.match(complete.git_evidence?.turn_diff_stat ?? "", /external/);
+  assert.equal(complete.has_turn_diff, true);
+  const count = () => commands().match(/git stash create/g)?.length ?? 0;
+  assert.equal(count(), 2);
+  f.registry.register({ ...f.driver, capabilities: undefined });
+  await f.finish(await f.send({ permissionMode: "read-only" }));
+  assert.equal(count(), 4);
+});
+
+test("active index follows sends, independent reviews, failure and orphan recovery", async (t) => {
+  const f = fixture(t);
+  const index = () => f.bindings.get("pair")?.active_job_id;
+  const first = await f.send();
+  f.emit(first, thread("main"));
+  assert.equal(index(), first.job_id);
+  await f.finish(first);
+  assert.equal(index(), null);
+  const next = await f.send();
+  assert.equal(index(), next.job_id);
+  await f.manager.cancel(next.job_id);
+  assert.equal(index(), null);
+  const review = await f.manager.review({ cwd: f.cwd, conversationId: "pair", freshSession: true, waitSeconds: 0 });
+  assert.equal(index(), review.job_id);
+  await f.finish(review);
+  assert.equal(index(), null);
+  assert.equal(f.bindings.get("pair")?.session_id, "main");
+  f.registry.register({ ...f.driver, validateRequest() { throw new Error("invalid launch"); } });
+  await assert.rejects(f.send(), /invalid launch/);
+  assert.equal(index(), null);
+  f.createMeta("dead-job", { owner_pid: 2147483647, kind: "review" });
+  f.bindings.update("pair", binding => ({ ...binding, active_job_id: "dead-job" }));
+  assert.equal((f.manager.status("dead-job") as JobBrief).status, "failed");
+  assert.equal(index(), null);
+});
+
 test("usage diagnostics identify interrupted, unmeasured, changed, and mismatched session baselines", async (t) => {
   const f = fixture(t);
   const first = await f.send();
@@ -235,9 +300,15 @@ test("verification matches compound and wrapped commands, and bridge activity fl
   emit(command("started", "build", "/bin/bash -lc 'npm run build && npm test'"));
   assert.equal(record().phase, "verifying");
   assert.equal(record().verify_step, "1/2");
+  assert.equal(f.store.getMeta(job.job_id)?.verify_step, "1/2");
   emit(command("started", "test", "CI=test command exec env -u TRACE timeout 30 nice -n 1 nohup time npm test>results.txt"));
   assert.equal(record().verify_step, "2/2");
   assert.match(record().current_activity, /^verifying \(2\/2\):/);
+  assert.equal(f.store.getMeta(job.job_id)?.verify_step, "2/2");
+  const writes = t.mock.method(f.store, "writeMeta");
+  for (let i = 0; i < 100; i++) f.callbacks.get(job.job_id)!.onActivity?.();
+  assert.equal(writes.mock.callCount(), 0);
+  writes.mock.restore();
   const started = record().command_started_at;
   emit({ type: "item.updated", item: { type: "command_execution", id: "test", aggregated_output: "verifying output" } });
   assert.equal(record().command_started_at, started);
@@ -308,6 +379,37 @@ fs.statSync = (file, ...args) => {
   assert.match(lines()[3], /^\[hb\] 261s verifying verify=2\/2 files=2 \(timeout in 5m; idle 61s\)$/);
   fs.writeFileSync(f.recordPath(meta.job_id), JSON.stringify({ job_id: meta.job_id, status: "completed" }));
   assert.equal((await closed)[0], 0);
+});
+
+test("wait.mjs rechecks a replaced owner and catches missed finalizing and deadline events", { timeout: 10000 }, async (t) => {
+  const f = fixture(t);
+  const preload = path.join(f.dir, "missed-event.mjs");
+  fs.writeFileSync(preload, `import fs from "node:fs";
+fs.watch = () => ({ on() {}, close() {} });
+const read = fs.readFileSync;
+let first = true;
+fs.readFileSync = (file, ...args) => {
+  const data = read(file, ...args);
+  if (first && String(file).endsWith("handoff.json")) {
+    first = false;
+    const current = JSON.parse(data);
+    fs.writeFileSync(file, JSON.stringify({ ...current, owner_pid: process.pid, heartbeat_file: undefined }));
+    setTimeout(() => fs.writeFileSync(file, JSON.stringify({ status: "completed", saved: Date.now() })), 50);
+  }
+  return data;
+};`);
+  for (const phase of ["finalizing", "thinking"]) {
+    fs.writeFileSync(f.recordPath("handoff"), JSON.stringify({
+      job_id: "handoff", status: "running", owner_pid: 2147483647, heartbeat_file: "expired.hb",
+      phase, deadline_at: phase === "thinking" ? Date.now() + 5000 : undefined,
+    }));
+    const { stdout } = await exec(process.execPath, ["--import", preload, path.join(f.waitDir, "wait.mjs"), "handoff"], { timeout: 3500 });
+    const result = JSON.parse(stdout);
+    assert.equal(result.status, "completed");
+    const latency = Date.now() - result.saved;
+    t.diagnostic(phase + " missed-event wakeup " + latency + " ms");
+    assert.ok(latency < 1500, String(latency));
+  }
 });
 
 test("wait script retries transient JSON and compacts large terminal stdout", { timeout: 10000 }, async (t) => {
@@ -490,8 +592,12 @@ test("quick-fix commits appear in the next workspace sync note and controls pref
   fs.writeFileSync(path.join(f.cwd, "a.ts"), "export const a = 2;\n");
   fs.writeFileSync(path.join(f.cwd, "b.ts"), "export const b = 1;\n");
   const head = commit();
+  const writes = t.mock.method(fs, "writeFileSync");
   const next = await f.send();
   const prompt = f.requests.at(-1)!.prompt;
+  const promptPath = f.store.artifactPath(next.job_id, "prompt.md");
+  assert.equal(writes.mock.calls.filter(call => call.arguments[0] === promptPath).length, 1);
+  assert.equal(fs.readFileSync(promptPath, "utf8"), prompt);
   assert.ok(prompt.startsWith(`[Workspace sync note: repository changed since your last turn (HEAD=${head}, committed files: a.ts, b.ts; dirty files: none)`));
   await f.finish(next);
   assert.equal(f.bindings.get("pair")!.last_git_head, head);

@@ -107,6 +107,9 @@ test("WaitBridge generates a standalone sandbox command and wakes with compact t
   const completed = await f.finish(job);
   const { stdout } = await pending;
   assert.deepEqual(JSON.parse(stdout), JSON.parse(JSON.stringify(projectBriefForMcp(completed))));
+  assert.equal(stdout, JSON.stringify(JSON.parse(stdout)) + "\n");
+  const pretty = await exec(process.execPath, [path.join(f.config.waitDir!, "wait.mjs"), job.job_id, "--pretty", "--timeout", "2"], { timeout: 5000 });
+  assert.equal(pretty.stdout, JSON.stringify(JSON.parse(stdout), null, 2) + "\n");
   assert.equal(JSON.parse(stdout).commands_run, undefined);
   assert.equal(fs.statSync(f.config.waitDir!).mode & 0o777, 0o700);
   assert.equal(fs.readdirSync(f.config.waitDir!).some((name) => name.endsWith(".tmp")), false);

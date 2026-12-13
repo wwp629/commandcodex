@@ -69,6 +69,41 @@ test("SessionStart restores the pairing through the exact injectSteps contract w
   assert.deepEqual(manifest.SessionStart, [{ type: "command", command: "node ./hooks/session-start.mjs", timeout: 5 }]);
 });
 
+test("SessionStart uses active and idle indexes without scanning and falls back for foreign jobs", (t) => {
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "cc-hook-index-")));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const runs = path.join(dir, "runs");
+  const scans = path.join(dir, "scans");
+  const preload = path.join(dir, "observe.mjs");
+  fs.writeFileSync(preload, `import fs from "node:fs";
+const read = fs.readdirSync;
+fs.readdirSync = (file, ...args) => {
+  if (file === ${JSON.stringify(runs)}) fs.appendFileSync(${JSON.stringify(scans)}, "x");
+  return read(file, ...args);
+};`);
+  for (const job_id of ["active", "completed", "foreign"]) {
+    fs.mkdirSync(path.join(runs, job_id), { recursive: true });
+    fs.writeFileSync(path.join(runs, job_id, "meta.json"), JSON.stringify({
+      job_id, conversation_id: job_id === "foreign" ? "other" : "pair", cwd: dir, kind: "send",
+      status: job_id === "completed" ? "completed" : "running", owner_pid: process.pid,
+    }));
+  }
+  const notice = (active_job_id?: string | null) => {
+    fs.writeFileSync(path.join(dir, "bindings.json"), JSON.stringify({
+      pair: { conversation_id: "pair", session_id: "session", cwd: dir, active_job_id, latest_job_id: "completed" },
+    }));
+    return hook("session-start.mjs", { conversationId: "pair" }, {
+      COMMANDCODEX_HOME: dir, COMMANDCODEX_WAIT_DIR: path.join(dir, "wait"), NODE_OPTIONS: `--import="${preload}"`,
+    }).injectSteps[0].systemMessage.systemMessage;
+  };
+  assert.match(notice("active"), /last job: active/);
+  assert.match(notice(null), /last job: completed/);
+  assert.equal(fs.existsSync(scans), false);
+  assert.match(notice("foreign"), /last job: active/);
+  assert.match(notice(), /last job: active/);
+  assert.equal(fs.readFileSync(scans, "utf8"), "xx");
+});
+
 test("SessionStart offers one usable wait action for running jobs and the reply path for completed jobs", (t) => {
   const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "cc-session-live-")));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));

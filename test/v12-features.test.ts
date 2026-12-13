@@ -59,7 +59,7 @@ function fixture(t: TestContext, envOverrides: Record<string, string> = {}, usag
   const manager = new JobManager(config, store, bindings, registry);
   t.after(async () => {
     await manager.shutdown(100);
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
   });
   return {
     dir, cwd, config, store, bindings, registry, manager, callbacks, requests,
@@ -203,7 +203,7 @@ test("detached job survives MCP server restart, keeps wait.mjs alive, re-attache
         try { process.kill(pid, "SIGKILL"); } catch {}
       }
     }
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
   });
 
   const mcp1 = await connectMcp(mcpEnv);
@@ -319,7 +319,7 @@ test("a peer MCP started before the job keeps cancellation pending until the wor
         try { process.kill(pid, "SIGKILL"); } catch {}
       }
     }
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
   });
 
   const mcp1 = await connectMcp(mcpEnv);

@@ -82,6 +82,31 @@ test("Git snapshots detect dirty-to-dirty content, deletions, modes, renames, an
   assert.ok(!evidence.changed_files?.includes("ignored"));
 });
 
+test("lightweight snapshots distinguish staged, committed and untracked path changes without file signatures", async (t) => {
+  const cwd = await repository(t);
+  const snapshot = () => collectWorkspaceSnapshot(cwd, { lightweight: true });
+  const unborn = await snapshot();
+  fs.writeFileSync(path.join(cwd, "tracked"), "base");
+  await commit(cwd);
+  const clean = await snapshot();
+  assert.deepEqual(await collectTurnChangedFiles(unborn, clean), ["tracked"]);
+  fs.writeFileSync(path.join(cwd, "tracked"), "first");
+  await git(["add", "tracked"], cwd);
+  for (let i = 0; i < 80; i++) fs.writeFileSync(path.join(cwd, "untracked-" + i), "data");
+  const before = await snapshot();
+  assert.equal(before.baseline, clean.head);
+  assert.equal(Object.keys(before.untracked).length, 0);
+  assert.deepEqual(await collectTurnChangedFiles(before, await snapshot()), []);
+  fs.writeFileSync(path.join(cwd, "tracked"), "second");
+  await git(["add", "tracked"], cwd);
+  const after = await snapshot();
+  assert.equal(after.status, before.status);
+  assert.deepEqual(await collectTurnChangedFiles(before, after), ["tracked"]);
+  fs.unlinkSync(path.join(cwd, "untracked-2"));
+  fs.writeFileSync(path.join(cwd, "another"), "");
+  assert.deepEqual(await collectTurnChangedFiles(after, await snapshot()), ["another", "untracked-2"]);
+});
+
 test("NUL porcelain preserves special names and consumes rename source records", () => {
   assert.deepEqual(parseStatusFiles('R  new -> \"name\"\0old -> source\0?? dir/ file \0 M 中文\n.ts\0'), ["new -> \"name\"", "dir/ file ", "中文\n.ts"].sort());
 });

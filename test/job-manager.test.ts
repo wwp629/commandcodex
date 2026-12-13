@@ -260,6 +260,154 @@ test("JobManager injects Workspace sync note only when git fingerprint drifts be
   assert.match(t3.last_message ?? "", /turn 3$/);
 });
 
+test("isolated review_session resumes across managers and previous_review_job includes only bounded findings", async (t) => {
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "cc-review-session-")));
+  const requests: WorkerRunRequest[] = [];
+  const driver = completingDriver({
+    start(req, cb) {
+      requests.push(req);
+      const id = req.sessionId ?? "thread-" + requests.length;
+      const result = {
+        verdict: "REQUEST_CHANGES", summary: "FULL REPORT ".repeat(1000),
+        findings: Array.from({ length: 20 }, (_, index) => ({
+          severity: "high", file: "src/api.ts", line: index + 1, issue: "problem-" + index, suggestion: "LONG SUGGESTION".repeat(100),
+        })),
+      };
+      queueMicrotask(() => {
+        cb.onStdoutLine(JSON.stringify({ type: "thread.started", thread_id: id }));
+        cb.onStdoutLine(JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: JSON.stringify(result) } }));
+        cb.onExit({ exitCode: 0, signal: null });
+      });
+      return { pid: undefined, cancel() {} };
+    },
+  });
+  const { manager, store, bindingStore, registry, config } = setupCustomManager(dir, driver, 1024 * 1024);
+  const peer = new JobManager(config, store, bindingStore, registry);
+  t.after(async () => {
+    await Promise.all([manager.shutdown(100), peer.shutdown(100)]);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  const base = { cwd: dir, conversationId: "pair" };
+  const review = { ...base, sessionMode: "isolated" as const };
+  const send = await manager.send({ ...base, message: "first" });
+  const main = bindingStore.get("pair")!;
+  const first = await manager.review(review);
+  assert.equal(first.resumed_session, false);
+  assert.notEqual(first.session_id, send.session_id);
+  const paired = bindingStore.get("pair")!;
+  assert.equal(paired.review_session_id, first.session_id);
+  assert.equal(paired.review_worker, driver.name);
+  assert.equal(paired.latest_review_job_id, first.job_id);
+  for (const key of ["session_id", "turn_count", "turn_high_water", "last_session_turn_job_id"] as const) {
+    assert.equal(paired[key], main[key]);
+  }
+  const next = await manager.send({ ...base, message: "continue" });
+  assert.equal(next.turn_number, 2);
+  assert.equal(next.session_id, send.session_id);
+  const cold = await manager.review({ ...review, freshSession: true });
+  assert.equal(cold.resumed_session, false);
+  assert.equal(bindingStore.get("pair")!.review_session_id, first.session_id);
+  const prior = store.getMeta(first.job_id)!;
+  delete prior.review_result;
+  store.writeMeta(prior);
+  const second = await peer.review({ ...review, previousReviewJob: first.job_id });
+  assert.equal(second.resumed_session, true);
+  assert.equal(second.session_id, first.session_id);
+  assert.equal(second.parent_job_id, first.job_id);
+  assert.equal(second.turn_number, 2);
+  assert.equal(bindingStore.get("pair")!.latest_review_job_id, second.job_id);
+  const prompt = requests.at(-1)!.prompt;
+  assert.match(prompt, /F1\. \[high\] src\/api\.ts:1 problem-0/);
+  assert.match(prompt, /Showing 12 of 20/);
+  assert.match(prompt, /Prior scope/);
+  assert.doesNotMatch(prompt, /FULL REPORT|LONG SUGGESTION|problem-19/);
+  assert.ok(Buffer.byteLength(prompt) < 4096);
+  await assert.rejects(manager.review({ ...review, previousReviewJob: send.job_id }), /previous_review_job/);
+  await assert.rejects(manager.review({ ...review, conversationId: "other", previousReviewJob: first.job_id }), /previous_review_job/);
+  await assert.rejects(manager.review({ ...review, lane: "other", previousReviewJob: first.job_id }), /previous_review_job/);
+  await assert.rejects(manager.review({ ...review, previousReviewJob: "../bad" }), /previous_review_job/);
+  const fresh = await manager.review({ ...base, sessionMode: "fresh" });
+  assert.notEqual(fresh.session_id, second.session_id);
+  assert.equal(bindingStore.get("pair")!.latest_review_job_id, second.job_id);
+  const normal = await manager.review(base);
+  assert.equal(normal.session_id, send.session_id);
+  assert.equal(bindingStore.get("pair")!.turn_count, 2);
+  const unbound = { ...review, conversationId: "only-reviews" };
+  const standalone = await manager.review(unbound);
+  assert.equal((await peer.review(unbound)).session_id, standalone.session_id);
+  assert.equal(bindingStore.get("only-reviews"), undefined);
+});
+
+test("isolated read-only send never writes a new or existing implementation binding", async (t) => {
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "cc-isolated-send-")));
+  const { manager, repoDir, bindingStore } = setupManager(dir);
+  t.after(async () => { await manager.shutdown(100); fs.rmSync(dir, { recursive: true, force: true }); });
+  const base = { cwd: repoDir, conversationId: "pair", message: "work" };
+  const isolated = { ...base, isolated: true, permissionMode: "read-only" as const };
+  await assert.rejects(manager.send({ ...base, isolated: true, permissionMode: "workspace-write" }), /read-only/);
+  await manager.send(isolated);
+  assert.equal(bindingStore.get("pair"), undefined);
+  const main = await manager.send(base);
+  const before = fs.readFileSync(bindingStore.filePath, "utf8");
+  const job = await manager.send({ ...isolated, waitSeconds: 0 });
+  assert.equal(fs.readFileSync(bindingStore.filePath, "utf8"), before);
+  const done = await manager.wait(job.job_id, 5, "pair");
+  assert.equal(done.resumed_session, false);
+  assert.notEqual(done.session_id, main.session_id);
+  assert.equal(fs.readFileSync(bindingStore.filePath, "utf8"), before);
+  const resumed = await manager.send(base);
+  assert.equal(resumed.session_id, main.session_id);
+  assert.equal(resumed.turn_number, 2);
+});
+
+test("lane leases permit four concurrent Git worktrees and reject the same canonical root across managers", { timeout: 20000 }, async (t) => {
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "cc-worktree-lanes-")));
+  const { manager, repoDir, config, store, registry, bindingStore } = setupManager(dir);
+  const peer = new JobManager(config, store, bindingStore, registry, { skipOrphanScan: true });
+  t.after(async () => {
+    await Promise.all([manager.shutdown(500), peer.shutdown(500)]);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: repoDir, timeout: 5000, stdio: "pipe" });
+  git("init", "-q");
+  git("-c", "user.name=Test", "-c", "user.email=test@example.test", "commit", "--allow-empty", "-qm", "base");
+  const roots = [repoDir];
+  for (let i = 1; i < 5; i++) {
+    roots.push(path.join(dir, "tree-" + i));
+    git("worktree", "add", "--detach", "-q", roots[i], "HEAD");
+  }
+  const base = { conversationId: "parallel", message: "[SLEEP_FOREVER]", waitSeconds: 0, timeoutSeconds: 12 };
+  for (const lane of ["", "-bad", "A", "../bad", "x".repeat(33)]) {
+    await assert.rejects(manager.send({ ...base, lane, cwd: repoDir }), /lane/);
+  }
+  const jobs = await Promise.all(roots.slice(0, 4).map((cwd, index) =>
+    manager.send({ ...base, cwd, lane: "lane-" + index })));
+  for (const [i, job] of jobs.entries()) {
+    assert.equal(job.status, "running");
+    const meta = store.getMeta(job.job_id)!;
+    assert.equal(meta.lane, "lane-" + i);
+    assert.equal(meta.workspace_root, roots[i]);
+    assert.equal(meta.conversation_id, "parallel#lane:lane-" + i);
+    assert.equal((await manager.wait(undefined, 0, "parallel", undefined, meta.lane)).job_id, job.job_id);
+    assert.equal(manager.session({ action: "get", conversationId: "parallel", lane: meta.lane }).active_job_id, job.job_id);
+  }
+  const nested = path.join(roots[1], "nested");
+  const alias = path.join(dir, "alias");
+  fs.mkdirSync(nested);
+  fs.symlinkSync(nested, alias, "dir");
+  await assert.rejects(peer.send({ ...base, cwd: alias, lane: "clash" }), /active turn|busy/);
+  await assert.rejects(peer.send({ ...base, cwd: roots[4], lane: "extra" }), /limit.*4/);
+  await assert.rejects(peer.send({ ...base, cwd: roots[4] }), /limit.*4/);
+  assert.throws(() => manager.status(jobs[0].job_id, 10, "parallel", "lane-1"), /different conversation/);
+  await assert.rejects(manager.cancel(jobs[0].job_id, "parallel", "lane-1"), /different conversation/);
+  assert.equal((await manager.cancel(undefined, "parallel", "lane-0")).status, "cancelled");
+  const replacement = await peer.send({ ...base, cwd: roots[4], lane: "extra", message: "ok", waitSeconds: 5 });
+  assert.equal(replacement.status, "completed");
+  await Promise.all(jobs.slice(1).map((job, index) => manager.cancel(job.job_id, "parallel", "lane-" + (index + 1))));
+  assert.equal(bindingStore.get("parallel"), undefined);
+  assert.deepEqual(fs.readdirSync(path.join(config.runsDir, ".locks")), []);
+});
+
 test("JobManager worker_review reuses paired session by default and isolates fresh_session=true", async (t) => {
   const tmpDir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "cc-jm-review-")));
   t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
@@ -386,9 +534,14 @@ for (const stream of ["events", "stderr"] as const) {
     assert.equal((await manager.wait(initial.job_id, 0)).logs_truncated, true);
 
     callbacks.onStdoutLine(JSON.stringify({ type: "item.completed", item: {
+      type: "agent_message", text: "still responding",
+    } }));
+    assert.equal(store.getMeta(initial.job_id)?.phase, "responding");
+    assert.equal(flaggedWrites, 2);
+    callbacks.onStdoutLine(JSON.stringify({ type: "item.completed", item: {
       type: "agent_message", text: "final message after the log cap",
     } }));
-    assert.equal(flaggedWrites, 1);
+    assert.equal(flaggedWrites, 2);
     callbacks.onExit({ exitCode: 0, signal: null });
     const finished = await manager.wait(initial.job_id, 5);
     assert.equal(finished.status, "completed");

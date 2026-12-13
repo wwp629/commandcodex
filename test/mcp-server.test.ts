@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -15,11 +16,15 @@ process.stdin.setEncoding("utf8");
 process.stdin.on("data", (c) => { input += c; });
 process.stdin.on("end", () => {
   const isResume = args.includes("resume");
-  const sessionId = isResume ? args[args.length - 2] : "sess-e2e-1";
+  const sessionId = isResume ? args[args.length - 2] : input.includes("LANE_REVIEW") ? "sess-review" :
+    input.includes("LANE_SEND") ? "sess-lane" : "sess-e2e-1";
+  const text = input.includes("LANE_REVIEW")
+    ? JSON.stringify({ verdict: "REQUEST_CHANGES", findings: [{ severity: "high", issue: "inspect me" }] })
+    : (isResume ? "RESUMED:" : "NEW:") + input.trim();
   console.log(JSON.stringify({ type: "thread.started", thread_id: sessionId }));
   console.log(JSON.stringify({
     type: "item.completed",
-    item: { id: "a1", type: "agent_message", text: (isResume ? "RESUMED:" : "NEW:") + input.trim() }
+    item: { id: "a1", type: "agent_message", text }
   }));
   console.log(JSON.stringify({
     type: "turn.completed",
@@ -151,11 +156,58 @@ test("MCP Stdio server exposes 7 paired tools and runs 1:1 send/review/session/s
     assert.notEqual(reviewResponse.isError, true);
     assert.equal(timedReview.status, "completed");
 
+    const lane = { conversation_id: "conv-e2e", lane: "audit" };
+    const send = { ...lane, cwd: repoDir, message: "LANE_SEND" };
+    const review = { ...lane, cwd: repoDir, session_mode: "isolated", focus: "LANE_REVIEW" };
+    const { body: implementation } = await call("worker_send", send);
+    assert.equal(implementation.session_id, "sess-lane");
+    assert.equal((await call("worker_send", { ...send, isolated: true, permission_mode: "workspace-write" })).res.isError, true);
+    const { body: first } = await call("worker_review", review);
+    assert.equal(first.session_id, "sess-review");
+    const { body: second } = await call("worker_review", { ...review, previous_review_job: first.job_id });
+    assert.equal(second.resumed_session, true);
+    const { body: info } = await call("worker_session", { ...lane, action: "get" });
+    assert.equal(info.binding.session_id, implementation.session_id);
+    assert.equal(info.binding.review_session_id, first.session_id);
+    assert.equal(info.binding.latest_review_job_id, second.job_id);
+    assert.equal((await call("worker_status", lane)).body.jobs.length, 3);
+    assert.equal((await call("worker_wait", lane)).body.job_id, second.job_id);
+    const inspect = { ...lane, job_id: second.job_id, section: "prompt" };
+    assert.match((await call("worker_inspect", inspect)).body.content, /F1\. \[high\] inspect me/);
+    assert.equal((await call("worker_cancel", { ...lane, job_id: turn1.job_id })).res.isError, true);
+    const before = fs.readFileSync(bindingsFile, "utf8");
+    const { body: research } = await call("worker_send", {
+      ...send, isolated: true, permission_mode: "read-only", message: "research",
+    });
+    assert.equal(research.status, "completed");
+    assert.equal(research.resumed_session, false);
+    assert.equal(fs.readFileSync(bindingsFile, "utf8"), before);
+    assert.equal((await call("worker_session", { action: "get", conversation_id: "conv-e2e" })).body.binding.session_id, turn1.session_id);
+    for (const name of names) {
+      const args = name === "worker_send" ? send : name === "worker_review" ? review :
+        name === "worker_inspect" ? inspect : name === "worker_session" ? { ...lane, action: "get" } : lane;
+      const result = await client.callTool({ name, arguments: { ...args, lane: "bad/path" } });
+      assert.equal(result.isError, true, name);
+      assert.match(JSON.stringify(result.content), /lane/, name);
+    }
   } finally {
     await client.close().catch(() => {});
     await transport.close().catch(() => {});
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test("PreToolUse preserves lane during direct and wrapped conversation injection", () => {
+  const hook = path.resolve(import.meta.dirname, "../../plugin/hooks/inject-conversation.mjs");
+  const inject = (name: string, args: object) => JSON.parse(execFileSync(process.execPath, [hook], {
+    input: JSON.stringify({ conversationId: "trusted", toolCall: { name, args } }), encoding: "utf8", timeout: 5000,
+  })).overwrite;
+  const input = { lane: "ui", conversation_id: "wrong" };
+  const expected = { lane: "ui", conversation_id: "trusted" };
+  assert.deepEqual(inject("worker_send", input), expected);
+  assert.deepEqual(inject("call_mcp_tool", {
+    ServerName: "commandcodex", ToolName: "worker_review", Arguments: JSON.stringify(input),
+  }).Arguments, expected);
 });
 
 test("MCP loads configured workers, keeps warnings on stderr, and reports capped logs end-to-end", async () => {

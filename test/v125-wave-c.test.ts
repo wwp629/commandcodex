@@ -19,7 +19,7 @@ import { RunStore } from "../src/store/run-store.js";
 import type { DriverCallbacks, JobBrief, JobMeta, WorkerRunRequest } from "../src/types.js";
 
 function fixture(t: TestContext, bridge = true) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cc-wave-c-"));
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "cc-wave-c-")));
   const cwd = path.join(dir, "repo");
   const waitDir = path.join(dir, "wait");
   fs.mkdirSync(cwd);

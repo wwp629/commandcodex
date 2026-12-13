@@ -78,11 +78,12 @@ test("wait.mjs returns the concurrently published terminal record on heartbeat e
   ] as const) {
     fs.writeFileSync(record, JSON.stringify({ status: "running", ...owner }));
     await assert.rejects(exec(process.execPath, [script, jobId], { timeout: 5000 }), { code: 2 });
+    const resolvedRecord = fs.realpathSync(record);
     const publishAfterRead = `import fs from "node:fs";
 const read = fs.readFileSync;
 fs.readFileSync = (...args) => {
   const result = read(...args);
-  if (args[0] === ${JSON.stringify(record)}) {
+  if (args[0] === ${JSON.stringify(record)} || args[0] === ${JSON.stringify(resolvedRecord)}) {
     fs.readFileSync = read;
     fs.writeFileSync(args[0], JSON.stringify(${JSON.stringify(terminal)}));
   }

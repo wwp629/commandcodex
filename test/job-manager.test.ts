@@ -502,7 +502,8 @@ test("JobManager shutdown escalates to SIGKILL for SIGTERM-ignoring workers and 
   assert.ok("status" in status);
   assert.equal(status.status, "cancelled");
 
-  // Also test cancel -> immediate shutdown escalation.
+  // Also test cancel -> immediate shutdown semantics:
+  // 1) settled cancellation with a dead/fake pid must not escalate to forceKill;
   const runsDir = path.join(tmpDir, "runs2");
   const config = makeConfig("mock", runsDir, path.join(tmpDir, "bindings2.json"));
   const registry = new DriverRegistry();
@@ -522,5 +523,31 @@ test("JobManager shutdown escalates to SIGKILL for SIGTERM-ignoring workers and 
   const job2 = await mgr2.send({ message: "cancel then shutdown", cwd: repoDir, waitSeconds: 0 });
   await mgr2.cancel(job2.job_id);
   await mgr2.shutdown(200);
-  assert.equal(forceKillCalls, 1);
+  assert.equal(forceKillCalls, 0);
+
+  // 2) unsettled cancel still escalates to forceKill on immediate shutdown.
+  const runsDir3 = path.join(tmpDir, "runs3");
+  const config3 = makeConfig("mock", runsDir3, path.join(tmpDir, "bindings3.json"));
+  const registry3 = new DriverRegistry();
+  let unsettledForceKills = 0;
+  registry3.register({
+    name: "codex",
+    capabilities: { resume: true, readOnly: true },
+    takeoverCommand: (id) => `codex resume ${id}`,
+    checkHealth: async () => ({ ok: true, worker: "codex" }),
+    start: (_req, cb) => ({
+      pid: undefined,
+      cancel: () => {},
+      forceKill: () => {
+        unsettledForceKills++;
+        cb.onExit({ exitCode: null, signal: "SIGKILL" });
+      },
+    }),
+  });
+  const mgr3 = new JobManager(config3, new RunStore(runsDir3), new BindingStore(config3.bindingsFile), registry3);
+  const job3 = await mgr3.send({ message: "unsettled cancel then shutdown", cwd: repoDir, waitSeconds: 0 });
+  const pendingCancel = mgr3.cancel(job3.job_id);
+  await mgr3.shutdown(100);
+  assert.equal(unsettledForceKills, 1);
+  assert.equal((await pendingCancel).status, "cancelled");
 });

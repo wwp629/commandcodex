@@ -18,11 +18,26 @@ import { JobManager, projectBriefForMcp } from "../src/jobs/manager.js";
 import { WaitBridge } from "../src/jobs/wait-bridge.js";
 import { createMcpServer } from "../src/mcp/server.js";
 import { BindingStore } from "../src/store/binding-store.js";
+import { isDarwinNativeProbeAvailable, readProcessIdentity, setDarwinBackendForTests } from "../src/store/file-lock.js";
 import { RunStore } from "../src/store/run-store.js";
 import type { DriverCallbacks, JobBrief, WorkerDriver, WorkerRunRequest } from "../src/types.js";
 
 const exec = promisify(execFile);
 const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+async function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 function fixture(t: TestContext) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cc-v07-"));
@@ -367,12 +382,45 @@ test("launch rollback and orphan cancellation publish terminal bridge records", 
   assert.equal(JSON.parse(fs.readFileSync(path.join(f.config.waitDir!, "jobs", `${failed.job_id}.json`), "utf8")).status, "failed");
   const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { detached: true, stdio: "ignore" });
   const closed = once(child, "close");
-  t.after(() => child.kill("SIGKILL"));
-  const meta = { ...failed, job_id: "orphan-cancel", status: "running" as const, owner_pid: process.pid, pid: child.pid, pgid: child.pid };
+  let childExited = false;
+  child.once("exit", () => { childExited = true; });
+  t.after(() => {
+    setDarwinBackendForTests(undefined);
+    try { child.kill("SIGKILL"); } catch {}
+  });
+  const childPid = child.pid!;
+  const injectedDarwinBackend = process.platform === "darwin" && !isDarwinNativeProbeAvailable();
+  if (injectedDarwinBackend) {
+    const startUsec = 1_700_000_010_123_456;
+    setDarwinBackendForTests({
+      readBootId: () => "1700000001",
+      queryNative: (kind, id) => {
+        if (id !== childPid) return undefined;
+        let alive = !childExited;
+        if (alive) {
+          try { process.kill(childPid, 0); } catch { alive = false; }
+        }
+        if (!alive) return kind === "process" ? { exists: false } : [];
+        return kind === "process" ? { exists: true, state: "S", startUsec } : [{ state: "S", startUsec }];
+      },
+    });
+  }
+  const meta = { ...failed, job_id: "orphan-cancel", status: "running" as const, owner_pid: process.pid, pid: childPid, pgid: childPid, pid_identity: readProcessIdentity(childPid) };
   f.store.createRun(meta, "cancel");
   const other = new JobManager(f.config, f.store, f.bindings, f.registry);
-  const cancelled = await other.cancel(meta.job_id);
-  await closed;
+  let cancelled: JobBrief;
+  let signal: NodeJS.Signals | null;
+  try {
+    [cancelled, [, signal]] = await withTimeout(
+      Promise.all([other.cancel(meta.job_id), closed as Promise<[number | null, NodeJS.Signals | null]>]),
+      4000,
+      "orphan-cancel",
+    );
+  } finally {
+    if (injectedDarwinBackend) setDarwinBackendForTests(undefined);
+    try { child.kill("SIGKILL"); } catch {}
+  }
+  assert.ok(signal === "SIGTERM" || signal === "SIGKILL");
   assert.equal(cancelled.status, "cancelled");
   assert.equal(JSON.parse(fs.readFileSync(path.join(f.config.waitDir!, "jobs", `${meta.job_id}.json`), "utf8")).status, "cancelled");
 });

@@ -235,7 +235,7 @@ test("verification matches compound and wrapped commands, and bridge activity fl
   emit(command("started", "build", "/bin/bash -lc 'npm run build && npm test'"));
   assert.equal(record().phase, "verifying");
   assert.equal(record().verify_step, "1/2");
-  emit(command("started", "test", "CI=test env -u TRACE timeout 30 nice -n 1 nohup time command exec npm test>results.txt"));
+  emit(command("started", "test", "CI=test command exec env -u TRACE timeout 30 nice -n 1 nohup time npm test>results.txt"));
   assert.equal(record().verify_step, "2/2");
   assert.match(record().current_activity, /^verifying \(2\/2\):/);
   const started = record().command_started_at;
@@ -316,15 +316,16 @@ test("wait script retries transient JSON and compacts large terminal stdout", { 
   const record = f.recordPath(jobId);
   const observed = path.join(f.dir, "partial-read");
   const preload = path.join(f.dir, "observe.mjs");
+  fs.writeFileSync(record, "{");
+  const resolvedRecord = fs.realpathSync(record);
   fs.writeFileSync(preload, `import fs from "node:fs";
 const read = fs.readFileSync;
 fs.readFileSync = (file, ...args) => {
   const data = read(file, ...args);
-  if (file === ${JSON.stringify(record)} && data === "{") fs.writeFileSync(${JSON.stringify(observed)}, "");
+  if ((file === ${JSON.stringify(record)} || file === ${JSON.stringify(resolvedRecord)}) && data === "{") fs.writeFileSync(${JSON.stringify(observed)}, "");
   return data;
 };
 `);
-  fs.writeFileSync(record, "{");
   const script = path.join(f.waitDir, "wait.mjs");
   const pending = exec(process.execPath, ["--import", preload, script, jobId], { timeout: 6000 });
   void pending.catch(() => {});

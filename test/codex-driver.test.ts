@@ -211,7 +211,7 @@ test("structural extra arguments cannot change workspace or resume selection", (
 });
 
 test("takeover uses the configured binary and safely quotes cwd and session ID", (t) => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cc-quoted-"));
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "cc-quoted-")));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const cwd = path.join(dir, "repo ' $(not-executed)");
   fs.mkdirSync(cwd);

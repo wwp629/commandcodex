@@ -62,7 +62,7 @@ async function runDriver(
 }
 
 test("GenericExecDriver delivers the exact prompt on stdin, preserves argv, cwd, and env without a shell", async (t) => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cc-generic-"));
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "cc-generic-")));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const sentinel = path.join(dir, "shell-was-used");
   const literal = `$(touch '${sentinel}'); echo unsafe`;

@@ -59,15 +59,27 @@ function conversationJob(runs, jobId, conversationId) {
   }
 }
 
-function newestRunningJob(runs, conversationId) {
+function liveJob(meta, waitDir) {
+  if (meta?.status !== "running") return false;
+  const record = readJson(path.join(waitDir, "jobs", meta.job_id + ".json"));
+  if (record?.job_id === meta.job_id && hasLiveHeartbeat(waitDir, record)) return true;
+  return [meta.owner_pid, meta.pid].some(pid => {
+    if (!Number.isInteger(pid) || pid <= 0) return false;
+    try { process.kill(pid, 0); return true; }
+    catch (error) { return error.code === "EPERM"; }
+  });
+}
+
+function newestRunningJob(runs, conversationId, waitDir) {
   let entries;
   try { entries = fs.readdirSync(runs, { withFileTypes: true }); }
   catch { return undefined; }
-  return entries.filter((entry) => entry.isDirectory() && !entry.name.startsWith("."))
+  const running = entries.filter((entry) => entry.isDirectory() && !entry.name.startsWith("."))
     .map((entry) => conversationJob(runs, entry.name, conversationId))
     .filter((meta) => meta?.status === "running")
     .sort((a, b) => (b.created_at ?? "").localeCompare(a.created_at ?? "") ||
-      (b.timeline_sequence ?? 0) - (a.timeline_sequence ?? 0) || b.job_id.localeCompare(a.job_id))[0];
+      (b.timeline_sequence ?? 0) - (a.timeline_sequence ?? 0) || b.job_id.localeCompare(a.job_id));
+  return running.find(meta => liveJob(meta, waitDir)) ?? running[0];
 }
 
 function restoreNotice() {
@@ -82,15 +94,28 @@ function restoreNotice() {
     const saved = bindings && Object.hasOwn(bindings, conversationId) ? bindings[conversationId] : undefined;
     const binding = typeof saved?.session_id === "string" && saved.session_id && typeof saved.cwd === "string" ? saved : undefined;
     const runs = expand(readEnv("COMMANDCODEX_RUNS_DIR", mcpEnv) || path.join(stateDir, "runs"));
+    const waitDir = expand(readEnv("COMMANDCODEX_WAIT_DIR", mcpEnv) || defaultWaitDir());
     const boundJobId = binding?.latest_job_id || binding?.last_job_id;
-    let meta = conversationJob(runs, boundJobId, conversationId);
-    if (meta?.status !== "running") meta = newestRunningJob(runs, conversationId) ?? meta;
+    const activeId = binding?.active_job_id;
+    let meta;
+    let resolved = false;
+    for (const id of new Set([activeId, boundJobId, binding?.last_job_id])) {
+      const candidate = conversationJob(runs, id, conversationId);
+      if (!candidate) continue;
+      if (liveJob(candidate, waitDir) ||
+          (activeId === null && id === boundJobId && ["completed", "failed", "timed_out", "cancelled"].includes(candidate.status))) {
+        meta = candidate;
+        resolved = true;
+        break;
+      }
+      if (id === boundJobId) meta = candidate;
+    }
+    if (!resolved) meta = newestRunningJob(runs, conversationId, waitDir) ?? meta;
     if (!binding && !meta) return {};
     const jobId = meta?.job_id ?? boundJobId;
     const lastJob = meta ? ` (${meta.kind}, ${meta.status})` : "";
     const extraLines = [];
     if (meta?.status === "running") {
-      const waitDir = expand(readEnv("COMMANDCODEX_WAIT_DIR", mcpEnv) || defaultWaitDir());
       const waitScript = path.join(waitDir, "wait.mjs");
       const waitRecord = readJson(path.join(waitDir, "jobs", `${jobId}.json`));
       const lastReply = path.join(runs, jobId, "last-message.md");
@@ -99,7 +124,7 @@ function restoreNotice() {
       extraLines.push(`Active job phase: ${meta.phase || "running"}${act}`);
       if (["completed", "failed", "timed_out", "cancelled"].includes(waitRecord?.status) && fs.existsSync(lastReply)) {
         extraLines.push(`Last reply file: ${lastReply}`);
-      } else if (fs.existsSync(waitScript) && hasLiveHeartbeat(waitDir, waitRecord)) {
+      } else if (waitRecord?.job_id === jobId && fs.existsSync(waitScript) && hasLiveHeartbeat(waitDir, waitRecord)) {
         extraLines.push(`Resume waiting with await_command: ${quote(process.execPath)} ${quote(waitScript)} ${quote(jobId)}`);
       } else {
         extraLines.push(`Resume waiting with: worker_wait(job_id=${JSON.stringify(jobId)})`);
@@ -108,15 +133,22 @@ function restoreNotice() {
       const lastReply = path.join(runs, jobId, "last-message.md");
       if (fs.existsSync(lastReply)) extraLines.push(`Last reply file: ${lastReply}`);
     }
+    const worker = binding?.worker || meta?.worker || "codex";
+    const session = binding?.session_id || meta?.session_id || "pending";
+    const workspace = meta?.cwd ?? binding?.cwd;
+    const diagnostic = (binding && workspace !== binding.cwd) ||
+      (input.cwd && input.cwd !== workspace) || !meta?.cwd || !["running", "completed"].includes(meta.status);
     const message = [
-      binding ? "Restored commandcodex 1:1 pairing." : "Found a running commandcodex job.",
-      `Conversation: ${conversationId}`,
-      `Worker: ${binding?.worker || meta?.worker || "codex"}; session: ${binding?.session_id || meta?.session_id || "pending"}`,
-      `Workspace: ${meta?.cwd ?? binding?.cwd}`,
+      `${binding ? "Paired" : "Active"} ${worker} (${session}) @ ${workspace}`,
       `Send turns: ${binding?.turn_count ?? 0}; last job: ${jobId || "none"}${lastJob}`,
       ...extraLines,
-      "Continue through worker_send using this conversation ID. Check worker_status before starting another turn.",
-    ].join("\n");
+      ...(diagnostic ? [
+        `Conversation: ${conversationId}`,
+        `Workspace: ${workspace} (paired: ${binding?.cwd ?? "none"}, current: ${input.cwd ?? "unknown"})`,
+        meta?.error,
+        "Check worker_status before continuing with worker_send.",
+      ] : []),
+    ].filter(Boolean).join("\n");
     return { injectSteps: [{ systemMessage: { systemMessage: message, metadata: { user_markdown: message } } }] };
   } catch { return {}; }
 }

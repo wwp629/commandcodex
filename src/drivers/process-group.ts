@@ -1,38 +1,132 @@
 import { StringDecoder } from "node:string_decoder";
+import {
+  isProcessAlive,
+  isProcessGroupAlive,
+  snapshotProcessGroupMembers,
+  type ProcessGroupMemberSnapshot,
+} from "../store/file-lock.js";
 
 export const LINE_TRUNCATED_SUFFIX = "...(line truncated)";
 
+export interface ProcessGroupKillOptions {
+  expectedIdentity?: string;
+  strictIdentity?: boolean;
+  knownMembers?: ProcessGroupMemberSnapshot[];
+}
+
+function mergeGroupMembers(
+  base: ProcessGroupMemberSnapshot[] | undefined,
+  extra: ProcessGroupMemberSnapshot[] | undefined,
+): ProcessGroupMemberSnapshot[] {
+  if (!base?.length && !extra?.length) return [];
+  const merged = new Map<number, ProcessGroupMemberSnapshot>();
+  for (const member of [...(base ?? []), ...(extra ?? [])]) {
+    merged.set(member.pid, member);
+  }
+  return [...merged.values()];
+}
+
 /** Send SIGKILL to the child process group, falling back to the single pid. */
-export function forceKillProcessGroup(pid: number | undefined): void {
-  if (!pid || pid <= 0) return;
-  try {
-    process.kill(-pid, "SIGKILL");
-  } catch {
+export function forceKillProcessGroup(pid: number | undefined, options?: ProcessGroupKillOptions): boolean {
+  if (!pid || pid <= 0) return false;
+  if (!options?.strictIdentity) {
+    try {
+      process.kill(-pid, "SIGKILL");
+      return true;
+    } catch {
+      try {
+        process.kill(pid, "SIGKILL");
+        return true;
+      } catch {
+        return false;
+      }
+    }
+  }
+
+  let signaled = false;
+  let killedGroup = false;
+  if (isProcessGroupAlive(pid, options.expectedIdentity, { strictIdentity: true, knownMembers: options.knownMembers })) {
+    try {
+      process.kill(-pid, "SIGKILL");
+      killedGroup = true;
+      signaled = true;
+    } catch {
+      // Group may have exited; fall through to verified leader and known members.
+    }
+  }
+  if (!killedGroup && isProcessAlive(pid, options.expectedIdentity, { strictIdentity: true })) {
     try {
       process.kill(pid, "SIGKILL");
+      signaled = true;
     } catch {
       // Process already gone.
     }
   }
+  for (const member of options.knownMembers ?? []) {
+    if (isProcessAlive(member.pid, member.identity, { strictIdentity: true })) {
+      try {
+        process.kill(member.pid, "SIGKILL");
+        signaled = true;
+      } catch {
+        // Member already gone.
+      }
+    }
+  }
+  return signaled;
 }
 
 /** Terminate a process group, escalating to SIGKILL after the grace period. */
 export function killProcessGroup(
   pid: number | undefined,
   graceMs = 3000,
+  options?: ProcessGroupKillOptions,
 ): NodeJS.Timeout | undefined {
   if (!pid || pid <= 0) return undefined;
-  try {
-    process.kill(-pid, "SIGTERM");
-  } catch {
+  if (!options?.strictIdentity) {
+    try {
+      process.kill(-pid, "SIGTERM");
+    } catch {
+      try {
+        process.kill(pid, "SIGTERM");
+      } catch {
+        return undefined;
+      }
+    }
+
+    const timer = setTimeout(() => forceKillProcessGroup(pid), Math.max(50, graceMs));
+    timer.unref();
+    return timer;
+  }
+
+  const currentMembers = options.knownMembers !== undefined
+    ? []
+    : options.expectedIdentity
+      ? snapshotProcessGroupMembers(pid, options.expectedIdentity)
+      : [];
+  const mergedMembers = mergeGroupMembers(options.knownMembers, currentMembers);
+  let signaled = false;
+  if (isProcessGroupAlive(pid, options.expectedIdentity, { strictIdentity: true, knownMembers: mergedMembers })) {
+    try {
+      process.kill(-pid, "SIGTERM");
+      signaled = true;
+    } catch {
+      // Group signal failed; fall back only when verified leader is still alive.
+    }
+  }
+  if (!signaled && isProcessAlive(pid, options.expectedIdentity, { strictIdentity: true })) {
     try {
       process.kill(pid, "SIGTERM");
+      signaled = true;
     } catch {
       return undefined;
     }
   }
+  if (!signaled) return undefined;
 
-  const timer = setTimeout(() => forceKillProcessGroup(pid), Math.max(50, graceMs));
+  const timer = setTimeout(
+    () => forceKillProcessGroup(pid, { ...options, knownMembers: mergedMembers }),
+    Math.max(50, graceMs),
+  );
   timer.unref();
   return timer;
 }

@@ -71,7 +71,7 @@ export function createMcpServer(jobManager: JobManager): McpServer {
       context_packet: contextPacketSchema,
       acceptance_criteria: opt(z.array(z.string().trim().min(1)))
         .describe("Per-turn hard acceptance criteria injected on both fresh and resumed turns (e.g. 'movedF1 === 1.0')."),
-      verify_commands: opt(z.array(z.string().trim().min(1)))
+      verify_commands: opt(z.array(z.string().min(1).refine((s) => s.trim().length > 0, "must not be empty")))
         .describe("Per-turn verification commands the worker must run and report exact pass/fail results for."),
       on_failure: opt(z.enum(["report", "diagnose_and_fix"]))
         .describe("Per-turn failure handling: 'report' stops speculative edits and reports concrete root-cause evidence; 'diagnose_and_fix' diagnoses root cause and iteratively fixes within allowed_paths (up to 3 focused attempts)."),
@@ -144,7 +144,7 @@ export function createMcpServer(jobManager: JobManager): McpServer {
       base_ref: opt(z.string().trim().min(1)).describe("Git base ref resolved to pinned commits; review includes branch changes and current dirty files."),
       reasoning_effort: reasoningEffortSchema,
       images: imagesSchema,
-      structured: opt(z.boolean()).describe("Request and validate a trailing JSON review verdict (default true)."),
+      structured: opt(z.boolean()).describe("Request and validate a trailing JSON review verdict: APPROVE, REQUEST_CHANGES, or INCOMPLETE (default true; malformed/missing JSON or non-completed runs become INCOMPLETE — treat a review as passed ONLY when status === 'completed' and review_result.verdict === 'APPROVE')."),
       cwd: z.string().min(1).describe("Target repository directory to review."),
       conversation_id: opt(z.string())
         .describe("Current Antigravity conversation ID (auto-injected by hook)."),

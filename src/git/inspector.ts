@@ -213,19 +213,70 @@ export async function collectRemovedUntrackedFiles(
   return removed.sort();
 }
 
+/** Canonicalize the deepest existing ancestor of a path to resolve platform symlink aliases (e.g. /var -> /private/var). */
+export function canonicalizeExistingPath(target: string): string {
+  const resolved = path.resolve(target);
+  const tail: string[] = [];
+  let current = resolved;
+  while (true) {
+    try {
+      const canonical = fs.realpathSync.native(current);
+      return tail.length ? path.join(canonical, ...tail.reverse()) : canonical;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code !== "ENOENT" && code !== "ENOTDIR") return resolved;
+      const parent = path.dirname(current);
+      if (parent === current) return resolved;
+      tail.push(path.basename(current));
+      current = parent;
+    }
+  }
+}
+
+function canonicalizeParentPreservingLeaf(target: string): string {
+  const resolved = path.resolve(target);
+  const parent = path.dirname(resolved);
+  const canonicalParent = canonicalizeExistingPath(parent);
+  return parent === resolved ? canonicalParent : path.join(canonicalParent, path.basename(resolved));
+}
+
 export async function collectTouchedIgnoredFiles(
   repoRoot: string,
   jobCwd: string,
   filesTouched: string[],
 ): Promise<{ ignored: string[]; outsideRepo: string[]; error?: string }> {
-  const root = path.resolve(repoRoot), candidates = new Set<string>(), outsideRepo = new Set<string>();
+  const root = path.resolve(repoRoot);
+  const canonicalRoot = canonicalizeExistingPath(root);
+  const canonicalJobCwd = canonicalizeExistingPath(jobCwd);
+  const candidates = new Set<string>(), outsideRepo = new Set<string>();
   const outside = (relative: string) => !relative || relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative);
   try {
     for (const file of filesTouched) {
       let absolute = path.resolve(jobCwd, file);
       let relative = path.relative(root, absolute);
-      if (!file || outside(relative)) { outsideRepo.add(absolute); continue; }
-      for (let parent = path.dirname(absolute); parent !== root; parent = path.dirname(parent)) {
+      let rootForWalk = root;
+      if (!file) { outsideRepo.add(absolute); continue; }
+      if (outside(relative)) {
+        const rebased = !path.isAbsolute(file) ? path.resolve(canonicalJobCwd, file) : undefined;
+        const rebasedRel = rebased ? path.relative(canonicalRoot, rebased) : "";
+        if (rebased && !outside(rebasedRel)) {
+          absolute = rebased;
+          relative = rebasedRel;
+          rootForWalk = canonicalRoot;
+        } else {
+          const canonicalAbs = canonicalizeParentPreservingLeaf(absolute);
+          const canonicalRel = path.relative(canonicalRoot, canonicalAbs);
+          if (!outside(canonicalRel)) {
+            absolute = canonicalAbs;
+            relative = canonicalRel;
+            rootForWalk = canonicalRoot;
+          } else {
+            outsideRepo.add(absolute);
+            continue;
+          }
+        }
+      }
+      for (let parent = path.dirname(absolute); parent !== rootForWalk && parent !== path.dirname(parent); parent = path.dirname(parent)) {
         try {
           if ((await fs.promises.lstat(parent)).isSymbolicLink()) {
             let target: string;
@@ -236,7 +287,7 @@ export async function collectTouchedIgnoredFiles(
               break;
             }
             absolute = path.resolve(target, path.relative(parent, absolute));
-            relative = path.relative(root, absolute);
+            relative = path.relative(canonicalRoot, absolute);
             break;
           }
         } catch (err) {
@@ -437,9 +488,23 @@ function relativePath(value: string): string | undefined {
 export function findUnexpectedChangedFiles(files: string[], allowedPaths?: string[], cwdRelativePrefix = "", repoRoot?: string): string[] | undefined {
   if (allowedPaths === undefined) return undefined;
   const prefix = relativePath(cwdRelativePrefix) ?? ".";
+  const canonicalRoot = repoRoot ? canonicalizeExistingPath(repoRoot) : undefined;
   const allowed = allowedPaths.flatMap((entry) => {
     const absolute = path.isAbsolute(entry);
-    const value = relativePath(absolute && repoRoot ? path.relative(repoRoot, entry) : entry);
+    let value: string | undefined;
+    if (absolute && repoRoot) {
+      if (canonicalRoot) {
+        value = relativePath(path.relative(canonicalRoot, canonicalizeParentPreservingLeaf(entry)));
+        if (value === undefined && canonicalizeExistingPath(entry) === canonicalRoot) {
+          value = ".";
+        }
+      }
+      if (value === undefined) {
+        value = relativePath(path.relative(repoRoot, entry));
+      }
+    } else {
+      value = relativePath(entry);
+    }
     if (value === undefined) return [];
     if (absolute || prefix === "." || value === prefix || value.startsWith(`${prefix}/`)) return [value];
     return [value === "." ? prefix : `${prefix}/${value}`];

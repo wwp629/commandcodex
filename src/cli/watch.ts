@@ -12,7 +12,7 @@ import type { DriverRegistry } from "../drivers/driver.js";
 import { JsonlStreamParser } from "../drivers/jsonl-parser.js";
 import { createDriverRegistry } from "../drivers/registry.js";
 import { BindingStore } from "../store/binding-store.js";
-import { isProcessAlive, isProcessGroupAlive } from "../store/file-lock.js";
+import { isDarwinNativeProbeAvailable, isProcessAlive, isProcessGroupAlive } from "../store/file-lock.js";
 import { RunStore, aggregateConversationUsage, historyRow } from "../store/run-store.js";
 import type { AppConfig, ConversationUsageStats, JobBrief, JobMeta, ParsedEvent } from "../types.js";
 
@@ -652,6 +652,7 @@ export async function runDoctor(
     codex_config: codexConfig.values,
     extra_args: config.extraArgs,
     default_wait_seconds: config.defaultWaitSeconds,
+    darwin_process_probe: process.platform === "darwin" ? (isDarwinNativeProbeAvailable() ? "native_microsecond" : "ps_second_fallback") : "not_applicable",
     agy_version: agyVersion,
     drivers,
   };

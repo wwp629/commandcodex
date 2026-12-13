@@ -86,7 +86,7 @@ export function formatContextPacket(packet: ContextPacket, maxChars = 32000): st
 
 export function formatTurnContract(contract: TurnContract, maxChars?: number): string | undefined {
   const criteria = contract.acceptance_criteria?.map((s) => s.trim()).filter(Boolean) ?? [];
-  const commands = contract.verify_commands?.map((s) => s.trim()).filter(Boolean) ?? [];
+  const commands = contract.verify_commands?.filter((s) => s.trim().length > 0) ?? [];
   const onFailure = contract.on_failure;
   if (!criteria.length && !commands.length && !onFailure) return undefined;
 

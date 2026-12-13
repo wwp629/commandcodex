@@ -467,6 +467,13 @@ function asString(val: unknown): string | undefined {
   return typeof val === "string" && val.length > 0 ? val : undefined;
 }
 
+export function explicitCommandText(event: ParsedEvent): string | undefined {
+  if (event.commandFromOutput) return undefined;
+  if (!event.commandArgv) return event.command;
+  const raw = asRecord(event.raw);
+  return asString((asRecord(raw?.item) ?? raw)?.command);
+}
+
 function asNumber(val: unknown): number | undefined {
   return typeof val === "number" && Number.isFinite(val) ? val : undefined;
 }
@@ -626,7 +633,10 @@ export class JsonlStreamParser {
         if (pending && isIsolatedBwrapCommand(pending)) this.isolatedBwrapDetected = true;
         this.pendingCommands.delete(itemId);
       }
-      return { kind: "command", timestamp, itemId, status: "completed", command: "(oversized output truncated)" };
+      return {
+        kind: "command", timestamp, itemId, status: "completed",
+        command: "(oversized output truncated)", commandFromOutput: true,
+      };
     }
     return { kind: "warning", timestamp, text: "Oversized JSONL line truncated" };
   }
@@ -791,8 +801,9 @@ export class JsonlStreamParser {
     ) {
       const itemId = asString(item.id);
       const rawCmdArray = Array.isArray(item.cmd) ? item.cmd.map(safeToString) : undefined;
-      const bwrapInput = asString(item.command) ?? rawCmdArray;
-      const rawCommand = asString(item.command) ?? (rawCmdArray ? rawCmdArray.join(" ") : undefined);
+      const commandText = asString(item.command);
+      const bwrapInput = commandText ?? rawCmdArray;
+      const rawCommand = commandText ?? rawCmdArray?.join(" ");
       const command = rawCommand ?? asString(item.aggregated_output);
       const exitCode = asNumber(item.exit_code);
       const isCompleted =
@@ -838,6 +849,9 @@ export class JsonlStreamParser {
         timestamp,
         itemId,
         command,
+        ...(rawCmdArray ? { commandArgv: rawCmdArray } : {}),
+        ...(rawCommand === undefined && command !== undefined ? { commandFromOutput: true } : {}),
+        ...(eventType.startsWith("item.updated") ? { isUpdate: true } : {}),
         exitCode,
         status,
         raw: obj,

@@ -6,8 +6,9 @@ import { setTimeout as delay, setImmediate as nextTurn } from "node:timers/promi
 import { DEFAULT_MAX_BRIEF_CHARS, defaultWaitDir, expandHome, parseExtraArgs } from "../config.js";
 import type { DriverRegistry } from "../drivers/driver.js";
 import { resolveEffectiveCodexModel } from "../drivers/codex.js";
-import { isReconnectMessage, JsonlStreamParser, type JsonlSnapshot } from "../drivers/jsonl-parser.js";
+import { explicitCommandText, isReconnectMessage, JsonlStreamParser, type JsonlSnapshot } from "../drivers/jsonl-parser.js";
 import {
+  canonicalizeExistingPath,
   collectCommittedDiffFiles,
   collectFullDiff,
   collectGitEvidence,
@@ -26,7 +27,17 @@ import {
 } from "../git/inspector.js";
 import { activityFields } from "./activity.js";
 import { isJobHeartbeatAlive, WaitBridge, type WaitRunningContext } from "./wait-bridge.js";
-import { acquireFileLock, adoptFileLock, isProcessAlive, isProcessGroupAlive, readProcessIdentity, type FileLock } from "../store/file-lock.js";
+import {
+  acquireFileLock,
+  adoptFileLock,
+  darwinStrictIdentityNotice,
+  isProcessAlive,
+  isProcessGroupAlive,
+  readProcessIdentity,
+  snapshotProcessGroupMembers,
+  type FileLock,
+  type ProcessGroupMemberSnapshot,
+} from "../store/file-lock.js";
 import { forceKillProcessGroup, LINE_TRUNCATED_SUFFIX } from "../drivers/process-group.js";
 import { BindingStore } from "../store/binding-store.js";
 import {
@@ -67,6 +78,9 @@ const WAIT_HINT = "Still running. Wait with worker_wait(job_id) or inspect worke
 const ISOLATED_BWRAP_WARNING = "isolated_bwrap_run_detected";
 const ISOLATED_BWRAP_HINT =
   "Detected isolated bwrap execution (--ro-bind/--tmpfs/--overlay); real workspace build artifacts (e.g. dist/) may be stale. Verify or re-run build commands in the real workspace before E2E/visual verification.";
+const VERIFY_COMMANDS_UNVERIFIED_WARNING = "verify_commands_unverified";
+const VERIFY_COMMANDS_UNVERIFIED_HINT =
+  "One or more verify_commands were not observed completing cleanly with exit code 0; inspect worker output or re-run verification before accepting.";
 
 function mergeWarnings(...lists: Array<string[] | undefined>): string[] | undefined {
   const merged = [...new Set(lists.flatMap((list) => list ?? []))];
@@ -162,44 +176,173 @@ function clipLabel(value: string, maxChars: number): string {
   return compact.length <= maxChars ? compact : `${safeSliceHead(compact, maxChars - 3)}...`;
 }
 
-function formatCommandForActivity(command: string): string {
-  let display = command.trim();
-  const wrapper = /^(?:\/usr)?(?:\/bin\/)?(?:bash|sh|zsh)\s+-[A-Za-z]*c\s+(?:'([^']*)'|"((?:\\.|[^"\\])*)")$/;
-  for (let depth = 0; depth < 2; depth++) {
-    const match = wrapper.exec(display);
-    if (!match) break;
-    display = (match[1] ?? match[2].replace(/\\(["\\])/g, "$1")).trim();
+type ShellDialect = "bash" | "sh" | "zsh" | "unknown";
+
+function trimUnescapedTrailingHorizontalWs(text: string): string {
+  let end = text.length;
+  while (end > 0 && (text[end - 1] === " " || text[end - 1] === "\t")) {
+    let backslashes = 0;
+    for (let i = end - 2; i >= 0 && text[i] === "\\"; i--) backslashes++;
+    if (backslashes % 2 === 1) break;
+    end--;
   }
-  return display;
+  return text.slice(0, end);
+}
+
+function stripOuterTrailingTrivia(
+  text: string,
+  options?: { nestParamBraces?: boolean; allowAmpRedirect?: boolean },
+): string {
+  const split = splitTopLevelShellSegments(text, options);
+  if (split.hasAny || split.unbalanced || split.effectiveEnd >= text.length) return text;
+  return trimUnescapedTrailingHorizontalWs(text.slice(0, split.effectiveEnd));
+}
+
+function unwrapShellCommandWithDialect(command: string, strict = false): { command: string; dialect: ShellDialect } {
+  const wrapper = /^(?:\/usr)?(?:\/bin\/)?(bash|sh|zsh)[ \t]+-[leuxfip]*c[ \t]+(?:'([^']*)'|"((?:\\[\s\S]|[^"\\])*)")$/;
+  let dialect: ShellDialect = "unknown";
+  for (let depth = 0; depth < 2; depth++) {
+    const candidate = trimUnescapedTrailingHorizontalWs(stripOuterTrailingTrivia(command)).replace(/^[ \t]+/, "");
+    const match = wrapper.exec(candidate);
+    if (!match) break;
+    if (match[2] !== undefined) {
+      command = match[2];
+      dialect = match[1] as ShellDialect;
+      continue;
+    }
+    if (!strict) {
+      command = match[3].replace(/\\(["\\])/g, "$1");
+      dialect = match[1] as ShellDialect;
+      continue;
+    }
+    const script = match[3];
+    let unwrapped = "";
+    for (let i = 0; i < script.length; i++) {
+      const ch = script[i];
+      if (ch === "$" || ch === "`") return { command, dialect };
+      if (ch === "\\") {
+        const next = script[++i];
+        if (next === "\n") return { command, dialect };
+        if (!/["\\$`]/.test(next)) unwrapped += "\\";
+        unwrapped += next;
+      } else {
+        unwrapped += ch;
+      }
+    }
+    command = unwrapped;
+    dialect = match[1] as ShellDialect;
+  }
+  return { command, dialect };
+}
+
+function unwrapShellCommand(command: string, strict = false): string {
+  return unwrapShellCommandWithDialect(command, strict).command;
+}
+
+function formatCommandForActivity(command: string): string {
+  return unwrapShellCommand(command).trim();
 }
 
 type CommandPhase = "testing" | "editing" | "executing";
-const shellSegments = /(?:'[^']*'|"(?:\\[\s\S]|[^"\\])*"|\\[\s\S]|(?<![^\s;|&])#[^\n]*|[^'"\\;&|\n])+/g;
 const shellWords = /(?:'[^']*'|"(?:\\[\s\S]|[^"\\])*"|\\[\s\S]|[^'"\s\\])+/g;
-const wrapperOptions = new Map<string, string[]>([
-  ["env", ["-u", "--unset", "-C", "--chdir"]], ["timeout", ["-s", "--signal", "-k", "--kill-after"]],
-  ["nice", ["-n", "--adjustment"]], ["nohup", []], ["exec", ["-a"]], ["command", []],
-  ["time", ["-f", "--format", "-o", "--output"]],
+const shellAssignment = /^[A-Za-z_]\w*\+?=/;
+const shellControlWords = new Set([
+  "exit", "return", "exec", "eval", "source", ".", "if", "for", "while", "until", "case", "!",
+  "set", "setopt", "unsetopt", "shopt", "enable", "disable", "emulate", "coproc", "repeat", "select",
+  "foreach", "trap", "break", "continue", "alias", "function",
 ]);
+const wrapperOptions = new Map<string, {
+  flags: Set<string>; valueOpts: Set<string>; eqPrefixes?: string[]; consumesDuration?: boolean;
+}>([
+  ["env", {
+    flags: new Set(["-", "-i", "-0", "--ignore-environment", "--null"]),
+    valueOpts: new Set(["-u", "--unset", "-C", "--chdir"]), eqPrefixes: ["--unset=", "--chdir="],
+  }],
+  ["timeout", {
+    flags: new Set(["--preserve-status", "--foreground", "-v", "--verbose"]),
+    valueOpts: new Set(["-s", "--signal", "-k", "--kill-after"]),
+    eqPrefixes: ["--signal=", "--kill-after="], consumesDuration: true,
+  }],
+  ["nice", { flags: new Set(), valueOpts: new Set(["-n", "--adjustment"]), eqPrefixes: ["--adjustment="] }],
+  ["nohup", { flags: new Set(), valueOpts: new Set() }],
+  ["exec", { flags: new Set(["-c", "-l"]), valueOpts: new Set(["-a"]) }],
+  ["command", { flags: new Set(["-p"]), valueOpts: new Set() }],
+  ["builtin", { flags: new Set(), valueOpts: new Set() }],
+  ["time", {
+    flags: new Set(["-p", "-l", "-h"]), valueOpts: new Set(["-f", "--format", "-o", "--output"]),
+    eqPrefixes: ["--format=", "--output="],
+  }],
+]);
+const zshPrecommandModifiers = new Set(["noglob", "nocorrect", "-"]);
+const shellBuiltinWrappers = new Set(["exec", "command", "builtin"]);
 
-function invocationIndex(words: string[]): number {
+function describeWorkerTarget(meta: Pick<JobMeta, "pid" | "pgid" | "pid_identity">): string {
+  const pgid = meta.pgid ?? meta.pid;
+  const pidLive = isProcessAlive(meta.pid, meta.pid_identity);
+  const pgidLive = isProcessGroupAlive(pgid, meta.pid_identity);
+  if (pidLive && pgidLive && meta.pid !== undefined && pgid !== undefined && pgid !== meta.pid) {
+    return `worker pid ${meta.pid} / pgid ${pgid}`;
+  }
+  if (pidLive && meta.pid !== undefined) return `worker pid ${meta.pid}`;
+  if (!pidLive && pgidLive && pgid !== undefined) return `worker pgid ${pgid}`;
+  if (pgid !== undefined && meta.pid !== undefined && pgid !== meta.pid) {
+    return `worker pgid ${pgid} (pid ${meta.pid})`;
+  }
+  if (meta.pid !== undefined) return `worker pid ${meta.pid}`;
+  if (pgid !== undefined) return `worker pgid ${pgid}`;
+  return "worker";
+}
+
+function invocationIndex(
+  words: string[],
+  stopAtControl = false,
+  allowZshModifiers = false,
+  allowLeadingAssignments = true,
+  rawWords?: string[],
+  allowExecWrapper = false,
+): number {
   let i = 0;
+  let allowAssignments = allowLeadingAssignments;
+  let inShellBuiltinContext = allowLeadingAssignments;
+  let checkRawAssignment = Boolean(rawWords);
   while (i < words.length) {
     const word = words[i++];
-    if (/^[A-Za-z_]\w*=/.test(word)) continue;
-    const name = path.basename(word);
-    const options = wrapperOptions.get(name);
-    if (options) {
+    const assignmentToken = checkRawAssignment && rawWords ? rawWords[i - 1] : word;
+    if (allowAssignments && shellAssignment.test(assignmentToken)) continue;
+    if (stopAtControl && shellControlWords.has(word) && !(allowExecWrapper && inShellBuiltinContext && word === "exec")) {
+      return i - 1;
+    }
+    if (allowZshModifiers && zshPrecommandModifiers.has(word)) {
+      allowAssignments = false;
+      checkRawAssignment = false;
+      continue;
+    }
+    const base = path.basename(word);
+    const isPathQualified = word !== base;
+    const spec = stopAtControl && (isPathQualified || !inShellBuiltinContext) && shellBuiltinWrappers.has(base)
+      ? undefined
+      : wrapperOptions.get(base);
+    const wrapperIdx = i - 1;
+    if (!spec) return wrapperIdx;
+    let sawCommandPortablePath = false;
+    if (spec.flags.size > 0 || spec.valueOpts.size > 0 || Boolean(spec.eqPrefixes?.length)) {
       while (words[i]?.startsWith("-")) {
         const option = words[i++];
         if (option === "--") break;
-        if (name === "command" && /^-[^ -]*[vV]/.test(option)) return words.length;
-        if (options.includes(option)) i++;
+        if (base === "command" && option === "-p") sawCommandPortablePath = true;
+        if (spec.flags.has(option) || spec.eqPrefixes?.some((prefix) => option.startsWith(prefix))) continue;
+        if (!spec.valueOpts.has(option) || i >= words.length) return wrapperIdx;
+        i++;
       }
-      if (name === "timeout") i++;
-      continue;
     }
-    return i - 1;
+    if (spec.consumesDuration) {
+      if (i >= words.length) return wrapperIdx;
+      i++;
+    }
+    allowAssignments = base === "env";
+    inShellBuiltinContext = !isPathQualified && inShellBuiltinContext &&
+      (base === "time" || base === "builtin" || (base === "command" && !sawCommandPortablePath));
+    checkRawAssignment = false;
   }
   return words.length;
 }
@@ -223,7 +366,7 @@ function invocationPhase(words: string[]): CommandPhase {
 
 function commandPhase(command: string): CommandPhase {
   let phase: CommandPhase = "executing";
-  const segments = command.match(shellSegments) ?? [];
+  const { segments } = splitTopLevelShellSegments(command);
   for (const segment of segments) {
     const invoked = invocationPhase(parseExtraArgs(segment));
     if (invoked === "testing") return invoked;
@@ -232,34 +375,756 @@ function commandPhase(command: string): CommandPhase {
   return phase;
 }
 
+function isOnlyTrailingNewlinesAndComments(text: string, from: number): boolean {
+  let i = from;
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch === " " || ch === "\t" || ch === "\n") {
+      i++;
+    } else if (ch === "#") {
+      const nl = text.indexOf("\n", i);
+      if (nl === -1) return true;
+      i = nl + 1;
+    } else {
+      return false;
+    }
+  }
+  return true;
+}
+
+function splitTopLevelShellSegments(
+  text: string,
+  options?: { nestParamBraces?: boolean; allowAmpRedirect?: boolean },
+): {
+  segments: string[]; hasAny: boolean; onlyAnd: boolean; unbalanced: boolean; effectiveEnd: number;
+} {
+  const nestParamBraces = options?.nestParamBraces !== false;
+  const allowAmpRedirect = options?.allowAmpRedirect !== false;
+  const segments: string[] = [];
+  const frames: Array<{ kind: "root" | "$(" | "${" | "(" | "`" | "{"; quote: "'" | '"' | null; braceDepth?: number }> = [
+    { kind: "root", quote: null },
+  ];
+  let start = 0;
+  let hasAny = false;
+  let onlyAnd = true;
+  let wordStart = true;
+
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    const top = frames[frames.length - 1];
+    if (top.quote === "'") {
+      if (ch === "'") top.quote = null;
+      continue;
+    }
+    if (ch === "\\") {
+      if (text[++i] !== "\n") wordStart = false;
+      if (i === text.length) {
+        return { segments: [...segments, text.slice(start)], hasAny, onlyAnd: false, unbalanced: true, effectiveEnd: text.length };
+      }
+      continue;
+    }
+    if (ch === "$" && text[i + 1] === "(") {
+      frames.push({ kind: "$(", quote: null });
+      i++;
+      wordStart = true;
+      continue;
+    }
+    if (ch === "$" && text[i + 1] === "{") {
+      frames.push({ kind: "${", quote: null, braceDepth: 0 });
+      i++;
+      wordStart = false;
+      continue;
+    }
+    if (ch === "`") {
+      if (top.kind === "`" && top.quote === null) {
+        frames.pop();
+        wordStart = false;
+      } else {
+        frames.push({ kind: "`", quote: null });
+        wordStart = true;
+      }
+      continue;
+    }
+    if (top.quote === '"') {
+      if (ch === '"') top.quote = null;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      top.quote = ch;
+      wordStart = false;
+      continue;
+    }
+    if (top.kind === "${") {
+      if (nestParamBraces && ch === "{") {
+        top.braceDepth = (top.braceDepth ?? 0) + 1;
+        wordStart = false;
+        continue;
+      }
+      if (ch === "}") {
+        if (nestParamBraces && (top.braceDepth ?? 0) > 0) top.braceDepth!--;
+        else frames.pop();
+        wordStart = false;
+        continue;
+      }
+    }
+    const braceBoundary = wordStart && (i + 1 === text.length || /[ \t\n;]/.test(text[i + 1]));
+    if (top.kind !== "${" && (ch === "(" || (ch === "{" && braceBoundary))) {
+      frames.push({ kind: ch, quote: null });
+      wordStart = true;
+      continue;
+    }
+    if ((ch === ")" && (top.kind === "$(" || top.kind === "(")) ||
+      (ch === "}" && top.kind === "{" && braceBoundary)) {
+      frames.pop();
+      wordStart = top.kind === "(";
+      continue;
+    }
+    if (ch === "#" && wordStart && top.kind !== "${") {
+      const newline = text.indexOf("\n", i);
+      if (frames.length === 1) {
+        segments.push(text.slice(start, i));
+        if (newline === -1 || isOnlyTrailingNewlinesAndComments(text, newline + 1)) {
+          return { segments, hasAny, onlyAnd, unbalanced: false, effectiveEnd: i };
+        }
+        hasAny = true;
+        onlyAnd = false;
+        start = newline + 1;
+      }
+      i = newline === -1 ? text.length : newline;
+      wordStart = true;
+      continue;
+    }
+    if (frames.length === 1) {
+      if (((ch === ">" || ch === "<") && text[i + 1] === "&") ||
+          (ch === ">" && text[i + 1] === "|") ||
+          (allowAmpRedirect && ch === "&" && text[i + 1] === ">")) {
+        i++;
+        wordStart = true;
+        continue;
+      }
+      if (ch === "&" || ch === "|" || ch === ";" || ch === "\n") {
+        if (ch === "\n" && isOnlyTrailingNewlinesAndComments(text, i + 1)) {
+          segments.push(text.slice(start, i));
+          return { segments, hasAny, onlyAnd, unbalanced: false, effectiveEnd: i };
+        }
+        segments.push(text.slice(start, i));
+        const and = ch === "&" && text[i + 1] === "&";
+        hasAny = true;
+        onlyAnd &&= and;
+        if (and || (ch === "|" && text[i + 1] === "|")) i++;
+        if (and) {
+          while (i + 1 < text.length) {
+            if (text[i + 1] === " " || text[i + 1] === "\t" || text[i + 1] === "\n") {
+              i++;
+            } else if (text[i + 1] === "#") {
+              const nl = text.indexOf("\n", i + 1);
+              if (nl === -1) {
+                i = text.length - 1;
+                break;
+              }
+              i = nl;
+            } else {
+              break;
+            }
+          }
+          if (i + 1 >= text.length) {
+            return { segments: [...segments, ""], hasAny, onlyAnd: false, unbalanced: true, effectiveEnd: text.length };
+          }
+        }
+        start = i + 1;
+        wordStart = true;
+        continue;
+      }
+    }
+    wordStart = /[ \t\n<>&|;)]/.test(ch);
+  }
+  segments.push(text.slice(start));
+  const unbalanced = frames.length > 1 || frames[0].quote !== null;
+  return { segments, hasAny, onlyAnd: onlyAnd && !unbalanced, unbalanced, effectiveEnd: text.length };
+}
+
+function extractSegmentCommandWords(segment: string): string[] {
+  const redirection = /(?:&>>?|\d*(?:>&|<&|<>|>>|>\||<<<?)|(?:\d+>|\d+<|>(?!\()|<(?!\()))/y;
+  const word = /(?:'[^']*'|"(?:\\[\s\S]|[^"\\])*"|\\[\s\S]|&(?!>)|[^'"\s\\<>&])+/y;
+  const words: string[] = [];
+  for (let i = 0; i < segment.length;) {
+    if (/\s/.test(segment[i])) {
+      i++;
+      continue;
+    }
+    redirection.lastIndex = i;
+    const redirected = redirection.test(segment);
+    if (redirected) {
+      i = redirection.lastIndex;
+      while (i < segment.length && /[ \t]/.test(segment[i])) i++;
+    }
+    word.lastIndex = i;
+    const token = word.exec(segment);
+    if (!token) return [];
+    if (!redirected) words.push(token[0]);
+    i = word.lastIndex;
+  }
+  return words;
+}
+
+function staticCommandWord(rawWord: string | undefined): string | undefined {
+  if (!rawWord) return undefined;
+  const parsed = parseStaticShellArgv(rawWord);
+  return parsed?.length === 1 && parsed[0].length > 0 ? parsed[0] : undefined;
+}
+
+function parseStaticShellArgv(text: string): string[] | undefined {
+  const argv: string[] = [];
+  let word = "";
+  let started = false;
+  let seenEquals = false;
+  let quotedBeforeEquals = false;
+  let quote: "'" | '"' | undefined;
+  const finishWord = (): boolean => {
+    if (!started) return true;
+    if (argv.length === 0 && !quotedBeforeEquals && shellAssignment.test(word)) return false;
+    argv.push(word);
+    word = "";
+    started = false;
+    seenEquals = false;
+    quotedBeforeEquals = false;
+    return true;
+  };
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === "\\" && quote !== "'") {
+      const next = text[++i];
+      if (next === undefined) return undefined;
+      if (next === "\n") continue;
+      if (quote === '"' && !/["\\$`]/.test(next)) word += "\\";
+      word += next;
+      started = true;
+      if (!seenEquals) quotedBeforeEquals = true;
+    } else if (quote) {
+      if (ch === quote) quote = undefined;
+      else if (quote === '"' && (ch === "$" || ch === "`")) return undefined;
+      else word += ch;
+    } else if (ch === "'" || ch === '"') {
+      quote = ch;
+      started = true;
+      if (!seenEquals) quotedBeforeEquals = true;
+    } else if (ch === " " || ch === "\t") {
+      if (!finishWord()) return undefined;
+    } else if (/[;&|\n<>$`*?\[~(){}]/.test(ch) || (ch === "#" && !started)) {
+      return undefined;
+    } else {
+      if (ch === "=" && !seenEquals) seenEquals = true;
+      word += ch;
+      started = true;
+    }
+  }
+  if (quote) return undefined;
+  if (!finishWord()) return undefined;
+  return argv;
+}
+
+function normalizeOutsideQuotes(text: string, nestParamBraces = true): string {
+  let normalized = "";
+  const frames: Array<{ kind: "root" | "$(" | "${" | "`" | "("; quote: "'" | '"' | null; braceDepth?: number }> = [
+    { kind: "root", quote: null },
+  ];
+  let space = false;
+  let wordStart = true;
+  const pushChar = (value: string) => {
+    if (space && normalized) normalized += " ";
+    space = false;
+    normalized += value;
+  };
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    const top = frames[frames.length - 1];
+    if (top.quote === "'") {
+      pushChar(ch);
+      if (ch === "'") top.quote = null;
+      wordStart = false;
+      continue;
+    }
+    if (ch === "\\" && i + 1 < text.length) {
+      const next = text[++i];
+      pushChar(ch + next);
+      if (next !== "\n") wordStart = false;
+      continue;
+    }
+    if (top.quote === null && top.kind !== "${" && ch === "#" && wordStart) {
+      const newline = text.indexOf("\n", i);
+      const commentEnd = newline === -1 ? text.length : newline + 1;
+      pushChar(text.slice(i, commentEnd));
+      i = commentEnd - 1;
+      wordStart = true;
+      continue;
+    }
+    if (ch === "$" && text[i + 1] === "(") {
+      pushChar("$(");
+      frames.push({ kind: "$(", quote: null });
+      i++;
+      wordStart = true;
+      continue;
+    }
+    if (ch === "$" && text[i + 1] === "{") {
+      pushChar("${");
+      frames.push({ kind: "${", quote: null, braceDepth: 0 });
+      i++;
+      wordStart = false;
+      continue;
+    }
+    if (ch === "`") {
+      pushChar("`");
+      if (top.kind === "`" && top.quote === null) {
+        frames.pop();
+        wordStart = false;
+      } else {
+        frames.push({ kind: "`", quote: null });
+        wordStart = true;
+      }
+      continue;
+    }
+    if (top.quote === '"') {
+      pushChar(ch);
+      if (ch === '"') top.quote = null;
+      wordStart = false;
+      continue;
+    }
+    if (frames.length === 1 && (ch === " " || ch === "\t")) {
+      space = true;
+      wordStart = true;
+      continue;
+    }
+    pushChar(ch);
+    if (ch === "'" || ch === '"') {
+      top.quote = ch;
+      wordStart = false;
+    } else if (top.kind === "${") {
+      if (nestParamBraces && ch === "{") top.braceDepth = (top.braceDepth ?? 0) + 1;
+      else if (ch === "}") {
+        if (nestParamBraces && (top.braceDepth ?? 0) > 0) top.braceDepth!--;
+        else frames.pop();
+      }
+      wordStart = false;
+    } else if (frames.length > 1 && top.kind !== "`") {
+      if (ch === "(") {
+        frames.push({ kind: "(", quote: null });
+        wordStart = true;
+      } else if (ch === ")" && (top.kind === "$(" || top.kind === "(")) {
+        frames.pop();
+        wordStart = top.kind === "(";
+      } else {
+        wordStart = /[ \t\n<>&|;)]/.test(ch);
+      }
+    } else {
+      wordStart = /[ \t\n<>&|;)]/.test(ch);
+    }
+  }
+  return normalized;
+}
+
+function isRedirectionOnlySuffix(suffix: string, allowAmpRedirect = true): boolean {
+  let i = 0;
+  const len = suffix.length;
+  const skipWs = () => {
+    while (i < len && (suffix[i] === " " || suffix[i] === "\t")) i++;
+  };
+  const consumeWord = (): boolean => {
+    if (i >= len) return false;
+    let consumed = false;
+    while (i < len) {
+      const ch = suffix[i];
+      if (ch === " " || ch === "\t" || ch === "\n" || ch === "\r" ||
+          ch === ";" || ch === "|" || ch === "&" || ch === "<" || ch === ">" || ch === "(" || ch === ")") {
+        break;
+      }
+      consumed = true;
+      if (ch === "'") {
+        const close = suffix.indexOf("'", i + 1);
+        if (close < 0) return false;
+        i = close + 1;
+      } else if (ch === '"') {
+        i++;
+        let closed = false;
+        while (i < len) {
+          if (suffix[i] === "\\") {
+            if (i + 1 >= len) return false;
+            i += 2;
+          } else if (suffix[i] === '"') {
+            i++;
+            closed = true;
+            break;
+          } else {
+            i++;
+          }
+        }
+        if (!closed) return false;
+      } else if (ch === "\\") {
+        if (i + 1 >= len || suffix[i + 1] === "\n") return false;
+        i += 2;
+      } else {
+        i++;
+      }
+    }
+    return consumed;
+  };
+
+  while (i < len) {
+    const beforeWs = i;
+    skipWs();
+    const hadWs = i > beforeWs;
+    if (i >= len) return true;
+    const opMatch = (allowAmpRedirect ? /^(?:&>>?|\d*(?:>&|<&|<>|>\||>>?|<<<?|<))/ : /^\d*(?:>&|<&|<>|>\||>>?|<)/).exec(suffix.slice(i));
+    if (!opMatch) return false;
+    const op = opMatch[0];
+    if (/^\d/.test(op) && !hadWs) return false;
+    if (/^\d*[><]$/.test(op) && suffix[i + op.length] === "(") return false;
+    i += op.length;
+    if (op.endsWith(">&") || op.endsWith("<&")) {
+      const targetMatch = /^(?:\d+|-)(?=$|[ \t<>])/.exec(suffix.slice(i));
+      if (targetMatch) {
+        i += targetMatch[0].length;
+        continue;
+      }
+    }
+    skipWs();
+    if (!consumeWord()) return false;
+  }
+  return true;
+}
+
+function stripShellLineContinuations(cmd: string, nestParamBraces = true): string {
+  let out = "";
+  const frames: Array<{ kind: "root" | "$(" | "${" | "`" | "("; quote: "'" | '"' | null; braceDepth?: number }> = [
+    { kind: "root", quote: null },
+  ];
+  let inComment = false;
+  let wordStart = true;
+  for (let i = 0; i < cmd.length; i++) {
+    const ch = cmd[i];
+    const top = frames[frames.length - 1];
+    if (inComment) {
+      out += ch;
+      if (ch === "\n") {
+        inComment = false;
+        wordStart = true;
+      }
+      continue;
+    }
+    if (top.quote === "'") {
+      out += ch;
+      if (ch === "'") top.quote = null;
+      wordStart = false;
+      continue;
+    }
+    if (ch === "$" && cmd[i + 1] === "(") {
+      out += "$(";
+      frames.push({ kind: "$(", quote: null });
+      i++;
+      wordStart = true;
+      continue;
+    }
+    if (ch === "$" && cmd[i + 1] === "{") {
+      out += "${";
+      frames.push({ kind: "${", quote: null, braceDepth: 0 });
+      i++;
+      wordStart = false;
+      continue;
+    }
+    if (ch === "`") {
+      out += "`";
+      if (top.kind === "`" && top.quote === null) {
+        frames.pop();
+        wordStart = false;
+      } else {
+        frames.push({ kind: "`", quote: null });
+        wordStart = true;
+      }
+      continue;
+    }
+    if (ch === "\\") {
+      if (cmd[i + 1] === "\n") {
+        i++;
+        continue;
+      }
+      if (i + 1 < cmd.length) {
+        out += ch + cmd[++i];
+        wordStart = false;
+        continue;
+      }
+    }
+    if (top.quote === '"') {
+      out += ch;
+      if (ch === '"') top.quote = null;
+      wordStart = false;
+      continue;
+    }
+    if (top.kind !== "${" && ch === "#" && wordStart) {
+      inComment = true;
+      out += ch;
+      continue;
+    }
+    out += ch;
+    if (ch === "'" || ch === '"') {
+      top.quote = ch;
+      wordStart = false;
+    } else if (top.kind === "${") {
+      if (nestParamBraces && ch === "{") top.braceDepth = (top.braceDepth ?? 0) + 1;
+      else if (ch === "}") {
+        if (nestParamBraces && (top.braceDepth ?? 0) > 0) top.braceDepth!--;
+        else frames.pop();
+      }
+      wordStart = false;
+    } else if (frames.length > 1 && top.kind !== "`") {
+      if (ch === "(") {
+        frames.push({ kind: "(", quote: null });
+        wordStart = true;
+      } else if (ch === ")" && (top.kind === "$(" || top.kind === "(")) {
+        frames.pop();
+        wordStart = top.kind === "(";
+      } else {
+        wordStart = /[\s;|&()<>{}]/.test(ch);
+      }
+    } else {
+      wordStart = /[\s;|&()<>{}]/.test(ch);
+    }
+  }
+  return out;
+}
+
+function matchVerifyCommands(
+  command: string,
+  verifyCommands: string[] | undefined,
+  commandArgv?: string[],
+): Array<{ index: number; safePass: boolean }> {
+  if (!verifyCommands?.length) return [];
+  if (commandArgv !== undefined && command.trim().length > 0) {
+    const argvMatches = new Map(matchVerifyCommands("", verifyCommands, commandArgv).map((match) => [match.index, match.safePass]));
+    return matchVerifyCommands(command, verifyCommands).flatMap(({ index, safePass }) =>
+      argvMatches.has(index) ? [{ index, safePass: safePass && argvMatches.get(index) === true }] : []);
+  }
+
+  const collapseWithDialect = (cmd: string, initialDialect: ShellDialect = "unknown"): { command: string; dialect: ShellDialect } => {
+    const outerNest = initialDialect !== "bash" && initialDialect !== "sh";
+    const unwrapped = unwrapShellCommandWithDialect(stripShellLineContinuations(cmd, outerNest), true);
+    const resolvedDialect = unwrapped.dialect !== "unknown" ? unwrapped.dialect : initialDialect;
+    const resolvedNest = resolvedDialect !== "bash" && resolvedDialect !== "sh";
+    const collapsed = stripShellLineContinuations(unwrapped.command, resolvedNest);
+    return {
+      command: stripOuterTrailingTrivia(collapsed, {
+        nestParamBraces: resolvedNest,
+        allowAmpRedirect: resolvedDialect !== "sh",
+      }),
+      dialect: resolvedDialect,
+    };
+  };
+  const normalizeExpected = (raw: string): { cmd: string; canonical?: string; dialect: ShellDialect } => {
+    const { command: collapsed, dialect } = collapseWithDialect(raw);
+    const nest = dialect !== "bash" && dialect !== "sh";
+    const split = splitTopLevelShellSegments(collapsed, { nestParamBraces: nest, allowAmpRedirect: dialect !== "sh" });
+    const effective = collapsed.slice(0, split.effectiveEnd);
+    const cmd = normalizeOutsideQuotes(effective, nest);
+    const canonical = split.onlyAnd && !split.unbalanced && split.segments.length > 1
+      ? split.segments.map((segment) => normalizeOutsideQuotes(segment, nest)).join(" && ")
+      : undefined;
+    return { cmd, canonical, dialect };
+  };
+  const expectedEntries = verifyCommands.map(normalizeExpected);
+  const shellMatch = commandArgv?.length === 3 && /^-[leuxfip]*c$/.test(commandArgv[1])
+    ? /^(?:\/usr)?(?:\/bin\/)?(bash|sh|zsh)$/.exec(commandArgv[0])
+    : null;
+  const argvDialect: ShellDialect = (shellMatch?.[1] as ShellDialect | undefined) ?? "unknown";
+  const shellScript = shellMatch ? commandArgv![2] : undefined;
+  if (commandArgv !== undefined && shellScript === undefined) {
+    const argvCandidates = [commandArgv];
+    const invoked = invocationIndex(commandArgv, true, false, false);
+    if (invoked > 0 && invoked < commandArgv.length) argvCandidates.push(commandArgv.slice(invoked));
+    return expectedEntries.flatMap((entry, index) => {
+      if (entry.dialect !== "unknown") return [];
+      const argv = parseStaticShellArgv(entry.cmd);
+      const matched = argv?.length && argvCandidates.some((candidate) =>
+        candidate.length === argv.length && candidate.every((arg, i) => arg === argv[i]));
+      return matched ? [{ index, safePass: true }] : [];
+    });
+  }
+
+  const { command: full, dialect } = collapseWithDialect(shellScript ?? command, argvDialect);
+  const invocationWithDialect = (
+    segment: string,
+    outerDialect: ShellDialect,
+    allowExecWrapper = false,
+  ): { command: string; dialect: ShellDialect } => {
+    const words = [...segment.matchAll(shellWords)];
+    const rawTokens = words.map((match) => match[0]);
+    const decodedWords = rawTokens.map((token) => staticCommandWord(token) ?? token);
+    const invoked = words[invocationIndex(decodedWords, true, false, true, rawTokens, allowExecWrapper)];
+    return invoked ? collapseWithDialect(segment.slice(invoked.index), outerDialect) : { command: "", dialect: outerDialect };
+  };
+  const nestParamBraces = dialect !== "bash" && dialect !== "sh";
+  const allowAmpRedirect = dialect !== "sh";
+  const { segments, onlyAnd, unbalanced, effectiveEnd } = splitTopLevelShellSegments(full, {
+    nestParamBraces,
+    allowAmpRedirect,
+  });
+  const effectiveFull = full.slice(0, effectiveEnd);
+  const wholeCandidates: Array<{ actual: string; dialect: ShellDialect; safePass: boolean }> = [
+    { actual: normalizeOutsideQuotes(effectiveFull, nestParamBraces), dialect, safePass: !unbalanced },
+  ];
+  const pushExpandedCandidate = (
+    list: Array<{ actual: string; dialect: ShellDialect; safePass: boolean }>,
+    invoked: { command: string; dialect: ShellDialect },
+    outerSafe: boolean,
+  ): void => {
+    if (!invoked.command) return;
+    const invokedNest = invoked.dialect !== "bash" && invoked.dialect !== "sh";
+    const invokedAllowAmp = invoked.dialect !== "sh";
+    const invokedSplit = splitTopLevelShellSegments(invoked.command, {
+      nestParamBraces: invokedNest,
+      allowAmpRedirect: invokedAllowAmp,
+    });
+    const invokedEffective = invoked.command.slice(0, invokedSplit.effectiveEnd);
+    const invokedSafe = outerSafe && !invokedSplit.unbalanced;
+    list.push({
+      actual: normalizeOutsideQuotes(invokedEffective, invokedNest),
+      dialect: invoked.dialect,
+      safePass: invokedSafe,
+    });
+    if (invokedSplit.onlyAnd && !invokedSplit.unbalanced && invokedSplit.segments.length > 1) {
+      list.push({
+        actual: invokedSplit.segments.map((segment) => normalizeOutsideQuotes(segment, invokedNest)).join(" && "),
+        dialect: invoked.dialect,
+        safePass: invokedSafe,
+      });
+    }
+  };
+  if (segments.length === 1) {
+    pushExpandedCandidate(wholeCandidates, invocationWithDialect(effectiveFull, dialect, true), !unbalanced);
+  }
+  if (onlyAnd && !unbalanced && segments.length > 1) {
+    wholeCandidates.push({
+      actual: segments.map((segment) => normalizeOutsideQuotes(segment, nestParamBraces)).join(" && "),
+      dialect,
+      safePass: true,
+    });
+  }
+  const segmentCandidates: Array<{ actual: string; dialect: ShellDialect; safePass: boolean }> = [];
+  let safePass = onlyAnd;
+  for (const segment of segments) {
+    pushExpandedCandidate(segmentCandidates, invocationWithDialect(segment, dialect, segments.length === 1), safePass);
+    if (!safePass) continue;
+    const rawWords = extractSegmentCommandWords(segment);
+    const firstRaw = rawWords.find((word) => !shellAssignment.test(word));
+    const resolvedWords = rawWords.map((word) => staticCommandWord(word) ?? word);
+    const callIdx = invocationIndex(resolvedWords, true, dialect === "zsh" || dialect === "unknown", true, rawWords);
+    const first = staticCommandWord(firstRaw);
+    const call = callIdx >= 0 && callIdx < rawWords.length ? staticCommandWord(rawWords[callIdx]) : undefined;
+    safePass = [first, call].every((word) => !!word && !/^[({]/.test(word) && !shellControlWords.has(word));
+  }
+
+  const argvEqual = (actual: string, cmd: string): boolean => {
+    const actualArgv = parseStaticShellArgv(actual);
+    const cmdArgv = parseStaticShellArgv(cmd);
+    return Boolean(actualArgv?.length && cmdArgv?.length &&
+      actualArgv.length === cmdArgv.length && actualArgv.every((arg, i) => arg === cmdArgv[i]));
+  };
+  const splitsIoNumber = (cmd: string, suffix: string): boolean => {
+    if (!/^[<>]/.test(suffix)) return false;
+    let quote: "'" | '"' | null = null;
+    let inToken = false;
+    let pureUnquotedDigits = false;
+    for (let i = 0; i < cmd.length; i++) {
+      const ch = cmd[i];
+      if (quote) {
+        if (ch === "\\" && quote === '"' && i + 1 < cmd.length) {
+          i++;
+        } else if (ch === quote) {
+          quote = null;
+        }
+        continue;
+      }
+      if (ch === " " || ch === "\t") {
+        inToken = false;
+        pureUnquotedDigits = false;
+        continue;
+      }
+      if (ch === "\\" && i + 1 < cmd.length) {
+        i++;
+        inToken = true;
+        pureUnquotedDigits = false;
+        continue;
+      }
+      if (ch === "'" || ch === '"') {
+        quote = ch;
+        inToken = true;
+        pureUnquotedDigits = false;
+        continue;
+      }
+      if (!inToken) {
+        inToken = true;
+        pureUnquotedDigits = ch >= "0" && ch <= "9";
+      } else {
+        pureUnquotedDigits &&= ch >= "0" && ch <= "9";
+      }
+    }
+    return quote === null && inToken && pureUnquotedDigits;
+  };
+  const wholeMatch = (actual: string, cmd: string, candidateDialect: ShellDialect): boolean => {
+    if (actual === cmd || argvEqual(actual, cmd)) return true;
+    if (!actual.startsWith(cmd)) return false;
+    const suffix = actual.slice(cmd.length);
+    const allowAmp = candidateDialect !== "sh";
+    const nest = candidateDialect !== "bash" && candidateDialect !== "sh";
+    return !splitsIoNumber(cmd, suffix) &&
+      !splitTopLevelShellSegments(suffix, { nestParamBraces: nest, allowAmpRedirect: allowAmp }).hasAny &&
+      isRedirectionOnlySuffix(suffix, allowAmp);
+  };
+  const segmentMatch = (actual: string, cmd: string, candidateDialect: ShellDialect): boolean => {
+    if (actual === cmd || argvEqual(actual, cmd)) return true;
+    if (!actual.startsWith(cmd)) return false;
+    const suffix = actual.slice(cmd.length);
+    const allowAmp = candidateDialect !== "sh";
+    return !splitsIoNumber(cmd, suffix) && isRedirectionOnlySuffix(suffix, allowAmp);
+  };
+
+  const dialectCompatible = (expectedDialect: ShellDialect, candidateDialect: ShellDialect): boolean =>
+    expectedDialect === "unknown" || candidateDialect === expectedDialect;
+
+  const matches: Array<{ index: number; safePass: boolean }> = [];
+  for (let index = 0; index < expectedEntries.length; index++) {
+    const entry = expectedEntries[index];
+    if (!entry.cmd) continue;
+    const targets = entry.canonical && entry.canonical !== entry.cmd ? [entry.cmd, entry.canonical] : [entry.cmd];
+    const wholeMatching = wholeCandidates.filter((candidate) =>
+      dialectCompatible(entry.dialect, candidate.dialect) &&
+      targets.some((target) => wholeMatch(candidate.actual, target, candidate.dialect)));
+    if (wholeMatching.length) {
+      matches.push({ index, safePass: wholeMatching.some((candidate) => candidate.safePass) });
+    } else {
+      const matching = segmentCandidates.filter((candidate) =>
+        dialectCompatible(entry.dialect, candidate.dialect) &&
+        targets.some((target) => segmentMatch(candidate.actual, target, candidate.dialect)));
+      if (matching.length) matches.push({ index, safePass: matching.some((candidate) => candidate.safePass) });
+    }
+  }
+  return matches;
+}
+
 function matchVerifyCommand(command: string, verifyCommands: string[] | undefined): { index: number; total: number } | undefined {
   if (!verifyCommands?.length) return undefined;
-  const normalize = (text: string) => text.replace(/\s+/g, " ").trim();
-  const full = formatCommandForActivity(command);
-  const expected = verifyCommands.map((cmd) => normalize(formatCommandForActivity(cmd)));
-  const normalized = normalize(full);
-  let index = expected.indexOf(normalized);
-  if (index < 0) {
-    const invocation = (segment: string) => {
-      const words = [...segment.matchAll(shellWords)];
-      const invoked = words[invocationIndex(parseExtraArgs(segment))];
-      return invoked ? normalize(formatCommandForActivity(segment.slice(invoked.index))) : "";
-    };
-    const candidates = [normalized, invocation(full), ...(full.match(shellSegments) ?? []).map(invocation)];
-    index = expected.findIndex((cmd) => candidates.includes(cmd));
-    if (index >= 0) return { index, total: expected.length };
-    index = expected.findIndex((cmd) => candidates.some((actual) =>
-      actual.startsWith(cmd) && /^(?:\s|\d*[<>])/.test(actual.slice(cmd.length))));
-  }
-  return index < 0 ? undefined : { index, total: expected.length };
+  const first = matchVerifyCommands(command, verifyCommands)[0];
+  return first ? { index: first.index, total: verifyCommands.length } : undefined;
 }
 
 function formatEditedFilesForActivity(files: string[] | undefined, cwd: string): string {
   if (!files?.length) return "files";
+  let canonicalCwd: string | undefined;
   const paths = files.map((file) => {
     if (!path.isAbsolute(file)) return file;
-    const relative = path.relative(cwd, file);
-    if (relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) return file;
+    let relative = path.relative(cwd, file);
+    if (relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
+      canonicalCwd ??= canonicalizeExistingPath(cwd);
+      relative = path.relative(canonicalCwd, canonicalizeExistingPath(file));
+      if (relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) return file;
+    }
     return relative.replaceAll(path.sep, "/") || ".";
   });
   const [first, ...rest] = new Set(paths);
@@ -293,6 +1158,58 @@ export function projectBriefForMcp(brief: JobBrief, detail: BriefDetail = "compa
 }
 export type ProgressListener = (brief: JobBrief) => void | Promise<void>;
 
+function staticArgvKey(text: string | undefined): string | undefined {
+  if (text === undefined) return undefined;
+  const parsed = parseStaticShellArgv(stripShellLineContinuations(text));
+  return parsed?.length ? JSON.stringify(parsed) : undefined;
+}
+
+function findAnonymousPendingKey(
+  activeCommands: ActiveJob["activeCommands"],
+  commandIdentity: string,
+  explicitText: string | undefined,
+  commandArgv: string[] | undefined,
+  onlyAnonymous = false,
+): { matchedKey?: string; ambiguous: boolean } {
+  const argvKey = commandArgv !== undefined ? JSON.stringify(commandArgv) : undefined;
+  const parsedArgvKey = argvKey ?? staticArgvKey(explicitText);
+  const bothAgree = explicitText !== undefined && argvKey !== undefined && staticArgvKey(explicitText) === argvKey;
+  const keyPrefix = onlyAnonymous ? "cmd:anon:" : "cmd:";
+  const candidates = [...activeCommands].filter(([id, value]) => {
+    if (!id.startsWith(keyPrefix)) return false;
+    if (value.commandIdentity === commandIdentity) return true;
+    if (explicitText !== undefined && argvKey !== undefined) {
+      if (value.commandArgvKey === undefined && value.commandText !== undefined) {
+        return value.commandText === explicitText || (bothAgree && staticArgvKey(value.commandText) === argvKey);
+      }
+      if (value.commandText === undefined && value.commandArgvKey !== undefined) {
+        return value.commandArgvKey === argvKey;
+      }
+      if (bothAgree && value.commandText !== undefined && value.commandArgvKey === argvKey) {
+        return staticArgvKey(value.commandText) === argvKey;
+      }
+      return false;
+    }
+    if ((explicitText !== undefined) !== (argvKey !== undefined)) {
+      if (value.commandText !== undefined && value.commandArgvKey !== undefined) {
+        if (explicitText !== undefined) {
+          return value.commandText === explicitText ||
+            (parsedArgvKey !== undefined && parsedArgvKey === value.commandArgvKey && staticArgvKey(value.commandText) === value.commandArgvKey);
+        }
+        return value.commandArgvKey === argvKey;
+      }
+      if (explicitText !== undefined && value.commandText === undefined && value.commandArgvKey !== undefined) {
+        return parsedArgvKey !== undefined && parsedArgvKey === value.commandArgvKey;
+      }
+      if (argvKey !== undefined && value.commandArgvKey === undefined && value.commandText !== undefined) {
+        return staticArgvKey(value.commandText) === argvKey;
+      }
+    }
+    return false;
+  });
+  return { matchedKey: candidates.length === 1 ? candidates[0][0] : undefined, ambiguous: candidates.length > 1 };
+}
+
 interface ActiveJob extends UsageBaselines {
   meta: JobMeta;
   driver: WorkerDriver;
@@ -303,7 +1220,19 @@ interface ActiveJob extends UsageBaselines {
   resolveCompletion: (brief: JobBrief) => void;
   timeoutTimer?: NodeJS.Timeout;
   idleTimer?: NodeJS.Timeout;
-  activeCommands: Map<string, { activity: string; phase: CommandPhase | "verifying"; startedAt: number; verifyStep?: string }>;
+  anonCommandSeq: number;
+  activeCommands: Map<string, {
+    activity: string;
+    phase: CommandPhase | "verifying";
+    startedAt: number;
+    commandIdentity?: string;
+    rawCommandText?: string;
+    commandText?: string;
+    commandArgv?: string[];
+    commandArgvKey?: string;
+    verifyStep?: string;
+    verifyMatches?: Array<{ index: number; safePass: boolean }>;
+  }>;
   activityTimer?: NodeJS.Timeout;
   lastActivityPersistMs: number;
   bridgeTimer?: NodeJS.Timeout;
@@ -313,12 +1242,14 @@ interface ActiveJob extends UsageBaselines {
   lastBridgeFilesCount: number;
   filesTouchedCount: number;
   verifyCommands?: string[];
+  verifyOutcomes: Map<number, { executed: boolean; exitCode?: number; verifiedPass: boolean }>;
   lastCommandKey?: string;
   commandRepeatCount: number;
   commandRepeatSince?: number;
   deadlineAt?: number;
   before?: WorkspaceSnapshot;
   locks: FileLock[];
+  knownGroupMembers?: ProcessGroupMemberSnapshot[];
   launched: boolean;
   settled: boolean;
   pendingTerminalStatus?: "cancelled" | "timed_out";
@@ -511,7 +1442,7 @@ function buildReviewPrompt(
       "Inspect the relevant code and git diff, then report:",
       "1. Concrete bugs, regressions, or missing error handling (with file:line).",
       "2. Missing tests or verification gaps.",
-      "3. Clear verdict: APPROVE or REQUEST_CHANGES.",
+      "3. Clear verdict: APPROVE, REQUEST_CHANGES, or INCOMPLETE (if the review cannot be completed).",
       output,
     ]
       .filter(Boolean)
@@ -531,7 +1462,7 @@ function buildReviewPrompt(
     "- Missing tests or unverified claims",
     "",
     "Only cite issues you directly observed in files or diff, with exact file paths and line numbers.",
-    "Conclude with severity-ranked findings and verdict: APPROVE or REQUEST_CHANGES.",
+    "Conclude with severity-ranked findings and verdict: APPROVE, REQUEST_CHANGES, or INCOMPLETE (if the review cannot be completed).",
     output,
   ]
     .filter(Boolean)
@@ -553,8 +1484,15 @@ export class JobManager {
   private readonly activeByConversation = new Map<string, string>();
   private readonly pendingGroupCleanup = new Map<
     string,
-    { handle: WorkerHandle; timer: NodeJS.Timeout }
+    { handle: WorkerHandle; timer: NodeJS.Timeout; pgid?: number; pidIdentity?: string; knownMembers?: ProcessGroupMemberSnapshot[] }
   >();
+  private readonly retainedLockCleanups = new Set<{
+    pgid?: number;
+    pidIdentity?: string;
+    knownMembers?: ProcessGroupMemberSnapshot[];
+    locks: FileLock[];
+    timer: NodeJS.Timeout;
+  }>();
 
   constructor(
     private readonly config: AppConfig,
@@ -866,54 +1804,133 @@ export class JobManager {
         const runnerAlive = () => isProcessAlive(runnerPid, meta.runner_identity);
         if (runnerPid && runnerAlive()) {
           let currentMeta = meta;
-          const terminalBrief = () => {
-            currentMeta = this.store.getMeta(resolvedJobId) ?? currentMeta;
-            if (currentMeta.status === "running") return undefined;
-            this.forgetOrphan(currentMeta);
-            return this.briefForMeta(currentMeta);
+          let knownWorkerMembers = snapshotProcessGroupMembers(meta.pgid ?? meta.pid, meta.pid_identity);
+          const refreshWorkerMembers = () => {
+            const workerPgid = currentMeta.pgid ?? currentMeta.pid;
+            const refreshedMembers = snapshotProcessGroupMembers(workerPgid, currentMeta.pid_identity);
+            if (!refreshedMembers.length) return;
+            const merged = new Map<number, ProcessGroupMemberSnapshot>();
+            for (const member of [...knownWorkerMembers, ...refreshedMembers]) merged.set(member.pid, member);
+            knownWorkerMembers = [...merged.values()];
           };
-          try { process.kill(runnerPid, "SIGTERM"); } catch { /* Runner may have exited. */ }
+          const survivingKnownMembers = () =>
+            knownWorkerMembers.filter((member) => isProcessAlive(member.pid, member.identity));
+          const workerStillAlive = () =>
+            this.workerAlive(currentMeta) || survivingKnownMembers().length > 0;
+          const cleanupSurvivingWorker = async () => {
+            currentMeta = this.store.getMeta(resolvedJobId) ?? currentMeta;
+            refreshWorkerMembers();
+            if (!workerStillAlive()) return;
+            const workerPgid = currentMeta.pgid ?? currentMeta.pid;
+            const canForceKillWorkerGroup = workerPgid !== undefined &&
+              isProcessGroupAlive(workerPgid, currentMeta.pid_identity, { strictIdentity: true, knownMembers: knownWorkerMembers });
+            const canForceKillWorkerPid = currentMeta.pid !== undefined &&
+              isProcessAlive(currentMeta.pid, currentMeta.pid_identity, { strictIdentity: true });
+            let killedMember = false;
+            if (canForceKillWorkerGroup) {
+              forceKillProcessGroup(workerPgid, {
+                expectedIdentity: currentMeta.pid_identity,
+                strictIdentity: true,
+                knownMembers: knownWorkerMembers,
+              });
+            }
+            if (canForceKillWorkerPid && currentMeta.pid !== undefined && (!canForceKillWorkerGroup || currentMeta.pid !== workerPgid)) {
+              forceKillProcessGroup(currentMeta.pid, {
+                expectedIdentity: currentMeta.pid_identity,
+                strictIdentity: true,
+              });
+            }
+            for (const member of knownWorkerMembers) {
+              if (isProcessAlive(member.pid, member.identity, { strictIdentity: true })) {
+                try {
+                  process.kill(member.pid, "SIGKILL");
+                  killedMember = true;
+                } catch { /* Worker member may have exited. */ }
+              }
+            }
+            if (canForceKillWorkerGroup || canForceKillWorkerPid || killedMember) {
+              const workerDeadline = Date.now() + 1000;
+              while (workerStillAlive() && Date.now() < workerDeadline) await delay(50);
+            }
+          };
+          const finalizeTerminalIfClean = async (): Promise<{ terminal?: JobBrief; dirty?: boolean }> => {
+            currentMeta = this.store.getMeta(resolvedJobId) ?? currentMeta;
+            if (currentMeta.status === "running") return {};
+            if (workerStillAlive()) {
+              await cleanupSurvivingWorker();
+              if (workerStillAlive()) return { dirty: true };
+            }
+            this.forgetOrphan(currentMeta);
+            return { terminal: this.briefForMeta(currentMeta) };
+          };
+          if (isProcessAlive(runnerPid, meta.runner_identity, { strictIdentity: true })) {
+            try { process.kill(runnerPid, "SIGTERM"); } catch { /* Runner may have exited. */ }
+          }
           const graceDeadline = Date.now() + 3500;
           while (Date.now() < graceDeadline) {
             if (!runnerAlive()) {
-              const terminal = terminalBrief();
-              if (terminal) return terminal;
+              const check = await finalizeTerminalIfClean();
+              if (check.terminal) return check.terminal;
+              if (check.dirty) break;
             }
             await delay(50);
           }
-          let terminal = terminalBrief();
-          if (terminal) return terminal;
-          if (this.workerAlive(currentMeta)) {
-            forceKillProcessGroup(currentMeta.pgid ?? currentMeta.pid);
-            const workerDeadline = Date.now() + 1000;
-            while (this.workerAlive(currentMeta) && Date.now() < workerDeadline) await delay(50);
-          }
-          if (!this.workerAlive(currentMeta)) {
+          let terminalCheck = await finalizeTerminalIfClean();
+          if (terminalCheck.terminal) return terminalCheck.terminal;
+          await cleanupSurvivingWorker();
+          if (!workerStillAlive()) {
             const finalizeDeadline = Date.now() + 5000;
             while (runnerAlive() && Date.now() < finalizeDeadline) {
-              terminal = terminalBrief();
-              if (terminal) return terminal;
+              terminalCheck = await finalizeTerminalIfClean();
+              if (terminalCheck.terminal) return terminalCheck.terminal;
+              if (terminalCheck.dirty) break;
               await delay(50);
             }
           }
-          terminal = terminalBrief();
-          if (terminal) return terminal;
-          if (runnerAlive() || isProcessGroupAlive(runnerPid, meta.runner_identity)) forceKillProcessGroup(runnerPid);
+          terminalCheck = await finalizeTerminalIfClean();
+          if (terminalCheck.terminal) return terminalCheck.terminal;
+          if (isProcessGroupAlive(runnerPid, meta.runner_identity, { strictIdentity: true }) ||
+              isProcessAlive(runnerPid, meta.runner_identity, { strictIdentity: true })) {
+            forceKillProcessGroup(runnerPid, {
+              expectedIdentity: meta.runner_identity,
+              strictIdentity: true,
+            });
+          }
           const forceDeadline = Date.now() + 1000;
-          while ((this.workerAlive(currentMeta) || runnerAlive()) && Date.now() < forceDeadline) {
+          while ((workerStillAlive() || runnerAlive()) && Date.now() < forceDeadline) {
             await delay(50);
           }
-          if (this.workerAlive(currentMeta) || runnerAlive()) {
-            throw new Error("Detached runner or worker is still alive; cancellation has not completed");
+          const stillWorker = workerStillAlive();
+          const stillRunner = runnerAlive();
+          if (stillWorker || stillRunner) {
+            const workerTarget = describeWorkerTarget(currentMeta);
+            const workerPgid = currentMeta.pgid ?? currentMeta.pid;
+            const workerProbe = {
+              pid: stillWorker && isProcessAlive(currentMeta.pid, currentMeta.pid_identity) ? currentMeta.pid : undefined,
+              pgid: stillWorker && isProcessGroupAlive(workerPgid, currentMeta.pid_identity) ? workerPgid : undefined,
+            };
+            const targets = [
+              stillRunner ? `detached runner pid ${runnerPid}` : undefined,
+              stillWorker ? workerTarget : undefined,
+            ].filter(Boolean).join(" and ");
+            const notices = [
+              stillRunner ? darwinStrictIdentityNotice(meta.runner_identity, `detached runner pid ${runnerPid}`, { pid: runnerPid }) : undefined,
+              stillWorker ? darwinStrictIdentityNotice(currentMeta.pid_identity, workerTarget, workerProbe) : undefined,
+            ].filter((value): value is string => Boolean(value));
+            const uniqueNotices = [...new Set(notices)];
+            throw new Error(uniqueNotices.length
+              ? `${targets} still alive; cancellation refused because ${uniqueNotices.join("; ")}`
+              : `${targets} still alive; cancellation has not completed`);
           }
-          terminal = terminalBrief();
-          if (terminal) return terminal;
+          terminalCheck = await finalizeTerminalIfClean();
+          if (terminalCheck.terminal) return terminalCheck.terminal;
           this.forgetOrphan(currentMeta);
           currentMeta.status = "cancelled";
           currentMeta.finished_at = new Date().toISOString();
           currentMeta.updated_at = currentMeta.finished_at;
           currentMeta.duration_ms = Math.max(0, Date.now() - Date.parse(currentMeta.created_at));
           currentMeta.error = "Cancelled by supervisor";
+          this.ensureIncompleteReviewResult(currentMeta, "Review job cancelled before completion.");
           const brief = this.briefFromStoredMeta(currentMeta, true);
           this.store.writeSummary(resolvedJobId, brief);
           this.store.writeMeta(currentMeta);
@@ -922,22 +1939,54 @@ export class JobManager {
         }
         if (this.workerAlive(meta)) {
           const pgid = meta.pgid ?? meta.pid;
-          const target = pgid && isProcessGroupAlive(pgid, meta.pid_identity) ? -pgid
-            : isProcessAlive(meta.pid, meta.pid_identity) ? meta.pid : undefined;
+          const knownMembers = snapshotProcessGroupMembers(pgid, meta.pid_identity);
+          const orphanAlive = () => this.workerAlive(meta) || this.hasLiveKnownMembers(knownMembers);
+          const strictGroupTarget = () =>
+            pgid && isProcessGroupAlive(pgid, meta.pid_identity, { strictIdentity: true, knownMembers }) ? -pgid : undefined;
+          const strictPidTarget = () =>
+            isProcessAlive(meta.pid, meta.pid_identity, { strictIdentity: true }) ? meta.pid : undefined;
+          const target = strictGroupTarget() ?? strictPidTarget();
           if (target) {
             try { process.kill(target, "SIGTERM"); } catch { /* Worker may have exited. */ }
           }
           const forceAt = Date.now() + 500;
-          const deadline = Date.now() + 2000;
+          const deadline = target ? Date.now() + 2000 : Date.now();
           let forced = false;
-          while (this.workerAlive(meta) && Date.now() < deadline) {
+          while (orphanAlive() && Date.now() < deadline) {
             if (!forced && Date.now() >= forceAt) {
-              forceKillProcessGroup(pgid);
+              if (pgid !== undefined) {
+                forceKillProcessGroup(pgid, {
+                  expectedIdentity: meta.pid_identity,
+                  strictIdentity: true,
+                  knownMembers,
+                });
+              }
+              if (meta.pid !== undefined && meta.pid !== pgid) {
+                forceKillProcessGroup(meta.pid, {
+                  expectedIdentity: meta.pid_identity,
+                  strictIdentity: true,
+                });
+              }
+              for (const member of knownMembers) {
+                if (isProcessAlive(member.pid, member.identity, { strictIdentity: true })) {
+                  try { process.kill(member.pid, "SIGKILL"); } catch { /* Member may have exited. */ }
+                }
+              }
               forced = true;
             }
             await new Promise((resolve) => setTimeout(resolve, 50));
           }
-          if (this.workerAlive(meta)) throw new Error("Worker is still alive; cancellation has not completed");
+          if (orphanAlive()) {
+            const workerTarget = describeWorkerTarget(meta);
+            const workerProbe = {
+              pid: isProcessAlive(meta.pid, meta.pid_identity) ? meta.pid : undefined,
+              pgid: isProcessGroupAlive(pgid, meta.pid_identity) ? pgid : undefined,
+            };
+            const notice = darwinStrictIdentityNotice(meta.pid_identity, workerTarget, workerProbe);
+            throw new Error(notice
+              ? `${workerTarget} is still alive; cancellation refused because ${notice}`
+              : `${workerTarget} is still alive; cancellation has not completed`);
+          }
         } else if (this.isJobAlive(meta)) {
           throw new Error("This job is being prepared by another live supervisor; cancel it there");
         }
@@ -947,6 +1996,7 @@ export class JobManager {
         meta.updated_at = meta.finished_at;
         meta.duration_ms = Math.max(0, Date.now() - Date.parse(meta.created_at));
         meta.error = "Cancelled; worker process is no longer alive";
+        this.ensureIncompleteReviewResult(meta, "Review job cancelled before completion.");
         const brief = this.briefFromStoredMeta(meta, true);
         this.store.writeSummary(resolvedJobId, brief);
         this.store.writeMeta(meta);
@@ -957,10 +2007,33 @@ export class JobManager {
     }
 
     if (active.settled) return active.completionPromise;
+    const prevTerminalStatus = active.pendingTerminalStatus;
+    const prevTerminalError = active.pendingTerminalError;
     active.pendingTerminalStatus = "cancelled";
     active.pendingTerminalError = "Cancelled by supervisor";
-    this.scheduleGroupCleanup(resolvedJobId, active.handle, 3200);
-    active.handle.cancel();
+    this.captureActiveGroupMembers(active);
+    this.scheduleGroupCleanup(active, 3200);
+    const signaled = active.handle.cancel(undefined, { knownMembers: active.knownGroupMembers ?? [] });
+    if (signaled === false && !active.settled &&
+        (this.workerAlive(active.meta) || this.hasLiveKnownMembers(active.knownGroupMembers))) {
+      active.pendingTerminalStatus = prevTerminalStatus;
+      active.pendingTerminalError = prevTerminalError;
+      const pendingCleanup = this.pendingGroupCleanup.get(active.meta.job_id);
+      if (pendingCleanup) {
+        clearTimeout(pendingCleanup.timer);
+        this.pendingGroupCleanup.delete(active.meta.job_id);
+      }
+      const target = describeWorkerTarget(active.meta);
+      const pgid = active.meta.pgid ?? active.meta.pid;
+      const probe = {
+        pid: isProcessAlive(active.meta.pid, active.meta.pid_identity) ? active.meta.pid : undefined,
+        pgid: isProcessGroupAlive(pgid, active.meta.pid_identity) ? pgid : undefined,
+      };
+      const notice = darwinStrictIdentityNotice(active.meta.pid_identity, target, probe);
+      throw new Error(notice
+        ? `${target} is still alive; cancellation refused because ${notice}`
+        : `${target} is still alive; cancellation was refused by strict identity verification`);
+    }
     return active.completionPromise;
   }
 
@@ -1070,6 +2143,7 @@ export class JobManager {
 
   async shutdown(graceMs = 2000): Promise<void> {
     this.closing = true;
+    this.sweepRetainedLocks();
     const pending = Array.from(this.activeJobs.values());
     const preparing = Array.from(this.preparingDetachedJobs.values());
     const cancelGrace = Math.max(200, graceMs - 500);
@@ -1077,7 +2151,15 @@ export class JobManager {
       if (!active.settled) {
         active.pendingTerminalStatus = "cancelled";
         active.pendingTerminalError = "Server shutting down";
-        active.handle.cancel(cancelGrace);
+        const verifiedLive = this.captureActiveGroupMembers(active);
+        const pgid = active.meta.pgid ?? active.meta.pid;
+        const canSignal = !pgid || verifiedLive ||
+          isProcessGroupAlive(pgid, active.meta.pid_identity, {
+            strictIdentity: true,
+            knownMembers: active.knownGroupMembers,
+          }) ||
+          isProcessAlive(active.meta.pid, active.meta.pid_identity, { strictIdentity: true });
+        if (canSignal) active.handle.cancel(cancelGrace, { knownMembers: active.knownGroupMembers ?? [] });
       }
     }
     if (pending.length || preparing.length) {
@@ -1095,13 +2177,33 @@ export class JobManager {
         clearTimeout(tracked.timer);
         this.pendingGroupCleanup.delete(active.meta.job_id);
       }
-      active.handle.forceKill?.();
+      if (active.settled) continue;
+      const pgid = active.meta.pgid ?? active.meta.pid;
+      if (!pgid ||
+          isProcessGroupAlive(pgid, active.meta.pid_identity, {
+            strictIdentity: true,
+            knownMembers: active.knownGroupMembers,
+          }) ||
+          isProcessAlive(active.meta.pid, active.meta.pid_identity, { strictIdentity: true }) ||
+          active.knownGroupMembers?.some((member) => isProcessAlive(member.pid, member.identity, { strictIdentity: true }))) {
+        active.handle.forceKill?.({ knownMembers: active.knownGroupMembers ?? [] });
+      }
     }
     for (const [jobId, entry] of this.pendingGroupCleanup.entries()) {
       clearTimeout(entry.timer);
-      entry.handle.forceKill?.();
+      if (!entry.pgid || isProcessGroupAlive(entry.pgid, entry.pidIdentity, {
+        strictIdentity: true,
+        knownMembers: entry.knownMembers,
+      }) || entry.knownMembers?.some((member) => isProcessAlive(member.pid, member.identity, { strictIdentity: true }))) {
+        entry.handle.forceKill?.({ knownMembers: entry.knownMembers ?? [] });
+      }
       this.pendingGroupCleanup.delete(jobId);
     }
+    this.sweepRetainedLocks();
+    for (const entry of this.retainedLockCleanups) {
+      clearInterval(entry.timer);
+    }
+    this.retainedLockCleanups.clear();
     this.waitBridge.close();
   }
 
@@ -1141,6 +2243,7 @@ export class JobManager {
 
   /** Retain live processes as reservations; a restart is not proof that a worker exited. */
   private reconcileOrphans(scan = false): void {
+    this.sweepRetainedLocks();
     const jobIds = scan ? this.store.listRuns(Infinity).map((meta) => meta.job_id) : [...this.orphanJobs.keys()];
     for (const jobId of jobIds) this.reconcileJob(jobId);
   }
@@ -1192,6 +2295,7 @@ export class JobManager {
     meta.duration_ms = Math.max(0, Date.now() - Date.parse(meta.created_at));
     meta.error = "Supervisor disconnected and worker is no longer alive; exit status is unavailable";
     meta.current_activity = "interrupted";
+    this.ensureIncompleteReviewResult(meta, "Review job interrupted before completion (orphan recovery).");
     const recovered = this.recoverLogDiagnostics(jobId, true, true);
     const saved = this.readExistingLastMessage(jobId);
     if (!saved && recovered.lastMessage) {
@@ -1218,6 +2322,17 @@ export class JobManager {
     this.store.writeSummary(jobId, brief);
     this.store.writeMeta(meta);
     this.waitBridge.writeTerminal(brief);
+  }
+
+  private ensureIncompleteReviewResult(meta: JobMeta, reason: string): void {
+    if (meta.kind === "review" && meta.structured_review !== false && !meta.review_result) {
+      meta.review_result = {
+        verdict: "INCOMPLETE",
+        summary: reason,
+        findings: [],
+        parse_error: "Review job did not complete",
+      };
+    }
   }
 
   private briefForMeta(meta: JobMeta): JobBrief {
@@ -1296,8 +2411,21 @@ export class JobManager {
     active.lastBridgeFilesCount = active.filesTouchedCount;
   }
 
+  private captureActiveGroupMembers(active: ActiveJob): boolean {
+    const pgid = active.meta.pgid ?? active.meta.pid;
+    if (!pgid || !active.meta.pid_identity) return false;
+    const captured = snapshotProcessGroupMembers(pgid, active.meta.pid_identity);
+    if (!captured.length) return false;
+    const merged = new Map<number, ProcessGroupMemberSnapshot>();
+    for (const member of active.knownGroupMembers ?? []) merged.set(member.pid, member);
+    for (const member of captured) merged.set(member.pid, member);
+    active.knownGroupMembers = [...merged.values()];
+    return true;
+  }
+
   private recordActivity(active: ActiveJob, event?: ParsedEvent): void {
     if (active.settled) return;
+    if (active.pendingTerminalStatus && !active.knownGroupMembers?.length) this.captureActiveGroupMembers(active);
     const now = Date.now();
     active.meta.last_activity_at = new Date(now).toISOString();
     active.meta.updated_at = active.meta.last_activity_at;
@@ -1310,20 +2438,85 @@ export class JobManager {
         case "command": {
           const mcp = event.kind === "mcp_tool_call";
           const name = mcp ? event.tool ?? "mcp_tool" : event.command ?? "command";
+          const explicitCommand = mcp ? undefined : explicitCommandText(event);
+          const explicitText = explicitCommand !== undefined && explicitCommand.trim().length > 0 ? explicitCommand : undefined;
+          const commandArgv = mcp ? undefined : event.commandArgv;
+          const commandArgvKey = commandArgv !== undefined ? JSON.stringify(commandArgv) : undefined;
+          const commandIdentity = commandArgvKey !== undefined
+            ? explicitText !== undefined ? `both:${JSON.stringify([explicitText, commandArgv])}`
+              : `argv:${commandArgvKey}`
+            : explicitText !== undefined ? `str:${explicitText}` : undefined;
           const command = mcp ? name : formatCommandForActivity(name);
           const commandKey = command.replace(/\s+/g, " ").trim();
           const activity = mcp ? `mcp: ${name}` : `running: ${commandKey}`;
-          let key = (mcp ? "mcp:" : "cmd:") + (event.itemId ?? name);
+          const key = mcp ? "mcp:" + (event.itemId ?? name) : event.itemId ? "cmd:id:" + event.itemId : undefined;
           const completed = event.exitCode !== undefined || /^(completed|failed|cancelled|item\.completed)$/i.test(event.status ?? "");
           if (completed) {
-            if (!mcp && !event.itemId && !active.activeCommands.has(key)) {
-              const commands = [...active.activeCommands].filter(([id]) => id.startsWith("cmd:"));
-              key = commands.find(([, value]) => value.activity === activity ||
-                value.verifyStep && value.activity === `verifying (${value.verifyStep}): ${commandKey}`)?.[0] ?? commands[0]?.[0] ?? key;
+            let matchedKey = key;
+            let ambiguous = false;
+            if (!mcp) {
+              if (matchedKey === undefined) {
+                if (commandIdentity !== undefined) {
+                  const found = findAnonymousPendingKey(active.activeCommands, commandIdentity, explicitText, commandArgv);
+                  matchedKey = found.matchedKey;
+                  ambiguous = found.ambiguous;
+                } else if (!active.verifyCommands?.length && event.command === undefined) {
+                  const pendingCmds = [...active.activeCommands.keys()].filter((id) => id.startsWith("cmd:"));
+                  const pendingAnonCmds = pendingCmds.filter((id) => id.startsWith("cmd:anon:"));
+                  if (pendingAnonCmds.length > 0) matchedKey = pendingAnonCmds[0];
+                  else if (pendingCmds.length === 1) matchedKey = pendingCmds[0];
+                }
+              } else if (!active.activeCommands.has(matchedKey) && commandIdentity !== undefined) {
+                const found = findAnonymousPendingKey(active.activeCommands, commandIdentity, explicitText, commandArgv, true);
+                if (found.matchedKey !== undefined) matchedKey = found.matchedKey;
+                else if (found.ambiguous) {
+                  matchedKey = undefined;
+                  ambiguous = true;
+                }
+              }
             }
-            active.activeCommands.delete(key);
+            const finished = matchedKey !== undefined ? active.activeCommands.get(matchedKey) : undefined;
+            if (matchedKey !== undefined) active.activeCommands.delete(matchedKey);
+            if (!mcp && !ambiguous && active.verifyCommands?.length) {
+              const failedStatus = /^(failed|cancelled)$/i.test(event.status ?? "");
+              const effectiveCommand = explicitCommand ?? finished?.rawCommandText;
+              const effectiveArgv = commandArgv ?? finished?.commandArgv;
+              const matches = effectiveCommand !== undefined || effectiveArgv !== undefined
+                ? matchVerifyCommands(effectiveCommand ?? "", active.verifyCommands, effectiveArgv)
+                : finished?.verifyMatches ?? [];
+              for (const { index, safePass } of matches) {
+                active.verifyOutcomes.set(index, {
+                  executed: true,
+                  exitCode: event.exitCode,
+                  verifiedPass: event.exitCode === 0 && safePass && !failedStatus,
+                });
+              }
+            }
           } else {
-            const prior = active.activeCommands.get(key);
+            const isUpdate = !mcp && (event.isUpdate === true || /^item\.updated$/i.test(event.status ?? ""));
+            let pendingKey = key;
+            let migratedAnonKey: string | undefined;
+            if (!mcp && pendingKey === undefined) {
+              if (isUpdate && commandIdentity !== undefined) {
+                const found = findAnonymousPendingKey(active.activeCommands, commandIdentity, explicitText, commandArgv);
+                if (found.matchedKey !== undefined) pendingKey = found.matchedKey;
+                else if (found.ambiguous) break;
+              }
+              if (pendingKey === undefined) {
+                if (isUpdate && commandIdentity === undefined) break;
+                pendingKey = "cmd:anon:" + (++active.anonCommandSeq);
+              }
+            }
+            let priorKey = pendingKey!;
+            if (!mcp && isUpdate && pendingKey !== undefined && !active.activeCommands.has(pendingKey) && commandIdentity !== undefined) {
+              const found = findAnonymousPendingKey(active.activeCommands, commandIdentity, explicitText, commandArgv, true);
+              if (found.ambiguous) break;
+              if (found.matchedKey !== undefined) {
+                priorKey = found.matchedKey;
+                migratedAnonKey = found.matchedKey;
+              }
+            }
+            const prior = active.activeCommands.get(priorKey);
             if (!mcp && !prior) {
               if (commandKey === active.lastCommandKey) active.commandRepeatCount++;
               else {
@@ -1332,13 +2525,30 @@ export class JobManager {
                 active.commandRepeatSince = now;
               }
             }
-            if (!prior || mcp) {
-              const match = mcp ? undefined : matchVerifyCommand(command, active.verifyCommands);
-              const verifyStep = match ? `${match.index + 1}/${match.total}` : undefined;
-              active.activeCommands.set(key, {
+            if (!prior || mcp || commandIdentity !== undefined || migratedAnonKey !== undefined) {
+              const mergedRawCommand = explicitCommand ?? prior?.rawCommandText;
+              const mergedText = explicitText ?? prior?.commandText;
+              const mergedArgv = commandArgv ?? prior?.commandArgv;
+              const mergedArgvKey = mergedArgv !== undefined ? JSON.stringify(mergedArgv) : undefined;
+              const mergedIdentity = mergedArgvKey !== undefined
+                ? mergedText !== undefined ? `both:${JSON.stringify([mergedText, mergedArgv])}`
+                  : `argv:${mergedArgvKey}`
+                : mergedText !== undefined ? `str:${mergedText}` : undefined;
+              const verifyMatches = !mcp && (mergedRawCommand !== undefined || mergedArgv !== undefined)
+                ? matchVerifyCommands(mergedRawCommand ?? "", active.verifyCommands, mergedArgv) : [];
+              const firstMatch = verifyMatches[0];
+              const verifyStep = firstMatch ? `${firstMatch.index + 1}/${active.verifyCommands!.length}` : undefined;
+              if (migratedAnonKey !== undefined) active.activeCommands.delete(migratedAnonKey);
+              active.activeCommands.set(pendingKey!, {
                 activity: verifyStep ? `verifying (${verifyStep}): ${commandKey}` : activity,
                 phase: verifyStep ? "verifying" : mcp ? "executing" : commandPhase(command),
                 startedAt: prior?.startedAt ?? now, verifyStep,
+                ...(mergedIdentity !== undefined ? { commandIdentity: mergedIdentity } : {}),
+                ...(mergedRawCommand !== undefined ? { rawCommandText: mergedRawCommand } : {}),
+                ...(mergedText !== undefined ? { commandText: mergedText } : {}),
+                ...(mergedArgv !== undefined ? { commandArgv: mergedArgv } : {}),
+                ...(mergedArgvKey !== undefined ? { commandArgvKey: mergedArgvKey } : {}),
+                ...(verifyMatches.length ? { verifyMatches } : {}),
               });
             }
           }
@@ -1422,8 +2632,9 @@ export class JobManager {
       active.pendingTerminalStatus = "timed_out";
       const elapsedSec = Math.round((Date.now() - active.startedAtMs) / 1000);
       active.pendingTerminalError = `Timed out after ${idleTimeoutSec}s of inactivity (elapsed ${elapsedSec}s)`;
-      this.scheduleGroupCleanup(active.meta.job_id, active.handle, 3200);
-      active.handle.cancel();
+      this.captureActiveGroupMembers(active);
+      this.scheduleGroupCleanup(active, 3200);
+      active.handle.cancel(undefined, { knownMembers: active.knownGroupMembers ?? [] });
     }, idleTimeoutSec * 1000);
     active.idleTimer.unref();
   }
@@ -1479,18 +2690,70 @@ export class JobManager {
     );
   }
 
+  private hasLiveKnownMembers(members?: ProcessGroupMemberSnapshot[]): boolean {
+    return Boolean(members?.some((member) => isProcessAlive(member.pid, member.identity)));
+  }
+
+  private sweepRetainedLocks(): void {
+    for (const entry of [...this.retainedLockCleanups]) {
+      if ((entry.pgid && isProcessGroupAlive(entry.pgid, entry.pidIdentity)) ||
+          this.hasLiveKnownMembers(entry.knownMembers)) {
+        continue;
+      }
+      const remaining: FileLock[] = [];
+      for (const lock of entry.locks) {
+        try { lock.release(); }
+        catch (err) {
+          remaining.push(lock);
+          console.error("[commandcodex] retained lock cleanup failed:", err);
+        }
+      }
+      entry.locks = remaining;
+      if (!remaining.length) {
+        clearInterval(entry.timer);
+        this.retainedLockCleanups.delete(entry);
+      }
+    }
+  }
+
+  private scheduleRetainedLockCleanup(
+    pgid: number | undefined,
+    pidIdentity: string | undefined,
+    locks: FileLock[],
+    knownMembers?: ProcessGroupMemberSnapshot[],
+  ): void {
+    if (!locks.length) return;
+    const entry = {
+      pgid,
+      pidIdentity,
+      knownMembers: knownMembers?.length ? [...knownMembers] : undefined,
+      locks: [...locks],
+      timer: undefined as unknown as NodeJS.Timeout,
+    };
+    entry.timer = setInterval(() => this.sweepRetainedLocks(), 250);
+    entry.timer.unref();
+    this.retainedLockCleanups.add(entry);
+    this.sweepRetainedLocks();
+  }
+
   private scheduleGroupCleanup(
-    jobId: string,
-    handle: WorkerHandle,
+    active: ActiveJob,
     ttlMs: number,
   ): void {
+    const jobId = active.meta.job_id;
     const existing = this.pendingGroupCleanup.get(jobId);
     if (existing) clearTimeout(existing.timer);
     const timer = setTimeout(() => {
       this.pendingGroupCleanup.delete(jobId);
     }, ttlMs);
     timer.unref();
-    this.pendingGroupCleanup.set(jobId, { handle, timer });
+    this.pendingGroupCleanup.set(jobId, {
+      handle: active.handle,
+      timer,
+      pgid: active.meta.pgid ?? active.meta.pid,
+      pidIdentity: active.meta.pid_identity,
+      knownMembers: active.knownGroupMembers ? [...active.knownGroupMembers] : undefined,
+    });
   }
 
   private validateCwd(rawCwd: string): string {
@@ -1653,7 +2916,7 @@ export class JobManager {
         : undefined,
     };
     const verifyCommands = (params.verifyCommands?.length ? params.verifyCommands
-      : !resume ? params.contextPacket?.verify_commands : undefined)?.map((cmd) => cmd.trim()).filter(Boolean);
+      : !resume ? params.contextPacket?.verify_commands : undefined)?.filter((cmd) => cmd.trim().length > 0);
     const defaultCapability = driver.name === "codex" || !driver.capabilities;
     const supportsModel = driver.capabilities?.model ?? defaultCapability;
     const supportsEffort = driver.capabilities?.reasoningEffort ?? defaultCapability;
@@ -1664,6 +2927,7 @@ export class JobManager {
       job_id: jobId,
       worker: driver.name,
       kind: params.kind,
+      ...(params.kind === "review" ? { structured_review: params.reviewInput?.structured !== false } : {}),
       cwd: params.cwd,
       workspace_root: workspace,
       status: "running",
@@ -1695,9 +2959,23 @@ export class JobManager {
       this.activeByCwd.delete(workspace);
       this.activeByConversation.delete(params.conversationId);
       for (const lock of locks) lock.release();
+      const finishedAt = new Date().toISOString();
       meta.status = "failed";
+      meta.finished_at = finishedAt;
+      meta.updated_at = finishedAt;
+      meta.duration_ms = Math.max(0, Date.now() - Date.parse(meta.created_at));
       meta.error = boundError(err instanceof Error ? err.message : String(err));
-      this.waitBridge.writeTerminal(this.briefFromStoredMeta(meta));
+      this.ensureIncompleteReviewResult(meta, "Review job failed before completion.");
+      const failedBrief = this.briefFromStoredMeta(meta);
+      if (this.store.getMeta(jobId)) {
+        try {
+          this.store.writeMeta(meta);
+          this.store.writeSummary(jobId, failedBrief);
+        } catch {
+          // Best effort rollback metadata write.
+        }
+      }
+      this.waitBridge.writeTerminal(failedBrief);
       throw err;
     }
 
@@ -1790,12 +3068,14 @@ export class JobManager {
         active.meta.updated_at = active.meta.finished_at;
         active.meta.duration_ms = Date.now() - active.startedAtMs;
         active.meta.error = boundError(message);
+        this.ensureIncompleteReviewResult(active.meta, "Review job failed before completion.");
+        const failedBrief = this.briefFromStoredMeta(active.meta);
         try {
           this.store.writeMeta(active.meta);
+          this.store.writeSummary(jobId, failedBrief);
         } catch {
           // Best effort rollback metadata write.
         }
-        const failedBrief = this.briefFromStoredMeta(active.meta);
         this.waitBridge.writeTerminal(failedBrief);
         for (const lock of locks) lock.release();
         active.resolveCompletion(failedBrief);
@@ -1931,8 +3211,9 @@ export class JobManager {
         if (!job || job.settled || job.pendingTerminalStatus) return;
         job.pendingTerminalStatus = "timed_out";
         job.pendingTerminalError = `Timed out after ${args.timeoutSec}s`;
-        this.scheduleGroupCleanup(jobId, job.handle, 3200);
-        job.handle.cancel();
+        this.captureActiveGroupMembers(job);
+        this.scheduleGroupCleanup(job, 3200);
+        job.handle.cancel(undefined, { knownMembers: job.knownGroupMembers ?? [] });
       }, args.timeoutSec * 1000);
       timeoutTimer.unref();
     }
@@ -1946,8 +3227,10 @@ export class JobManager {
       resolveCompletion,
       timeoutTimer,
       deadlineAt,
+      anonCommandSeq: 0,
       activeCommands: new Map(),
       verifyCommands: args.verifyCommands,
+      verifyOutcomes: new Map(),
       commandRepeatCount: 0,
       filesTouchedCount: 0,
       lastActivityPersistMs: now,
@@ -2167,6 +3450,7 @@ export class JobManager {
       meta.updated_at = meta.finished_at;
       meta.duration_ms = Math.max(0, Date.now() - Date.parse(meta.created_at));
       meta.error = boundError(error);
+      this.ensureIncompleteReviewResult(meta, `Review job ${status} before completion.`);
       const brief = this.briefFromStoredMeta(meta);
       this.store.writeSummary(jobId, brief);
       this.store.writeMeta(meta);
@@ -2236,6 +3520,9 @@ export class JobManager {
 
       for (const lock of locks) lock.transferTo(runner.pid);
       const runnerIdentity = readProcessIdentity(runner.pid);
+      if (darwinStrictIdentityNotice(runnerIdentity)) {
+        meta.warnings = [...new Set([...(meta.warnings ?? []), "darwin_strict_identity_probe_unavailable"])];
+      }
       meta.owner_pid = runner.pid;
       meta.owner_identity = runnerIdentity;
       meta.runner_pid = runner.pid;
@@ -2350,7 +3637,8 @@ export class JobManager {
         if (active.settled) return;
         active.pendingTerminalStatus = "cancelled";
         active.pendingTerminalError = "Cancelled by supervisor";
-        this.scheduleGroupCleanup(spec.jobId, active.handle, 1700);
+        this.captureActiveGroupMembers(active);
+        this.scheduleGroupCleanup(active, 1700);
         active.handle.cancel(1500);
       };
       process.on("SIGTERM", onCancelSignal);
@@ -2404,6 +3692,7 @@ export class JobManager {
           currentMeta.updated_at = currentMeta.finished_at;
           currentMeta.duration_ms = Math.max(0, Date.now() - Date.parse(currentMeta.created_at));
           currentMeta.error = boundError(message);
+          this.ensureIncompleteReviewResult(currentMeta, "Review job failed before completion.");
           const brief = this.briefFromStoredMeta(currentMeta, true);
           try { this.store.writeSummary(spec.jobId, brief); } catch {}
           try { this.store.writeMeta(currentMeta); } catch {}
@@ -2513,15 +3802,51 @@ export class JobManager {
     const durationMs = Date.now() - active.startedAtMs;
     let status: JobStatus = active.pendingTerminalStatus ?? active.meta.status;
     active.meta.error = active.pendingTerminalError ?? active.meta.error;
+    let retainLocks = false;
 
     try {
       const pgid = active.meta.pgid ?? active.meta.pid;
-      if ((status === "cancelled" || status === "timed_out") && isProcessGroupAlive(pgid, active.meta.pid_identity)) {
-        if (active.handle.forceKill) active.handle.forceKill();
-        else forceKillProcessGroup(pgid);
-        const deadline = Date.now() + 500;
-        while (Date.now() < deadline && isProcessGroupAlive(pgid, active.meta.pid_identity)) {
-          await new Promise((resolve) => setTimeout(resolve, 20));
+      const groupOrMembersAlive = () =>
+        (Boolean(pgid) && isProcessGroupAlive(pgid, active.meta.pid_identity)) ||
+        this.hasLiveKnownMembers(active.knownGroupMembers);
+      if ((status === "cancelled" || status === "timed_out") && groupOrMembersAlive()) {
+        if (pgid && isProcessGroupAlive(pgid, active.meta.pid_identity) && !active.knownGroupMembers?.length) {
+          this.captureActiveGroupMembers(active);
+        }
+        const canForceKillGroup = Boolean(pgid) && isProcessGroupAlive(pgid, active.meta.pid_identity, {
+          strictIdentity: true,
+          knownMembers: active.knownGroupMembers,
+        });
+        let signaled = false;
+        if (canForceKillGroup) {
+          if (active.handle.forceKill) {
+            signaled = active.handle.forceKill({ knownMembers: active.knownGroupMembers ?? [] }) !== false;
+          } else {
+            signaled = forceKillProcessGroup(pgid, {
+              expectedIdentity: active.meta.pid_identity,
+              strictIdentity: true,
+              knownMembers: active.knownGroupMembers,
+            });
+          }
+        }
+        for (const member of active.knownGroupMembers ?? []) {
+          if (isProcessAlive(member.pid, member.identity, { strictIdentity: true })) {
+            try {
+              process.kill(member.pid, "SIGKILL");
+              signaled = true;
+            } catch { /* Member exited concurrently. */ }
+          }
+        }
+        if (signaled) {
+          const deadline = Date.now() + 1500;
+          while (Date.now() < deadline && groupOrMembersAlive()) {
+            await new Promise((resolve) => setTimeout(resolve, 20));
+          }
+        }
+        if (groupOrMembersAlive()) {
+          retainLocks = true;
+          const lockNotice = "Worker process group still has live descendants after cancellation; workspace lock retained.";
+          active.meta.error = [active.meta.error, lockNotice].filter(Boolean).join("; ");
         }
       }
       active.parser.flush();
@@ -2701,9 +4026,39 @@ export class JobManager {
       if (snap.oversizedAgentMessageTruncated) {
         resumeHint = [resumeHint, "An oversized final reply JSONL line was truncated during capture."].filter(Boolean).join("\n");
       }
+      let unverifiedVerify = false;
+      if (active.meta.kind === "send" && status === "completed" && active.verifyCommands?.length) {
+        const missingVerify: string[] = [];
+        const failedVerify: string[] = [];
+        for (const [index, cmd] of active.verifyCommands.entries()) {
+          const outcome = active.verifyOutcomes.get(index);
+          if (!outcome) {
+            missingVerify.push(clipLabel(cmd, 80));
+          } else if (!outcome.verifiedPass) {
+            const reason = outcome.exitCode === undefined
+              ? "unverified exit/chaining"
+              : outcome.exitCode === 0
+                ? "unverified chaining"
+                : `exit ${outcome.exitCode}`;
+            failedVerify.push(`${clipLabel(cmd, 80)} (${reason})`);
+          }
+        }
+        if (missingVerify.length || failedVerify.length) {
+          unverifiedVerify = true;
+          const details = [
+            missingVerify.length ? `missing: ${missingVerify.join(", ")}` : undefined,
+            failedVerify.length ? `failed/unverified: ${failedVerify.join(", ")}` : undefined,
+          ].filter(Boolean).join("; ");
+          resumeHint = [
+            resumeHint,
+            `Verify commands not confirmed passing (${details}). Inspect failed_commands or re-run verification before accepting.`,
+          ].filter(Boolean).join("\n");
+        }
+      }
       const warnings = mergeWarnings(active.meta.warnings, parserWarnings(snap),
         exitResult.pipeDrainTimedOut ? ["stdout_drain_timed_out"] : undefined,
-        snap.oversizedAgentMessageTruncated ? ["oversized_jsonl_line_truncated"] : undefined);
+        snap.oversizedAgentMessageTruncated ? ["oversized_jsonl_line_truncated"] : undefined,
+        unverifiedVerify ? [VERIFY_COMMANDS_UNVERIFIED_WARNING] : undefined);
       if (warnings) active.meta.warnings = warnings;
       if (warnings?.includes(ISOLATED_BWRAP_WARNING)) {
         resumeHint = [resumeHint, ISOLATED_BWRAP_HINT].filter(Boolean).join("\n");
@@ -2802,8 +4157,18 @@ export class JobManager {
         try { this.store.writeMeta(active.meta); } catch {}
         this.waitBridge.writeTerminal(terminal);
       }
-      for (const lock of active.locks) {
-        try { lock.release(); } catch (err) { console.error("[commandcodex] lock cleanup failed:", err); }
+      const pendingCleanup = this.pendingGroupCleanup.get(active.meta.job_id);
+      if (pendingCleanup) {
+        clearTimeout(pendingCleanup.timer);
+        this.pendingGroupCleanup.delete(active.meta.job_id);
+      }
+      const lockPgid = active.meta.pgid ?? active.meta.pid;
+      if (retainLocks && (lockPgid || active.knownGroupMembers?.length) && active.locks.length) {
+        this.scheduleRetainedLockCleanup(lockPgid, active.meta.pid_identity, active.locks, active.knownGroupMembers);
+      } else {
+        for (const lock of active.locks) {
+          try { lock.release(); } catch (err) { console.error("[commandcodex] lock cleanup failed:", err); }
+        }
       }
       const workspace = this.workspaceKey(active.meta);
       if (this.activeByCwd.get(workspace) === active.meta.job_id) {
@@ -2952,6 +4317,7 @@ export class JobManager {
     const hint = [
       meta.status === "running" ? (awaitCommand ? RUNNING_HINT : WAIT_HINT) : undefined,
       warnings?.includes(ISOLATED_BWRAP_WARNING) ? ISOLATED_BWRAP_HINT : undefined,
+      warnings?.includes(VERIFY_COMMANDS_UNVERIFIED_WARNING) ? VERIFY_COMMANDS_UNVERIFIED_HINT : undefined,
       lastMessageFile && saved && boundedMsg ? truncatedMessageHint(lastMessageFile, boundedMsg.content.length, saved.totalChars,
         saved.leadingChars + messageOffset(saved.content, boundedMsg.content)) : undefined,
     ].filter(Boolean).join("\n") || undefined;

@@ -9,11 +9,19 @@ import {
   forceKillProcessGroup,
   killProcessGroup,
 } from "./process-group.js";
+import {
+  isProcessAlive,
+  isProcessGroupAlive,
+  readProcessIdentity,
+  snapshotProcessGroupMembers,
+  type ProcessGroupMemberSnapshot,
+} from "../store/file-lock.js";
 import type {
   DriverCallbacks,
   DriverCapabilities,
   DriverHealth,
   PermissionMode,
+  WorkerCancelOptions,
   WorkerDriver,
   WorkerHandle,
   WorkerRunRequest,
@@ -316,9 +324,12 @@ export class CodexExecDriver implements WorkerDriver {
       stdio: ["pipe", "pipe", "pipe"],
     });
 
+    const pidIdentity = readProcessIdentity(child.pid);
     callbacks.onSpawned?.(child.pid);
 
     let exited = false;
+    let leaderExited = false;
+    let knownMembers: ProcessGroupMemberSnapshot[] = [];
     let pipeDrainTimedOut = false;
     let killTimer: NodeJS.Timeout | undefined;
     let drainTimer: NodeJS.Timeout | undefined;
@@ -354,6 +365,7 @@ export class CodexExecDriver implements WorkerDriver {
     });
 
     child.on("exit", (code, signal) => {
+      leaderExited = true;
       if (exited) return;
       drainTimer = setTimeout(() => {
         pipeDrainTimedOut = true;
@@ -373,18 +385,49 @@ export class CodexExecDriver implements WorkerDriver {
     child.stdin.write(req.prompt);
     child.stdin.end();
 
+    const mergeMembers = (extra?: ProcessGroupMemberSnapshot[]) => {
+      if (!extra?.length) return;
+      const merged = new Map<number, ProcessGroupMemberSnapshot>();
+      for (const member of [...knownMembers, ...extra]) merged.set(member.pid, member);
+      knownMembers = [...merged.values()];
+    };
+    const captureMembers = () => {
+      if (leaderExited || !child.pid || !pidIdentity) return;
+      mergeMembers(snapshotProcessGroupMembers(child.pid, pidIdentity));
+    };
+
     return {
       pid: child.pid,
-      cancel: (graceMs?: number) => {
+      cancel: (graceMs?: number, options?: WorkerCancelOptions) => {
+        if (exited) return true;
+        if (options?.knownMembers !== undefined) mergeMembers(options.knownMembers);
+        else captureMembers();
         if (killTimer) clearTimeout(killTimer);
-        killTimer = killProcessGroup(child.pid, graceMs);
+        killTimer = killProcessGroup(child.pid, graceMs, {
+          expectedIdentity: pidIdentity,
+          strictIdentity: true,
+          knownMembers,
+        });
+        if (killTimer) return true;
+        if (child.pid && (isProcessAlive(child.pid, pidIdentity) ||
+            isProcessGroupAlive(child.pid, pidIdentity) ||
+            knownMembers.some((member) => isProcessAlive(member.pid, member.identity)))) {
+          return false;
+        }
+        return true;
       },
-      forceKill: () => {
+      forceKill: (options?: WorkerCancelOptions) => {
         if (killTimer) {
           clearTimeout(killTimer);
           killTimer = undefined;
         }
-        forceKillProcessGroup(child.pid);
+        if (options?.knownMembers !== undefined) mergeMembers(options.knownMembers);
+        else if (!exited) captureMembers();
+        return forceKillProcessGroup(child.pid, {
+          expectedIdentity: pidIdentity,
+          strictIdentity: true,
+          knownMembers,
+        });
       },
     };
   }

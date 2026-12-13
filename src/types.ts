@@ -129,6 +129,9 @@ export interface ParsedEvent {
   usage?: TokenUsage;
   text?: string;
   command?: string;
+  commandArgv?: string[];
+  commandFromOutput?: boolean;
+  isUpdate?: boolean;
   tool?: string;
   files?: string[];
   status?: string;
@@ -179,6 +182,7 @@ export interface JobMeta extends TurnEvidence {
   job_id: string;
   worker: string;
   kind: JobKind;
+  structured_review?: boolean;
   cwd: string;
   status: JobStatus;
   permission_mode: PermissionMode;
@@ -311,10 +315,14 @@ export interface DriverCallbacks {
   onExit: (result: DriverExitResult) => void;
 }
 
+export interface WorkerCancelOptions {
+  knownMembers?: Array<{ pid: number; identity: string }>;
+}
+
 export interface WorkerHandle {
   readonly pid: number | undefined;
-  cancel: (graceMs?: number) => void;
-  forceKill?: () => void;
+  cancel: (graceMs?: number, options?: WorkerCancelOptions) => boolean | void;
+  forceKill?: (options?: WorkerCancelOptions) => boolean | void;
 }
 
 export interface DriverHealth {

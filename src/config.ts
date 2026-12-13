@@ -34,6 +34,7 @@ export const DEFAULT_EXECUTOR_CHARTER =
   "Sanity-check fitted parameters and scoring rules: after changing thresholds, weights, or gating logic, check for degenerate boundaries (mutually shadowing thresholds, simplex/normalization violations, empty-set division by zero, metric false positives) against at least one real or boundary case. " +
   "Direct local binaries only: invoke local binaries directly (e.g. ./node_modules/.bin/*, local venv python) when package-manager checks fail; never copy node_modules or large directories into /tmp — report the exact blocker instead. " +
   "Bound any long download, server startup, or retry loop with an explicit timeout and clean up background processes before exiting; never leave unbounded background daemons (&) or infinite retries running. " +
+  "Never run git commit, git push, destructive git history rewrites, or stage/commit secrets (.env, credentials) unless explicitly instructed in this turn. " +
   "Lead with the point and keep your final reply terse: clear verdict first, changed files, exact verification output, and concrete blockers only.]";
 
 export function parseExecutorCharter(raw: string | undefined): string | undefined {
@@ -205,27 +206,26 @@ function parsePermissionMode(raw: string | undefined): PermissionMode {
 }
 
 /**
- * Augment PATH with common user-local binary directories missing in non-login shells.
+ * Put common binary directories first in PATH.
  */
 export function buildAugmentedEnv(
   baseEnv: NodeJS.ProcessEnv = process.env,
   homeDir = os.homedir(),
+  platform: NodeJS.Platform = process.platform,
 ): NodeJS.ProcessEnv {
   const existingPath = baseEnv.PATH ?? "";
   const parts = existingPath.split(path.delimiter).filter(Boolean);
-  const additions = [
-    path.join(homeDir, ".local", "bin"),
-    path.join(homeDir, ".npm-global", "bin"),
+  const managed = [
+    ...(platform === "darwin" ? ["/opt/homebrew/bin"] : []),
     "/usr/local/bin",
+    path.join(homeDir, ".npm-global", "bin"),
+    path.join(homeDir, ".local", "bin"),
   ];
-  for (const dir of additions) {
-    if (!parts.includes(dir)) {
-      parts.unshift(dir);
-    }
-  }
+  const managedSet = new Set(managed);
+  const remaining = parts.filter((dir) => !managedSet.has(dir));
   return {
     ...baseEnv,
-    PATH: parts.join(path.delimiter),
+    PATH: [...managed, ...remaining].join(path.delimiter),
   };
 }
 

@@ -356,7 +356,7 @@ export class RunStore {
     return max;
   }
 
-  createRun(meta: JobMeta, prompt: string): void {
+  createRun(meta: JobMeta, prompt?: string): void {
     this.ensureReady();
     meta.timeline_sequence = withFileLock(path.join(this.runsDir, ".sequence.lock"), () => {
       const file = path.join(this.runsDir, ".sequence");
@@ -380,7 +380,7 @@ export class RunStore {
     const dir = this.runDir(meta.job_id);
     fs.mkdirSync(dir, { recursive: true });
     this.writeMeta(meta);
-    fs.writeFileSync(this.artifactPath(meta.job_id, "prompt.md"), prompt, "utf8");
+    if (prompt !== undefined) fs.writeFileSync(this.artifactPath(meta.job_id, "prompt.md"), prompt, "utf8");
     fs.writeFileSync(this.artifactPath(meta.job_id, "events.jsonl"), "", "utf8");
     fs.writeFileSync(this.artifactPath(meta.job_id, "stderr.log"), "", "utf8");
     this.logStates.delete(this.artifactPath(meta.job_id, "events.jsonl"));

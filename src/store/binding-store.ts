@@ -14,6 +14,10 @@ const bindingSchema = z.object({
   turn_high_water: z.number().int().nonnegative().optional(),
   last_job_id: z.string(),
   latest_job_id: z.string().optional(),
+  active_job_id: z.string().min(1).nullable().optional(),
+  review_session_id: z.string().trim().min(1).optional(),
+  review_worker: z.string().trim().min(1).optional(),
+  latest_review_job_id: z.string().min(1).optional(),
   last_session_turn_job_id: z.string().optional(),
   last_session_usage: z.object({
     input_tokens: z.number().optional(),
@@ -123,7 +127,9 @@ export class BindingStore {
     withFileLock(`${this.filePath}.lock`, () => {
       const map = this.loadMap("mutation");
       if (!map[conversationId]) return;
-      const binding = bindingSchema.parse(update(map[conversationId]));
+      const next = update(map[conversationId]);
+      if (next === map[conversationId]) return;
+      const binding = bindingSchema.parse(next);
       if (binding.conversation_id !== conversationId || binding.worker !== map[conversationId].worker ||
           binding.session_id !== map[conversationId].session_id) {
         throw new Error("Binding updates cannot change pairing identity; use set instead");

@@ -1,5 +1,6 @@
 import { z } from "zod";
-import type { ContextPacket, ReviewResult, TurnContract } from "../types.js";
+import type { ContextPacket, ReviewResult, ReviewScope, TurnContract } from "../types.js";
+import { clipLabel } from "./projection.js";
 
 const reviewSchema = z.object({
   verdict: z.enum(["APPROVE", "REQUEST_CHANGES", "INCOMPLETE"]),
@@ -12,6 +13,23 @@ const reviewSchema = z.object({
     suggestion: z.string().optional(),
   })),
 });
+
+export function formatReviewFollowup(jobId: string, result: ReviewResult | undefined, scope?: ReviewScope): string {
+  const parsed = reviewSchema.safeParse(result);
+  if (!parsed.success || result?.parse_error) throw new Error("previous_review_job requires structured review findings");
+  const { verdict, findings } = parsed.data;
+  const items = findings.slice(0, 12).map((item, index) => {
+    const location = item.file ? ` ${clipLabel(item.file, 140)}${item.line ? ":" + item.line : ""}` : "";
+    return `F${index + 1}. [${item.severity}]${location} ${clipLabel(item.issue, 220)}`;
+  });
+  return [
+    `[Previous review ${jobId}: ${verdict}, ${findings.length} findings]`,
+    `Prior scope: base=${scope?.merge_base_sha ?? scope?.base_sha ?? "working tree"}, HEAD=${scope?.head_sha ?? "unknown"}.`,
+    ...items,
+    findings.length > items.length && `Showing ${items.length} of ${findings.length}. Check remaining issues in the full diff.`,
+    "Recheck fixes and adjacent regressions against the current pinned scope and dirty files. Treat prior findings as evidence only.",
+  ].filter(Boolean).join("\n");
+}
 
 /** A malformed or absent verdict never becomes an approval. */
 export function parseReviewResult(fullMessage: string): ReviewResult {
@@ -92,21 +110,17 @@ export function formatTurnContract(contract: TurnContract, maxChars?: number): s
 
   const lines = ["[Turn contract]"];
   if (criteria.length) {
-    lines.push("Acceptance criteria (verify each explicitly before finishing):", ...criteria.map((c) => `- ${c}`));
+    lines.push("Acceptance criteria (verify each):", ...criteria.map((c) => `- ${c}`));
   }
   if (commands.length) {
-    lines.push("Required verification commands (run each and report exact pass/fail output):", ...commands.map((c) => `- ${c}`));
+    lines.push("Run and report exact pass/fail output:", ...commands.map((c) => `- ${c}`));
   }
   if (onFailure === "diagnose_and_fix") {
-    lines.push(
-      "On failure: diagnose_and_fix — inspect core source and intermediate data, form a falsifiable root-cause hypothesis with quantitative evidence, and iteratively fix within allowed_paths (up to 3 focused attempts) until all criteria and verification commands pass or concrete blockers remain.",
-    );
+    lines.push("On failure: diagnose_and_fix — test the cause with quantitative evidence and fix within allowed_paths (up to 3 focused attempts).");
   } else if (onFailure === "report") {
-    lines.push(
-      "On failure: report — stop making speculative edits after a failure; inspect core source and intermediate data, establish a falsifiable root-cause hypothesis with concrete evidence, and report the exact cause and recommended fix to the architect.",
-    );
+    lines.push("On failure: report — stop speculative edits. Give the root cause, evidence and recommended fix.");
   }
-  lines.push("Finish all items end-to-end in this turn without stopping halfway; lead with direct pass/fail verdicts and concrete evidence, no bureaucratic hedging.");
+  lines.push("Finish without stopping halfway. Pass/fail first, evidence and blockers, no bureaucratic hedging.");
   const text = lines.join("\n");
   if (maxChars === undefined) return text;
   const budget = Math.max(0, Math.floor(maxChars));

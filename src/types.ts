@@ -3,6 +3,8 @@ export type BindingOrigin = "conversation" | "cwd";
 export type ReasoningEffort = "low" | "medium" | "high" | "xhigh" | "max";
 export type BriefDetail = "compact" | "full";
 export type OnFailurePolicy = "report" | "diagnose_and_fix";
+export type ReviewSessionMode = "paired" | "isolated" | "fresh";
+export const LANE_PATTERN = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 export type JobPhase = "preparing" | "thinking" | "editing" | "testing" | "verifying" | "executing" | "reconnecting" | "responding" | "finalizing";
 export type TurnUsageUnavailableReason = "previous_turn_missing_usage" | "no_usage_baseline" | "session_changed" | "usage_baseline_mismatch";
 
@@ -168,6 +170,10 @@ export interface SessionBinding {
   turn_high_water?: number;
   last_job_id: string;
   latest_job_id?: string;
+  active_job_id?: string | null;
+  review_session_id?: string;
+  review_worker?: string;
+  latest_review_job_id?: string;
   last_session_turn_job_id?: string;
   last_session_usage?: TokenUsage;
   last_session_usage_job_id?: string;
@@ -181,6 +187,7 @@ export interface SessionBinding {
 }
 
 export interface JobMeta extends TurnEvidence {
+  verify_step?: string;
   workspace_root?: string;
   timeout_seconds?: number;
   idle_timeout_seconds?: number;
@@ -188,6 +195,9 @@ export interface JobMeta extends TurnEvidence {
   worker: string;
   kind: JobKind;
   structured_review?: boolean;
+  review_session_mode?: ReviewSessionMode;
+  isolated?: boolean;
+  lane?: string;
   cwd: string;
   status: JobStatus;
   permission_mode: PermissionMode;

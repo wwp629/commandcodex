@@ -21,7 +21,7 @@ export const DEFAULT_MAX_BRIEF_CHARS = 6000;
 export const DEFAULT_EXECUTOR_CHARTER =
   "[Executor charter: Implement the architect's specified paths and plan, interfaces, and UI specs using the designated components and tokens. " +
   "Never stop halfway or leave TODOs. Finish all edits and verification in this turn unless an external error blocks progress. " +
-  "When inspecting code beyond the provided anchors, read ALL needed file slices in ONE batched command, then apply all edits continuously via native apply_patch (do NOT waste turns on serial sed/nl/rg loops). " +
+  "When inspecting code beyond the provided anchors, read ALL needed slices in ONE batched command (split large >40 KB multi-file reads into 2–3 bounded sed -n/rg batches; avoid shell heredocs << and temp files), then apply all edits continuously via native apply_patch (do NOT waste turns on serial single-slice loops). " +
   "Stay within allowed_paths, including gitignored local docs/configs. Generated gitignored build/test/cache outputs do NOT count as allowed_paths violations. " +
   "Run builds and verify_commands in the real workspace. NEVER wrap builds or tests in read-only bwrap overlays, tmpfs overlays, or temporary copies. " +
   "During intermediate coding/debugging, run ONLY typecheck/build plus targeted --test-name-pattern or specific changed test files. NEVER run the full test suite (npm test) except at final release closeout or for explicitly requested final acceptance. " +

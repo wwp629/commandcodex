@@ -45,12 +45,13 @@ import {
   DEFAULT_INSPECT_MAX_CHARS, RunStore, aggregateConversationUsage, computeRecentTrend, historyRow,
   readFileRange, safeSliceHead, safeSliceTail, truncateHeadAtBoundary,
 } from "../store/run-store.js";
-import { formatContextPacket, formatTurnContract, parseReviewResult } from "./review.js";
+import { formatContextPacket, formatReviewFollowup, formatTurnContract, parseReviewResult } from "./review.js";
 import { clipLabel } from "./projection.js";
 import { describeUnverifiedCommands, ISOLATED_BWRAP_WARNING, trackCommandActivity, type CommandTrackingState } from "./verify-commands.js";
 import { shellQuote } from "../drivers/shell-quote.js";
 export { formatContextPacket, formatTurnContract, parseReviewResult } from "./review.js";
 export { projectBriefForMcp } from "./projection.js";
+import { LANE_PATTERN } from "../types.js";
 import type {
   AppConfig,
   ContextPacket,
@@ -68,6 +69,7 @@ import type {
   OnFailurePolicy,
   PermissionMode,
   ReviewMode,
+  ReviewSessionMode,
   SessionBinding,
   TokenUsage,
   TurnUsageUnavailableReason,
@@ -268,6 +270,8 @@ export interface SendInput {
   timeoutSeconds?: number;
   idleTimeoutSeconds?: number;
   newSession?: boolean;
+  isolated?: boolean;
+  lane?: string;
 }
 
 export interface ReviewInput {
@@ -289,10 +293,14 @@ export interface ReviewInput {
   timeoutSeconds?: number;
   idleTimeoutSeconds?: number;
   freshSession?: boolean;
+  sessionMode?: ReviewSessionMode;
+  previousReviewJob?: string;
+  lane?: string;
 }
 
 export interface SessionActionInput {
   action: "get" | "reset" | "bind" | "list" | "history";
+  lane?: string;
   limit?: number;
   offset?: number;
   verbose?: boolean;
@@ -300,6 +308,15 @@ export interface SessionActionInput {
   sessionId?: string;
   cwd?: string;
   worker?: string;
+}
+
+function scopedConversation(id: string, lane?: string): string;
+function scopedConversation(id: string | undefined, lane?: string): string | undefined;
+function scopedConversation(id: string | undefined, lane?: string): string | undefined {
+  if (lane === undefined) return id;
+  if (typeof lane !== "string" || !LANE_PATTERN.test(lane)) throw new Error("Invalid lane");
+  if (!id?.trim()) throw new Error("conversation_id is required for lane control");
+  return `${id.trim()}#lane:${lane}`;
 }
 
 function normalizeConversationId(
@@ -346,7 +363,7 @@ function buildSandboxBoundaryNote(
 ): string | undefined {
   const prefix = updated ? "Sandbox environment updated" : "Sandbox environment";
   if (permissionMode === "read-only") {
-    return `[${prefix}: mode=read-only, writable_root=none, network=disabled.]`;
+    return `[${prefix}: mode=read-only, writable_root=none, network=disabled. Avoid shell heredocs (<<) or temp files; inspect bounded slices via sed -n / rg and split large multi-file reads.]`;
   }
   if (permissionMode === "workspace-write") {
     const netDesc = networkAccess === true
@@ -402,27 +419,30 @@ function buildReviewPrompt(
     scopeHint?.trim() ||
     (reviewScope?.base_ref ? "branch changes from the resolved merge base through HEAD, plus current uncommitted changes"
       : "current uncommitted working tree changes and recent local diff");
-  const evidence = reviewScope ? `Resolved review scope (use these pinned commits):\n${JSON.stringify(reviewScope, null, 2)}` : "";
+  const { scope_files: files, ...refs } = reviewScope ?? {};
+  const sampled = files && files.length > 20;
+  const pinned = sampled ? { ...refs, scope_files_count: files.length, scope_files_sample: files.slice(0, 20) } : reviewScope;
+  const evidence = pinned ? `Resolved review scope (use these pinned commits):\n${JSON.stringify(pinned)}` : "";
+  const verdict = "APPROVE, REQUEST_CHANGES, or INCOMPLETE if unable to finish.";
   const output = structured ? [
-    "End your response with a fenced ```json block containing exactly { verdict, summary, findings }.",
-    "verdict must be APPROVE, REQUEST_CHANGES, or INCOMPLETE. findings must be an array.",
-    "Each finding: { severity: critical|high|medium|low|info, file?: string, line?: positive integer, issue: string, suggestion?: string }.",
-    "Use INCOMPLETE if you cannot finish the requested review; findings may be empty. Put no text after the JSON block.",
-  ].join("\n") : "";
+    "Return only one JSON object, bare or in a fenced ```json block. No separate report.",
+    `{verdict, summary, findings}. verdict: ${verdict}`,
+    "findings: array (may be empty) of {severity: critical|high|medium|low|info, file?: string, line?: positive integer, issue: string, suggestion?: string}.",
+  ].join("\n") : `Verdict: ${verdict}`;
   const focusLine = focus?.trim()
     ? `\nSpecific review focus:\n${focus.trim()}\n`
     : "";
+  const readOnlyTip = "Avoid shell heredocs (<<) or temp files; inspect bounded slices via sed -n / rg in small outputs.";
 
   if (mode === "standard") {
     return [
       "You are performing a READ-ONLY code review. Do NOT modify any files.",
+      readOnlyTip,
       `Review scope: ${scope}.`,
       focusLine,
       evidence,
-      "Inspect the relevant code and git diff, then report:",
-      "1. Concrete bugs, regressions, or missing error handling (with file:line).",
-      "2. Missing tests or verification gaps.",
-      "3. Clear verdict: APPROVE, REQUEST_CHANGES, or INCOMPLETE (if the review cannot be completed).",
+      sampled && "Review the entire diff, including paths outside the sample.",
+      "Inspect code and diff for bugs, regressions, missing error handling (file:line) and test gaps.",
       output,
     ]
       .filter(Boolean)
@@ -431,9 +451,11 @@ function buildReviewPrompt(
 
   return [
     "You are performing a SKEPTICAL ADVERSARIAL CODE REVIEW (read-only). Do NOT modify any files.",
+    readOnlyTip,
     `Review scope: ${scope}.`,
     focusLine,
     evidence,
+    sampled && "Review the entire diff, including paths outside the sample.",
     "Assume subtle bugs exist. Actively hunt for:",
     "- Architecture flaws, leaky abstractions, and violated invariants",
     "- Race conditions, async/cleanup leaks, process/file locking bugs",
@@ -442,7 +464,7 @@ function buildReviewPrompt(
     "- Missing tests or unverified claims",
     "",
     "Only cite issues you directly observed in files or diff, with exact file paths and line numbers.",
-    "Conclude with severity-ranked findings and verdict: APPROVE, REQUEST_CHANGES, or INCOMPLETE (if the review cannot be completed).",
+    "Rank findings by severity.",
     output,
   ]
     .filter(Boolean)
@@ -491,7 +513,7 @@ export class JobManager {
 
   async send(input: SendInput): Promise<JobBrief> {
     const cwd = this.validateCwd(input.cwd);
-    const conversationId = normalizeConversationId(input.conversationId, cwd);
+    const conversationId = scopedConversation(normalizeConversationId(input.conversationId, cwd), input.lane);
     const repoRoot = resolveGitRootSync(cwd);
     this.assertNotBusy(conversationId, repoRoot ?? cwd);
 
@@ -499,6 +521,9 @@ export class JobManager {
     const driver = this.registry.get(workerName);
     const permissionMode = input.permissionMode ?? this.config.defaultPermissionMode;
     const readOnly = permissionMode === "read-only";
+    if (input.isolated && (!readOnly || !driver.capabilities?.readOnly)) {
+      throw new Error("isolated send requires permission_mode=read-only and a read-only capable worker");
+    }
     if (readOnly && driver.capabilities && !driver.capabilities.readOnly) {
       throw new Error(`Worker "${driver.name}" does not support read-only mode`);
     }
@@ -510,7 +535,9 @@ export class JobManager {
     return this.launchAndWait({
       kind: "send",
       bindingOrigin: input.conversationId?.trim() ? "conversation" : "cwd",
-      useExistingBinding: !input.newSession,
+      useExistingBinding: !input.newSession && !input.isolated,
+      isolated: input.isolated,
+      lane: input.lane,
       cwd,
       repoRoot,
       conversationId,
@@ -535,13 +562,13 @@ export class JobManager {
       timeoutSeconds: input.timeoutSeconds,
       idleTimeoutSeconds: input.idleTimeoutSeconds,
       readOnly,
-      persistBinding: true,
+      persistBinding: !input.isolated,
     });
   }
 
   async review(input: ReviewInput): Promise<JobBrief> {
     const cwd = this.validateCwd(input.cwd);
-    const conversationId = normalizeConversationId(input.conversationId, cwd);
+    const conversationId = scopedConversation(normalizeConversationId(input.conversationId, cwd), input.lane);
     const repoRoot = resolveGitRootSync(cwd);
     this.assertNotBusy(conversationId, repoRoot ?? cwd);
 
@@ -554,8 +581,23 @@ export class JobManager {
       throw new Error(`Worker "${driver.name}" does not support image attachments`);
     }
 
-    const mode: ReviewMode = input.mode ?? "adversarial";
-    const prompt = buildReviewPrompt(mode, input.scopeHint, input.focus);
+    const sessionMode = input.freshSession ? "fresh" : input.sessionMode ?? "paired";
+    if (!["paired", "isolated", "fresh"].includes(sessionMode)) throw new Error("Invalid session_mode");
+    let prompt = "";
+    if (input.previousReviewJob !== undefined) {
+      const id = input.previousReviewJob;
+      if (!/^[a-zA-Z0-9_-]+$/.test(id)) throw new Error("Invalid previous_review_job");
+      const previous = this.store.getMeta(id);
+      if (!previous || previous.job_id !== id || previous.conversation_id !== conversationId ||
+          previous.kind !== "review" || previous.status !== "completed") {
+        throw new Error("previous_review_job must be a completed review in this conversation and lane");
+      }
+      const summary = previous.review_result ? undefined : this.store.getSummary(id);
+      if (summary && (summary.job_id !== id || summary.kind !== "review" || summary.conversation_id !== conversationId)) {
+        throw new Error("previous_review_job summary does not match the review");
+      }
+      prompt = formatReviewFollowup(id, previous.review_result ?? summary?.review_result, previous.review_scope ?? summary?.review_scope);
+    }
 
     const effectiveExtraArgs =
       input.extraArgs ??
@@ -566,7 +608,9 @@ export class JobManager {
     return this.launchAndWait({
       kind: "review",
       bindingOrigin: input.conversationId?.trim() ? "conversation" : "cwd",
-      useExistingBinding: !input.freshSession,
+      useExistingBinding: sessionMode === "paired",
+      reviewSessionMode: sessionMode,
+      lane: input.lane,
       cwd,
       repoRoot,
       conversationId,
@@ -590,8 +634,12 @@ export class JobManager {
 
   session(input: SessionActionInput): Record<string, unknown> {
     this.reconcileOrphans();
+    if (input.action === "list" && input.lane === undefined) {
+      return { bindings: this.bindingStore.list().map(formatBindingView) };
+    }
+    const cwd = input.cwd && (input.action !== "history" || !input.conversationId?.trim()) ? this.validateCwd(input.cwd) : undefined;
+    const conversationId = scopedConversation(input.conversationId?.trim() || (cwd ? `cwd:${cwd}` : undefined), input.lane);
     if (input.action === "history") {
-      const conversationId = input.conversationId?.trim() || (input.cwd ? `cwd:${this.validateCwd(input.cwd)}` : undefined);
       const all = this.store.queryRuns({ conversationId, worker: input.worker, limit: Infinity });
       const offset = Math.max(0, input.offset ?? 0);
       const limit = Math.min(200, Math.max(1, input.limit ?? 20));
@@ -603,18 +651,18 @@ export class JobManager {
         }) };
     }
     if (input.action === "list") {
-      return { bindings: this.bindingStore.list().map(formatBindingView) };
+      const binding = this.bindingStore.get(conversationId!);
+      return { bindings: binding ? [formatBindingView(binding)] : [] };
     }
 
-    const cwd = input.cwd ? this.validateCwd(input.cwd) : undefined;
-    const conversationId = input.conversationId?.trim() || (cwd ? `cwd:${cwd}` : undefined);
     if (!conversationId) {
       throw new Error(
         `conversation_id (or cwd) is required for worker_session action "${input.action}".`,
       );
     }
 
-    const bindingJobId = this.bindingStore.get(conversationId)?.latest_job_id;
+    const indexed = this.bindingStore.get(conversationId);
+    const bindingJobId = indexed?.active_job_id || indexed?.latest_job_id;
     if (bindingJobId) this.reconcileJob(bindingJobId);
     const latestJobId = this.store.queryRuns({ conversationId, limit: 1 })[0]?.job_id;
     if (latestJobId && latestJobId !== bindingJobId) this.reconcileJob(latestJobId);
@@ -685,6 +733,10 @@ export class JobManager {
           sameSession ? Math.max(existing.turn_count, existing.turn_high_water ?? 0) : 0),
         last_job_id: sameSession ? existing.last_job_id : "",
         latest_job_id: existing?.latest_job_id,
+        review_session_id: existing?.review_session_id,
+        review_worker: existing?.review_worker,
+        latest_review_job_id: existing?.latest_review_job_id,
+        active_job_id: null,
         last_session_turn_job_id: undefined,
         last_session_usage: undefined,
         last_session_usage_job_id: undefined,
@@ -705,8 +757,9 @@ export class JobManager {
     waitSeconds?: number,
     conversationId?: string,
     onProgress?: ProgressListener,
+    lane?: string,
   ): Promise<JobBrief> {
-    const resolvedJobId = this.resolveJobIdForControl(jobId, conversationId);
+    const resolvedJobId = this.resolveJobIdForControl(jobId, scopedConversation(conversationId, lane));
     this.reconcileJob(resolvedJobId);
     const active = this.activeJobs.get(resolvedJobId);
     if (!active) {
@@ -730,12 +783,14 @@ export class JobManager {
     jobId?: string,
     limit = 10,
     conversationId?: string,
+    lane?: string,
   ): JobBrief | {
     conversation_id?: string;
     binding: BindingView | null;
     active_job_id: string | null;
     jobs: JobBrief[];
   } {
+    conversationId = scopedConversation(conversationId, lane);
     this.reconcileOrphans();
     if (conversationId !== undefined && !conversationId.trim()) throw new Error("conversation_id must not be empty");
     if (jobId) {
@@ -751,7 +806,8 @@ export class JobManager {
     }
 
     const trimmedConv = conversationId?.trim();
-    const bindingJobId = trimmedConv ? this.bindingStore.get(trimmedConv)?.latest_job_id : undefined;
+    const indexed = trimmedConv ? this.bindingStore.get(trimmedConv) : undefined;
+    const bindingJobId = indexed?.active_job_id || indexed?.latest_job_id;
     if (bindingJobId) this.reconcileJob(bindingJobId);
     const metas = this.store.queryRuns({ conversationId: trimmedConv, limit });
     const jobs = metas.map((meta) => {
@@ -768,7 +824,8 @@ export class JobManager {
     };
   }
 
-  async cancel(jobId?: string, conversationId?: string): Promise<JobBrief> {
+  async cancel(jobId?: string, conversationId?: string, lane?: string): Promise<JobBrief> {
+    conversationId = scopedConversation(conversationId, lane);
     this.reconcileOrphans();
     const resolvedJobId = this.resolveJobIdForControl(jobId, conversationId);
     const prep = this.preparingDetachedJobs.get(resolvedJobId);
@@ -919,6 +976,7 @@ export class JobManager {
           const brief = this.briefFromStoredMeta(currentMeta, true);
           this.store.writeSummary(resolvedJobId, brief);
           this.store.writeMeta(currentMeta);
+          this.clearActiveJob(currentMeta);
           this.waitBridge.writeTerminal(brief);
           return brief;
         }
@@ -985,6 +1043,7 @@ export class JobManager {
         const brief = this.briefFromStoredMeta(meta, true);
         this.store.writeSummary(resolvedJobId, brief);
         this.store.writeMeta(meta);
+        this.clearActiveJob(meta);
         this.waitBridge.writeTerminal(brief);
         return brief;
       }
@@ -998,13 +1057,13 @@ export class JobManager {
   async inspect(
     jobId: string,
     section: InspectSection,
-    options: { tailLines?: number; maxChars?: number; offset?: number; conversationId?: string } = {},
+    options: { tailLines?: number; maxChars?: number; offset?: number; conversationId?: string; lane?: string } = {},
   ): Promise<Record<string, unknown>> {
     const meta = this.activeJobs.get(jobId)?.meta ?? this.store.getMeta(jobId);
     if (!meta) {
       throw new Error(`Job "${jobId}" not found.`);
     }
-    const conversationId = options.conversationId?.trim();
+    const conversationId = scopedConversation(options.conversationId?.trim(), options.lane);
     if (conversationId && meta.conversation_id !== conversationId) {
       throw new Error(`Job "${jobId}" belongs to a different conversation`);
     }
@@ -1143,9 +1202,43 @@ export class JobManager {
     this.waitBridge.close();
   }
 
-  private acquireSlotLock(key: string): FileLock {
+  private slotPath(key: string): string {
     const name = crypto.createHash("sha256").update(key).digest("hex");
-    return acquireFileLock(path.join(this.config.runsDir, ".locks", `${name}.lock`), 0);
+    return path.join(this.config.runsDir, ".locks", `${name}.lock`);
+  }
+
+  private acquireSlotLock(key: string): FileLock {
+    return acquireFileLock(this.slotPath(key), 0);
+  }
+
+  private reserveLane(conversationId: string, lane: string | undefined, locks: FileLock[]): void {
+    const base = lane ? conversationId.slice(0, -("#lane:".length + lane.length)) : conversationId;
+    const slot = (n: number) => `lane-slot:${n}:${base}`;
+    const limit = new Error("Conversation concurrency limit reached (4 lanes including main)");
+    if (lane) {
+      for (let n = 0; n < 4; n++) {
+        try {
+          locks.push(this.acquireSlotLock(slot(n)));
+          break;
+        } catch (err) {
+          if (!(err instanceof Error && err.message.startsWith("Resource is busy"))) throw err;
+          if (n === 3) throw limit;
+        }
+      }
+    }
+    if (!fs.existsSync(this.slotPath(slot(3)))) return;
+    const keys = [`conversation:${base}`, slot(0), slot(1), slot(2), slot(3)];
+    if (!keys.every(key => fs.existsSync(this.slotPath(key)))) return;
+    for (const key of keys) {
+      if (locks.some(lock => lock.file === this.slotPath(key))) continue;
+      try {
+        this.acquireSlotLock(key).release();
+        return;
+      } catch (err) {
+        if (!(err instanceof Error && err.message.startsWith("Resource is busy"))) throw err;
+      }
+    }
+    throw limit;
   }
 
   private workerAlive(meta: JobMeta): boolean {
@@ -1182,6 +1275,24 @@ export class JobManager {
     this.sweepRetainedLocks();
     const jobIds = scan ? this.store.listRuns(Infinity).map((meta) => meta.job_id) : [...this.orphanJobs.keys()];
     for (const jobId of jobIds) this.reconcileJob(jobId);
+    if (scan) {
+      for (const binding of this.bindingStore.list()) {
+        const id = binding.active_job_id;
+        if (!id) continue;
+        const meta = this.store.getMeta(id);
+        if (meta && (meta.status !== "running" || meta.conversation_id !== binding.conversation_id)) {
+          this.clearActiveJob({ conversation_id: binding.conversation_id, job_id: id });
+        }
+      }
+    }
+  }
+
+  private clearActiveJob({ conversation_id, job_id }: Pick<JobMeta, "conversation_id" | "job_id">): void {
+    if (!conversation_id) return;
+    try {
+      this.bindingStore.update(conversation_id, binding => binding.active_job_id === job_id
+        ? { ...binding, active_job_id: null } : binding);
+    } catch (err) { console.error("[commandcodex] active job cleanup failed:", err); }
   }
 
   private reconcileJob(jobId: string): void {
@@ -1203,7 +1314,14 @@ export class JobManager {
       try { meta.cwd = fs.realpathSync.native(meta.cwd); } catch { meta.cwd = path.resolve(meta.cwd); }
       this.orphanJobs.set(jobId, meta);
       this.activeByCwd.set(this.workspaceKey(meta), jobId);
-      if (meta.conversation_id) this.activeByConversation.set(meta.conversation_id, jobId);
+      if (meta.conversation_id) {
+        this.activeByConversation.set(meta.conversation_id, jobId);
+        if (!meta.isolated && !previous && this.bindingStore.get(meta.conversation_id)?.active_job_id !== jobId) {
+          this.bindingStore.update(meta.conversation_id, binding =>
+            !binding.active_job_id && this.store.getMeta(jobId)?.status === "running"
+              ? { ...binding, active_job_id: jobId } : binding);
+        }
+      }
       return;
     }
 
@@ -1249,6 +1367,9 @@ export class JobManager {
 
   private recoverBindingTurn(meta: JobMeta): void {
     const { conversation_id: conversationId, session_id: sessionId, worker } = meta;
+    if (meta.isolated) return;
+    this.clearActiveJob(meta);
+    if (meta.review_session_mode === "isolated" || meta.review_session_mode === "fresh") return;
     if (!conversationId || !sessionId) return;
     const binding = this.bindingStore.get(conversationId);
     if (binding?.session_id !== sessionId || binding.worker !== worker) return;
@@ -1293,13 +1414,22 @@ export class JobManager {
   }
 
   private updateLatestJob(active: ActiveJob): void {
-    if (!active.launched || !active.meta.conversation_id) return;
-    this.bindingStore.update(active.meta.conversation_id, (binding) => ({
-      ...binding, latest_job_id: active.meta.job_id,
-      ...(binding.session_id === active.meta.session_id ? {
+    const meta = active.meta;
+    if (meta.isolated) return;
+    if (!active.launched) return this.clearActiveJob(meta);
+    if (!meta.conversation_id) return;
+    const reviewer = meta.review_session_mode === "isolated";
+    const paired = !reviewer && meta.review_session_mode !== "fresh";
+    this.bindingStore.update(meta.conversation_id, (binding) => ({
+      ...binding, latest_job_id: meta.job_id,
+      active_job_id: meta.status === "running" ? meta.job_id : null,
+      ...(reviewer && meta.status === "completed" && meta.session_id && (meta.session_id !== binding.session_id || meta.worker !== binding.worker) ? {
+        review_session_id: meta.session_id, review_worker: meta.worker, latest_review_job_id: meta.job_id,
+      } : {}),
+      ...(paired && binding.session_id === meta.session_id ? {
         last_session_turn_job_id: active.meta.job_id, last_permission_mode: active.meta.permission_mode,
       } : {}),
-      ...(active.meta.session_usage && binding.session_id === active.meta.session_id ? {
+      ...(paired && active.meta.session_usage && binding.session_id === active.meta.session_id ? {
         last_session_usage: active.meta.session_usage, last_session_usage_job_id: active.meta.job_id,
       } : {}),
       updated_at: new Date().toISOString(),
@@ -1382,7 +1512,7 @@ export class JobManager {
     this.mergeKnownMembers(active, snapshotWorkerDescendants(pid, identity));
   }
 
-  private recordActivity(active: ActiveJob, event?: ParsedEvent): void {
+  private recordActivity(active: ActiveJob, event?: ParsedEvent, metaChanged = false): void {
     if (active.settled) return;
     if (active.pendingTerminalStatus && !active.knownGroupMembers?.length) this.captureActiveGroupMembers(active);
     const now = Date.now();
@@ -1432,9 +1562,10 @@ export class JobManager {
       }
     }
     const ctx = this.runningContext(active);
+    const milestone = active.meta.phase !== active.lastBridgePhase || ctx.verify_step !== active.lastBridgeVerifyStep;
+    active.meta.verify_step = ctx.verify_step;
     const sinceBridgeWrite = Math.max(0, now - active.lastBridgeWriteMs);
-    if (active.meta.phase !== active.lastBridgePhase || ctx.verify_step !== active.lastBridgeVerifyStep ||
-        active.filesTouchedCount !== active.lastBridgeFilesCount || sinceBridgeWrite >= 1000) {
+    if (milestone || active.filesTouchedCount !== active.lastBridgeFilesCount || sinceBridgeWrite >= 1000) {
       this.writeActiveRunning(active, now, ctx);
     } else if (!active.bridgeTimer) {
       active.bridgeTimer = setTimeout(() => this.writeActiveRunning(active), 1000 - sinceBridgeWrite);
@@ -1447,11 +1578,11 @@ export class JobManager {
       try { this.store.writeMeta(active.meta); active.lastActivityPersistMs = Date.now(); }
       catch (err) { console.error("[commandcodex] activity persistence failed:", err); }
     };
-    if (now - active.lastActivityPersistMs >= 500) {
+    if (milestone || metaChanged || now - active.lastActivityPersistMs >= 1000) {
       clearTimeout(active.activityTimer);
       persist();
     } else if (!active.activityTimer) {
-      active.activityTimer = setTimeout(persist, 500 - (now - active.lastActivityPersistMs));
+      active.activityTimer = setTimeout(persist, 1000 - (now - active.lastActivityPersistMs));
       active.activityTimer.unref();
     }
   }
@@ -1514,7 +1645,7 @@ export class JobManager {
       const activeForConv = this.activeByConversation.get(trimmedConv);
       if (activeForConv) return activeForConv;
       const binding = this.bindingStore.get(trimmedConv);
-      const boundJobId = binding?.latest_job_id || binding?.last_job_id;
+      const boundJobId = binding?.active_job_id || binding?.latest_job_id || binding?.last_job_id;
       if (boundJobId && this.store.getMeta(boundJobId)?.conversation_id === trimmedConv) return boundJobId;
       const latest = this.store.queryRuns({ conversationId: trimmedConv, limit: 1 })[0];
       if (latest) return latest.job_id;
@@ -1716,9 +1847,13 @@ export class JobManager {
       worker: active.meta.worker,
       session_id: active.meta.session_id,
       cwd: active.meta.cwd,
+      review_session_id: prev?.review_session_id,
+      review_worker: prev?.review_worker,
+      latest_review_job_id: prev?.latest_review_job_id,
       turn_count: active.resumedSession && prev?.session_id === active.meta.session_id ? prev.turn_count : 1,
       turn_high_water: active.meta.turn_number,
       latest_job_id: active.meta.job_id,
+      active_job_id: active.meta.status === "running" ? active.meta.job_id : null,
       last_permission_mode: active.meta.permission_mode,
       last_network_access: active.networkAccess,
       last_job_id: active.meta.job_id,
@@ -1740,6 +1875,9 @@ export class JobManager {
     kind: JobKind;
     bindingOrigin: BindingOrigin;
     useExistingBinding: boolean;
+    lane?: string;
+    isolated?: boolean;
+    reviewSessionMode?: ReviewSessionMode;
     cwd: string;
     repoRoot?: string;
     conversationId: string;
@@ -1772,13 +1910,29 @@ export class JobManager {
     const jobId = this.store.createJobId();
     const locks: FileLock[] = [];
     let existingBinding: SessionBinding | undefined;
+    let previousReview: JobMeta | undefined;
     let turnNumber = 1;
     try {
       for (const key of [`cwd:${workspace}`, `conversation:${params.conversationId}`]) {
         locks.push(this.acquireSlotLock(key));
       }
-      const binding = params.useExistingBinding ? this.bindingStore.get(params.conversationId) : undefined;
-      if (binding?.worker === driver.name && driver.capabilities?.resume !== false) {
+      this.reserveLane(params.conversationId, params.lane, locks);
+      const binding = params.isolated ? undefined : this.bindingStore.get(params.conversationId);
+      if (params.reviewSessionMode === "isolated" && driver.capabilities?.resume !== false) {
+        const prior = binding
+          ? binding.latest_review_job_id && this.store.getMeta(binding.latest_review_job_id)
+          : this.store.queryRuns({ conversationId: params.conversationId, worker: driver.name, limit: Infinity })
+              .find(job => job.review_session_mode === "isolated" && job.status === "completed");
+        if (prior && prior.session_id && prior.conversation_id === params.conversationId &&
+            prior.kind === "review" && prior.review_session_mode === "isolated" && prior.status === "completed" &&
+            prior.worker === driver.name && prior.cwd === params.cwd &&
+            (!binding || (binding.review_worker === prior.worker && binding.review_session_id === prior.session_id &&
+              (binding.worker !== prior.worker || binding.session_id !== prior.session_id)))) {
+          previousReview = prior;
+          turnNumber = prior.turn_number + 1;
+        }
+      }
+      if (params.useExistingBinding && binding?.worker === driver.name && driver.capabilities?.resume !== false) {
         if (driver.name === "codex" && binding.cwd !== params.cwd) {
           throw new Error(`Paired session "${binding.session_id}" is bound to "${binding.cwd}", but cwd is "${params.cwd}". ` +
             `Codex resume stays in its original cwd; pass cwd="${binding.cwd}", or pass ${params.kind === "review" ? "fresh_session=true" : "new_session=true"} to start a new session.`);
@@ -1791,9 +1945,11 @@ export class JobManager {
           if (current.worker !== driver.name || current.session_id !== binding.session_id) return current;
           existingBinding = current;
           turnNumber = Math.max(current.turn_count, current.turn_high_water ?? 0, legacyHighWater) + 1;
-          return { ...current, turn_high_water: turnNumber };
+          return { ...current, turn_high_water: turnNumber, active_job_id: jobId };
         });
         if (!existingBinding) throw new Error("Paired session changed before the turn could be reserved");
+      } else if (binding) {
+        this.bindingStore.update(params.conversationId, current => ({ ...current, active_job_id: jobId }));
       }
     } catch (err) {
       for (const lock of locks) lock.release();
@@ -1806,10 +1962,10 @@ export class JobManager {
     // Reserve synchronously, before snapshotting, resume drift checks, or spawning.
     this.activeByCwd.set(workspace, jobId);
     this.activeByConversation.set(params.conversationId, jobId);
-    const resume = Boolean(existingBinding);
-    const sessionId = existingBinding?.session_id;
-    const parentJobId = existingBinding?.latest_job_id || existingBinding?.last_job_id;
-    const sessionUsageBaseline = resume && existingBinding?.last_session_usage &&
+    const resume = Boolean(existingBinding || previousReview);
+    const sessionId = previousReview?.session_id ?? existingBinding?.session_id;
+    const parentJobId = previousReview?.job_id ?? (existingBinding?.latest_job_id || existingBinding?.last_job_id);
+    const sessionUsageBaseline = previousReview ? previousReview.session_usage : resume && existingBinding?.last_session_usage &&
       existingBinding.session_id === sessionId && existingBinding.last_session_usage_job_id ===
         (existingBinding.last_session_turn_job_id ?? existingBinding.latest_job_id ?? existingBinding.last_job_id)
       ? existingBinding.last_session_usage : undefined;
@@ -1834,6 +1990,9 @@ export class JobManager {
       job_id: jobId,
       worker: driver.name,
       kind: params.kind,
+      lane: params.lane,
+      isolated: params.isolated || undefined,
+      review_session_mode: params.reviewSessionMode,
       ...(params.kind === "review" ? { structured_review: params.reviewInput?.structured !== false } : {}),
       cwd: params.cwd,
       workspace_root: workspace,
@@ -1861,10 +2020,11 @@ export class JobManager {
     };
 
     try {
-      this.store.createRun(meta, params.prompt);
+      this.store.createRun(meta);
     } catch (err) {
       this.activeByCwd.delete(workspace);
       this.activeByConversation.delete(params.conversationId);
+      this.clearActiveJob(meta);
       for (const lock of locks) lock.release();
       const finishedAt = new Date().toISOString();
       meta.status = "failed";
@@ -1927,6 +2087,7 @@ export class JobManager {
         const prepared = await this.prepareTurnPromptAndSnapshot({
           jobId,
           meta: active.meta,
+          driver,
           existingBinding,
           resume,
           params,
@@ -1982,6 +2143,7 @@ export class JobManager {
         } catch {
           // Best effort rollback metadata write.
         }
+        this.clearActiveJob(active.meta);
         this.waitBridge.writeTerminal(failedBrief);
         for (const lock of locks) lock.release();
         active.resolveCompletion(failedBrief);
@@ -1998,6 +2160,8 @@ export class JobManager {
   private async prepareTurnPromptAndSnapshot(args: {
     jobId: string;
     meta: JobMeta;
+    driver: WorkerDriver;
+    detached?: boolean;
     existingBinding?: SessionBinding;
     resume: boolean;
     params: {
@@ -2015,13 +2179,16 @@ export class JobManager {
     };
   }): Promise<{ before: WorkspaceSnapshot; prompt: string }> {
     const { jobId, meta, existingBinding, resume, params } = args;
-    const before = await collectWorkspaceSnapshot(params.cwd);
+    const before = await collectWorkspaceSnapshot(params.cwd, {
+      lightweight: meta.read_only && args.driver.capabilities?.readOnly === true,
+    });
     meta.turn_baseline_ref = before.baseline;
     let prompt = params.prompt;
     if (params.reviewInput) {
       meta.review_scope = await resolveReviewScope(params.cwd, params.reviewInput.baseRef);
       prompt = buildReviewPrompt(params.reviewInput.mode ?? "adversarial", params.reviewInput.scopeHint,
         params.reviewInput.focus, meta.review_scope, params.reviewInput.structured !== false);
+      if (params.prompt) prompt = `${params.prompt}\n\n${prompt}`;
     }
     if (params.kind === "send") {
       const turnContract = formatTurnContract({
@@ -2031,7 +2198,12 @@ export class JobManager {
       });
       if (turnContract) prompt = `${turnContract}\n\n${prompt}`;
     }
-    if (!resume && params.contextPacket) prompt = `${formatContextPacket(params.contextPacket)}\n\n${prompt}`;
+    if (!resume && params.contextPacket) {
+      const required = new Set(params.verifyCommands);
+      const verify_commands = params.contextPacket.verify_commands?.filter(command => !required.has(command));
+      const handoff = formatContextPacket({ ...params.contextPacket, verify_commands });
+      if (handoff !== "[Context handoff]") prompt = `${handoff}\n\n${prompt}`;
+    }
     if (params.kind === "send" && this.config.executorCharter) {
       const sandboxChanged = Boolean(
         resume && existingBinding && (
@@ -2049,12 +2221,11 @@ export class JobManager {
     }
     if (params.kind === "send" && params.allowedPaths !== undefined) {
       const scopeRule = params.allowedPaths.length
-        ? `Only modify files within allowed_paths: ${params.allowedPaths.join(", ")}. Do not manually edit files outside this scope`
-        : "No manual file edits are allowed in this turn (allowed_paths is empty). Do not manually edit any files";
-      prompt = `[Scope guardrail: ${scopeRule}, including gitignored local docs/configs, unless explicitly instructed. Gitignored build/test/cache outputs (e.g. dist/, build/, __pycache__/) generated by running commands do not violate allowed_paths; run build/verify commands directly on the real workspace — never wrap them in read-only bwrap overlays or temp copies.]\n\n${prompt}`;
+        ? `Only modify files within allowed_paths: ${params.allowedPaths.join(", ")}.`
+        : "No manual file edits are allowed (allowed_paths is empty).";
+      prompt = `[Scope guardrail: ${scopeRule} Covers all files including gitignored local docs/configs. Generated build/test/cache outputs exempt. Run checks in the real workspace, never wrap them in read-only bwrap overlays or copies.]\n\n${prompt}`;
     }
-    this.store.writeMeta(meta);
-    fs.writeFileSync(this.store.artifactPath(jobId, "prompt.md"), prompt, "utf8");
+    if (!args.detached) this.store.writeMeta(meta);
     if (resume && existingBinding && !before.error) {
       const currentFp = fingerprintSnapshot(before);
       const from = existingBinding.last_git_head;
@@ -2063,11 +2234,9 @@ export class JobManager {
         ? await collectCommittedDiffFiles(params.cwd, from, to, 20)
         : [];
       const note = buildDriftSyncNote(existingBinding, params.cwd, currentFp, committedFiles);
-      if (note) {
-        prompt = note + prompt;
-        fs.writeFileSync(this.store.artifactPath(jobId, "prompt.md"), prompt, "utf8");
-      }
+      if (note) prompt = note + prompt;
     }
+    fs.writeFileSync(this.store.artifactPath(jobId, "prompt.md"), prompt, "utf8");
     return { before, prompt };
   }
 
@@ -2076,7 +2245,7 @@ export class JobManager {
     sessionId: string | undefined,
   ): void {
     const { conversation_id, job_id } = active.meta;
-    if (!active.resumedSession || !conversation_id || !sessionId) return;
+    if (active.meta.review_session_mode === "isolated" || !active.resumedSession || !conversation_id || !sessionId) return;
     this.bindingStore.update(conversation_id, (binding) => binding.session_id === sessionId
       ? {
           ...binding,
@@ -2209,16 +2378,7 @@ export class JobManager {
               catch (err) { console.error("[commandcodex] worker ownership persistence failed:", err); }
             }
           }
-          this.recordActivity(active, { kind: "turn_started", timestamp: new Date().toISOString() });
-          active.meta.updated_at = new Date().toISOString();
-          try {
-            this.store.writeMeta(active.meta);
-          } catch (err) {
-            console.error(
-              `[commandcodex] writeMeta error for ${jobId}:`,
-              err instanceof Error ? err.message : String(err),
-            );
-          }
+          this.recordActivity(active, { kind: "turn_started", timestamp: new Date().toISOString() }, true);
         },
         onLineTruncated: () => {
           try {
@@ -2229,7 +2389,6 @@ export class JobManager {
         onStdoutLine: (line, truncated) => {
           this.resetIdleTimer(active);
           this.captureActiveDescendants(active);
-          this.recordActivity(active);
           try {
             if (truncated || this.store.appendEventLine(jobId, line).truncated) markTruncated();
           } catch (err) {
@@ -2244,7 +2403,6 @@ export class JobManager {
             let metaChanged = false;
             let sessionCaptured = false;
             if (ev) {
-              this.recordActivity(active, ev);
               if (ev.sessionId && active.meta.session_id !== ev.sessionId) {
                 if (active.resumedSession && active.meta.session_id) {
                   active.sessionUsageBaseline = undefined;
@@ -2266,10 +2424,7 @@ export class JobManager {
               active.meta.warnings = mergeWarnings(active.meta.warnings, active.parser.getWarnings());
               metaChanged = true;
             }
-            if (metaChanged) {
-              active.meta.updated_at = new Date().toISOString();
-              this.store.writeMeta(active.meta);
-            }
+            this.recordActivity(active, ev, metaChanged);
             if (sessionCaptured) {
               if (active.launched) this.persistBindingRecord(active);
               else pendingSessionCapture = true;
@@ -2307,7 +2462,7 @@ export class JobManager {
     active.launched = Boolean(handle.pid || !earlyExit?.error);
     startFinished = true;
     if (active.launched) {
-      if (spawned) this.writeActiveRunning(active);
+      if (spawned && active.bridgeTimer) this.writeActiveRunning(active);
       try {
         this.recordResumedLaunch(active, runRequest.sessionId);
         if (active.meta.kind === "review") this.updateLatestJob(active);
@@ -2377,6 +2532,8 @@ export class JobManager {
       const prepared = await this.prepareTurnPromptAndSnapshot({
         jobId,
         meta,
+        driver,
+        detached: true,
         existingBinding,
         resume,
         params,
@@ -2492,6 +2649,7 @@ export class JobManager {
     } finally {
       if (!handedOff) {
         this.forgetOrphan(meta);
+        this.clearActiveJob(meta);
         for (const lock of locks) {
           try { lock.release(); } catch (err) { console.error("[commandcodex] lock cleanup failed:", err); }
         }
@@ -2517,12 +2675,13 @@ export class JobManager {
       }
 
       const identity = readSelfProcessIdentity();
-      meta.owner_pid = process.pid;
-      meta.owner_identity = identity;
-      meta.runner_pid = process.pid;
-      meta.runner_identity = identity;
-      meta.updated_at = new Date().toISOString();
-      this.store.writeMeta(meta);
+      if (meta.owner_pid !== process.pid || meta.runner_pid !== process.pid ||
+          meta.owner_identity !== identity || meta.runner_identity !== identity) {
+        meta.owner_pid = meta.runner_pid = process.pid;
+        meta.owner_identity = meta.runner_identity = identity;
+        meta.updated_at = new Date().toISOString();
+        this.store.writeMeta(meta);
+      }
 
       const active = this.createActiveJob({
         meta,
@@ -2604,6 +2763,7 @@ export class JobManager {
           const brief = this.briefFromStoredMeta(currentMeta, true);
           try { this.store.writeSummary(spec.jobId, brief); } catch {}
           try { this.store.writeMeta(currentMeta); } catch {}
+          this.clearActiveJob(currentMeta);
           this.waitBridge.writeTerminal(brief);
         }
         for (const lock of adoptedLocks) {
@@ -2804,6 +2964,7 @@ export class JobManager {
       }
 
       active.meta.status = status;
+      active.meta.verify_step = undefined;
       if (status === "completed") active.meta.phase = undefined;
       active.meta.finished_at = finishedAt;
       active.meta.updated_at = finishedAt;
@@ -2858,7 +3019,7 @@ export class JobManager {
       let gitEvidence;
       let outsideRepo: string[] = [];
       try {
-        const after = await collectWorkspaceSnapshot(active.meta.cwd);
+        const after = await collectWorkspaceSnapshot(active.meta.cwd, { lightweight: active.before?.lightweight });
         gitEvidence = await collectGitEvidence(active.meta.cwd, after);
         gitEvidence.repo_dirty_count = gitEvidence.changed_files?.length ?? 0;
         const turnChangeErrors: string[] = [];
@@ -2888,17 +3049,23 @@ export class JobManager {
           const excluded = new Set([...touched.ignored, ...outsideRepo]);
           const patchFiles = gitEvidence.turn_changed_files.filter((file) => !excluded.has(file));
           if (patchFiles.length) {
-            const prepared = prepareTurnDiff(active.meta.cwd, active.meta.turn_baseline_ref, patchFiles, snapshots);
             try {
-              gitEvidence.turn_diff_stat = await collectTurnDiffStat(active.meta.cwd, active.meta.turn_baseline_ref,
-                patchFiles, active.before?.untracked, undefined, snapshots, await prepared);
-            } catch (err) { artifactErrors.push(`collectTurnDiffStat failed: ${err instanceof Error ? err.message : String(err)}`); }
-            try {
-              const patch = await collectTurnPatch(active.meta.cwd, active.meta.turn_baseline_ref, patchFiles,
-                undefined, active.before?.untracked, snapshots, await prepared);
-              this.store.writeTurnPatch(active.meta.job_id, patch);
-              active.meta.has_turn_diff = true;
-            } catch (err) { artifactErrors.push(`writeTurnPatch failed: ${err instanceof Error ? err.message : String(err)}`); }
+              const audited = active.before?.lightweight ? undefined : snapshots;
+              const baseline = active.meta.turn_baseline_ref;
+              const cwd = active.meta.cwd;
+              const plan = await prepareTurnDiff(cwd, baseline, patchFiles, audited);
+              const [stat, patch] = await Promise.allSettled([
+                collectTurnDiffStat(cwd, baseline, patchFiles, active.before?.untracked, undefined, audited, plan),
+                collectTurnPatch(cwd, baseline, patchFiles, undefined, active.before?.untracked, audited, plan),
+              ]);
+              if (stat.status === "fulfilled") gitEvidence.turn_diff_stat = stat.value;
+              else artifactErrors.push(`collectTurnDiffStat failed: ${stat.reason instanceof Error ? stat.reason.message : String(stat.reason)}`);
+              try {
+                if (patch.status === "rejected") throw patch.reason;
+                this.store.writeTurnPatch(active.meta.job_id, patch.value);
+                active.meta.has_turn_diff = true;
+              } catch (err) { artifactErrors.push(`writeTurnPatch failed: ${err instanceof Error ? err.message : String(err)}`); }
+            } catch (err) { artifactErrors.push(`prepareTurnDiff failed: ${err instanceof Error ? err.message : String(err)}`); }
           }
         }
         const snapshotErrors = [active.before?.error, ...turnChangeErrors].filter(Boolean);
@@ -2932,9 +3099,10 @@ export class JobManager {
         active.resumedSession &&
         !snap.lastAgentMessage
       ) {
-        resumeHint =
-          "Resuming the bound session failed before producing a reply. " +
-          "Inspect stderr with worker_inspect(job_id, section='stderr'), or pass new_session=true / call worker_session(action='reset') to start a fresh paired session.";
+        resumeHint = active.meta.review_session_mode === "isolated"
+          ? "Reviewer resume failed. Inspect stderr or retry with session_mode=fresh."
+          : "Resuming the bound session failed before producing a reply. " +
+            "Inspect stderr with worker_inspect(job_id, section='stderr'), or pass new_session=true / call worker_session(action='reset') to start a fresh paired session.";
       }
 
       if (gitEvidence.unexpected_changed_files?.length) {

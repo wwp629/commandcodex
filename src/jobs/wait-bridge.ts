@@ -24,17 +24,17 @@ const WAIT_SCRIPT = `import fs from "node:fs";
 import { fileURLToPath } from "node:url";
 const root = fileURLToPath(new URL("./", import.meta.url));
 const jobs = root + "jobs/";
-const [jobId, flag, seconds] = process.argv.slice(2);
+const args = process.argv.slice(2);
+const [jobId, flag, seconds] = args.filter(arg => arg !== "--pretty");
 const jobFile = jobs + jobId + ".json";
 const timeout = flag === "--timeout" ? Number(seconds) : undefined;
 const finish = (code, record) => {
-  const pretty = JSON.stringify(record, null, 2);
-  const out = pretty.length > 4096 ? JSON.stringify(record) : pretty;
+  const out = JSON.stringify(record, null, args.includes("--pretty") ? 2 : undefined);
   fs.writeSync(1, out + "\\n");
   process.exit(code);
 };
 if (!/^[A-Za-z0-9_-]+$/.test(jobId ?? "") || (timeout !== undefined && (!Number.isFinite(timeout) || timeout <= 0)))
-  finish(1, { error: "Usage: wait.mjs <jobId> [--timeout <positive seconds>]" });
+  finish(1, { error: "Usage: wait.mjs <jobId> [--timeout <positive seconds>] [--pretty]" });
 const started = Date.now();
 let seen = false, lastOwnerCheck = -Infinity, lastProgress = started, lastPhase, lastKey, owner, missingSince;
 let lastVerifyStep, timeoutWarned = false, parseErrorSince, parseRetry, missingRetry, ownerRetry, runningRecord, lastVersion;
@@ -66,15 +66,20 @@ const checkOwner = (scheduled = false) => {
     try {
       const record = readRecord();
       if (record.status !== "running") finish(0, record.brief ?? record);
+      if (record.owner_pid !== owner.owner_pid || record.heartbeat_file !== owner.heartbeat_file) {
+        lastOwnerCheck = -Infinity;
+        setImmediate(tick);
+        return;
+      }
     } catch {}
     finish(2, { job_id: jobId, status: "orphaned", error });
   }
 };
+const deadline = (record) => Number.isFinite(record.deadline_at) ? record.deadline_at
+  : record.timeout_seconds > 0 && Number.isFinite(record.started_at) ? record.started_at + record.timeout_seconds * 1000 : NaN;
 const timeoutWarningRemaining = (record, now) => {
   const timeoutSec = Number.isFinite(record.timeout_seconds) && record.timeout_seconds > 0 ? record.timeout_seconds : 0;
-  const deadlineAt = Number.isFinite(record.deadline_at) ? record.deadline_at
-    : timeoutSec > 0 && Number.isFinite(record.started_at) ? record.started_at + timeoutSec * 1000 : NaN;
-  const remainingSec = Math.max(0, Math.ceil((deadlineAt - now) / 1000));
+  const remainingSec = Math.max(0, Math.ceil((deadline(record) - now) / 1000));
   const warnWindow = Math.min(600, Math.floor(timeoutSec * 0.2));
   return remainingSec <= warnWindow ? remainingSec : 0;
 };
@@ -134,10 +139,12 @@ const tick = (fromWatcher = false) => {
     clearTimeout(parseRetry);
     clearTimeout(missingRetry);
     seen = true;
+    if (owner?.owner_pid !== record.owner_pid || owner?.heartbeat_file !== record.heartbeat_file) lastOwnerCheck = -Infinity;
     owner = { heartbeat_file: record.heartbeat_file, heartbeat_ttl_ms: record.heartbeat_ttl_ms, owner_pid: record.owner_pid };
     missingSince = undefined;
     if (record.status !== "running") finish(0, record.brief ?? record);
     runningRecord = record;
+    pollForUpdates();
     reportProgress(record, now);
     checkOwner();
   } catch (err) {
@@ -166,10 +173,14 @@ const tick = (fromWatcher = false) => {
   if (!seen && parseErrorSince === undefined && now - started >= 5000) finish(1, { job_id: jobId, error: "Job file did not appear within 5s" });
   if (timeout !== undefined && Date.now() - started >= timeout * 1000) finish(124, { job_id: jobId, status: "timed_out", error: "Wait timed out; job may still be running (check worker_status or worker_wait)" });
 };
-let watched = false, poll;
+let watched = false, poll, interval;
 const pollForUpdates = () => {
+  const fast = runningRecord && (runningRecord.phase === "finalizing" || deadline(runningRecord) - Date.now() <= 10000);
+  const next = fast ? 300 : watched ? 10000 : 500;
+  if (interval === next) return;
+  interval = next;
   clearInterval(poll);
-  poll = setInterval(tick, watched ? 10000 : 500);
+  poll = setInterval(tick, interval);
 };
 try {
   const watcher = fs.watch(jobs, (_event, name) => { if (!name || name === jobId + ".json") tick(true); });
@@ -179,6 +190,7 @@ try {
 pollForUpdates();
 setInterval(() => {
   if (!runningRecord) return;
+  pollForUpdates();
   const now = Date.now();
   if (now - lastProgress >= 60000 || (!timeoutWarned && timeoutWarningRemaining(runningRecord, now) > 0)) tick();
 }, 1000);
@@ -301,8 +313,8 @@ export class WaitBridge {
   }
 
   private ensureHeartbeat(): void {
-    this.touchHeartbeat();
     if (this.hbTimer) return;
+    this.touchHeartbeat();
     this.hbTimer = setInterval(() => this.touchHeartbeat(), HEARTBEAT_INTERVAL_MS);
     this.hbTimer.unref();
   }

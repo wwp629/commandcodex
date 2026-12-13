@@ -62,21 +62,66 @@ export function clipLabel(value: string, maxChars: number): string {
   return compact.length <= maxChars ? compact : `${safeSliceHead(compact, maxChars - 3)}...`;
 }
 
-export function projectBriefForMcp(brief: JobBrief, detail: BriefDetail = "compact", options?: { listRow?: boolean }): JobBrief {
+type BriefInput = JobBrief & { failed_commands?: unknown[] };
+type CompactBrief = Partial<BriefInput> & Pick<JobBrief, "job_id" | "kind" | "worker" | "status" | "turn_number" | "duration_ms">;
+
+function fitEntries<T>(entries: T[] | undefined, budget: number): T[] | undefined {
+  if (!entries?.length) return undefined;
+  let count = 0;
+  for (const entry of entries) {
+    budget -= jsonBytes(entry) + 1;
+    if (budget < 0) break;
+    count++;
+  }
+  return count ? entries.slice(0, count) : undefined;
+}
+
+function fitMessages(messages: string[] | undefined, budget: number) {
+  if (!messages?.length || jsonBytes(messages) <= budget) return messages;
+  const limit = Math.max(160, Math.floor(budget / messages.length) - 2);
+  return fitEntries(messages.slice(0, Math.ceil(budget / 160)).map(message => clipText(message, limit)), budget);
+}
+
+export function projectBriefForMcp(brief: BriefInput, detail: BriefDetail = "compact", options?: { listRow?: boolean }): CompactBrief {
   if (detail === "full") return brief;
   const git = brief.git_evidence;
   const scope = brief.review_scope;
-  const listRow = options?.listRow && brief.status !== "running";
-  const preview = listRow ? brief.last_message?.replace(/\s+/g, " ").trim() : undefined;
-  const clipped = preview !== undefined && preview.length > 240;
-  const compact: JobBrief = {
-    ...brief,
-    review_result: projectReviewResult(brief.review_result),
-    ...(preview === undefined ? {} : { last_message: clipped ? `${safeSliceHead(preview, 237)}...` : preview }),
-    ...(scope?.scope_files && scope.scope_files.length > 20 ? {
-      review_scope: { ...scope, scope_files: scope.scope_files.slice(0, 20), scope_files_count: scope.scope_files.length },
-    } : {}),
-    commands_run: brief.status === "completed" ? undefined : brief.commands_run?.slice(-3).map((c) => clipLabel(c, 120)),
+  const running = brief.status === "running";
+  const completed = brief.status === "completed";
+  const listRow = options?.listRow && !running;
+  const review = projectReviewResult(brief.review_result);
+  const omitRaw = completed && brief.kind === "review" && !review?.parse_error &&
+    (review?.verdict === "APPROVE" || review?.verdict === "REQUEST_CHANGES");
+  const message = omitRaw ? undefined : brief.last_message;
+  const preview = listRow && message !== undefined ? clipLabel(message, 240) : message;
+  const compact: CompactBrief = {
+    job_id: brief.job_id, kind: brief.kind, status: brief.status, worker: brief.worker,
+    model: brief.model, session_id: brief.session_id, turn_number: brief.turn_number,
+    resumed_session: brief.resumed_session, permission_mode: brief.permission_mode, duration_ms: brief.duration_ms,
+    last_message: preview,
+    has_turn_diff: brief.has_turn_diff, has_reasoning: brief.has_reasoning,
+    ...(running ? {
+      phase: brief.phase, current_activity: brief.current_activity, await_command: brief.await_command,
+      last_activity_at: brief.last_activity_at, idle_seconds: brief.idle_seconds, idle_timeout_seconds: brief.idle_timeout_seconds,
+      reconnect_count: brief.reconnect_count, last_error: brief.last_error,
+    } : {
+      exit_code: brief.exit_code, last_message_file: brief.last_message_file,
+      takeover_command: brief.takeover_command,
+      ...(!completed ? { stderr_tail: brief.stderr_tail, recent_activity: brief.recent_activity } : {}),
+    }),
+    usage: brief.usage, turn_usage: brief.turn_usage, session_usage: brief.session_usage,
+    turn_usage_unavailable_reason: brief.turn_usage_unavailable_reason,
+    usage_delta_since_last_recorded: brief.usage_delta_since_last_recorded, usage_delta_since_job_id: brief.usage_delta_since_job_id,
+    warnings: brief.warnings?.length ? brief.warnings : undefined,
+    error: brief.error, errors: brief.errors?.length ? brief.errors : undefined, failed_commands: brief.failed_commands,
+    logs_truncated: brief.logs_truncated, reasoning_truncated: brief.reasoning_truncated,
+    last_message_truncated: brief.last_message_truncated ||
+      (omitRaw && brief.last_message && jsonBytes(brief.last_message) > COMPACT_BRIEF_MAX_BYTES) || undefined,
+    hint: running && brief.await_command && !brief.warnings?.length ? undefined : brief.hint,
+    review_result: review,
+    review_scope: scope?.scope_files && scope.scope_files.length > 20
+      ? { ...scope, scope_files: scope.scope_files.slice(0, 20), scope_files_count: scope.scope_files.length } : scope,
+    commands_run: completed ? undefined : brief.commands_run?.slice(-3).map((c) => clipLabel(c, 120)),
     git_evidence: git ? {
       is_git_repo: git.is_git_repo, branch: git.branch,
       repo_dirty_count: git.repo_dirty_count ?? git.changed_files?.length,
@@ -89,28 +134,67 @@ export function projectBriefForMcp(brief: JobBrief, detail: BriefDetail = "compa
   };
   if (jsonBytes(compact) <= COMPACT_BRIEF_MAX_BYTES) return compact;
 
-  const lastMessage = clipText(compact.last_message, 12000);
-  return {
-    job_id: clipText(compact.job_id, 512),
-    worker: clipText(compact.worker, 256),
-    kind: compact.kind,
-    status: compact.status,
-    cwd: clipText(compact.cwd, 1024),
-    conversation_id: clipText(compact.conversation_id, 512),
-    session_id: clipText(compact.session_id, 512),
-    phase: compact.phase,
-    current_activity: clipText(compact.current_activity, 512),
-    turn_number: compact.turn_number,
-    duration_ms: compact.duration_ms,
-    exit_code: compact.exit_code,
-    warnings: compact.warnings?.slice(0, 8).map((warning) => clipText(warning, 160)),
-    error: clipText(compact.error, 1024),
-    review_result: compact.review_result,
-    last_message: lastMessage,
-    last_message_truncated: compact.last_message_truncated || lastMessage !== compact.last_message || undefined,
-    last_message_file: clipText(compact.last_message_file, 1024),
-    watch_command: clipText(compact.watch_command, 1024),
-    artifacts_dir: clipText(compact.artifacts_dir, 1024),
-    hint: "Compact brief shortened. Read the full artifacts with worker_inspect.",
+  const reduced: CompactBrief = {
+    job_id: clipText(brief.job_id, 512), worker: clipText(brief.worker, 256), kind: brief.kind, status: brief.status,
+    model: clipText(brief.model, 256), session_id: clipText(brief.session_id, 512),
+    turn_number: brief.turn_number, resumed_session: brief.resumed_session,
+    permission_mode: brief.permission_mode, duration_ms: brief.duration_ms, exit_code: compact.exit_code,
+    has_turn_diff: brief.has_turn_diff, has_reasoning: brief.has_reasoning,
+    phase: compact.phase, current_activity: clipText(compact.current_activity, 512),
+    await_command: compact.await_command,
+    warnings: fitMessages(compact.warnings, 2048), error: clipText(brief.error, 1024),
+    errors: fitMessages(compact.errors, 1024),
+    failed_commands: fitEntries(compact.failed_commands, 2048) ??
+      (compact.failed_commands?.length ? ["See worker_inspect(section='failed_commands')"] : undefined),
+    logs_truncated: brief.logs_truncated, reasoning_truncated: brief.reasoning_truncated,
+    last_message_truncated: compact.last_message_truncated,
+    review_result: review, turn_usage: brief.turn_usage, session_usage: brief.session_usage, usage: brief.usage,
+    git_evidence: git ? {
+      is_git_repo: git.is_git_repo, error: clipText(git.error, 1024),
+      unexpected_changed_files: fitEntries(git.unexpected_changed_files, 8192) ??
+        (git.unexpected_changed_files?.length ? [clipText(git.unexpected_changed_files[0], 8192)] : undefined),
+    } : undefined,
+    hint: "Shortened. Use worker_inspect(section='summary') for full evidence.",
   };
+  if (jsonBytes(reduced) > COMPACT_BRIEF_MAX_BYTES - 64 && reduced.await_command) {
+    if (reduced.git_evidence) reduced.git_evidence.unexpected_changed_files = fitMessages(git?.unexpected_changed_files, 512);
+    reduced.warnings = fitMessages(brief.warnings, 512);
+    if (jsonBytes(reduced) > COMPACT_BRIEF_MAX_BYTES - 64) {
+      reduced.await_command = undefined;
+      reduced.hint = "Use worker_wait(job_id). Full command available via worker_status(detail='full', job_id).";
+    }
+  }
+  const remaining = COMPACT_BRIEF_MAX_BYTES - jsonBytes(reduced) - 64;
+  if (preview !== undefined) {
+    reduced.last_message = remaining > 8 ? clipText(preview, remaining) : undefined;
+    if (reduced.last_message !== preview) reduced.last_message_truncated = true;
+  }
+  return reduced;
+}
+
+export function projectStatusList(result: { jobs: JobBrief[] }, detail: BriefDetail = "compact") {
+  const jobs = result.jobs.map(job => projectBriefForMcp(job, detail, { listRow: true }));
+  const payload = { ...result, jobs };
+  if (jsonBytes(payload) <= COMPACT_BRIEF_MAX_BYTES) return payload;
+
+  const rows = jobs.map(job => ({
+    job_id: clipText(job.job_id, 512), kind: job.kind, status: job.status, duration_ms: job.duration_ms,
+    phase: job.phase, await_command: job.await_command, warnings: fitMessages(job.warnings, 1024),
+    error: clipText(job.error, 512), failed_commands: fitEntries(job.failed_commands, 1024),
+    last_message_truncated: job.last_message_truncated,
+    logs_truncated: job.logs_truncated, reasoning_truncated: job.reasoning_truncated,
+    git_evidence: job.git_evidence && {
+      unexpected_changed_files: fitMessages(job.git_evidence.unexpected_changed_files, 4096),
+      error: clipText(job.git_evidence.error, 512),
+    },
+    review_result: job.review_result && { verdict: job.review_result.verdict, parse_error: clipText(job.review_result.parse_error, 320) },
+  }));
+  const summary = { jobs: [], truncated: true, jobs_total: jobs.length, hint: "Use worker_status(job_id) for details." };
+  const header = { ...result, ...summary };
+  const bounded = jsonBytes(header) <= 4096 ? header : summary;
+  const budget = COMPACT_BRIEF_MAX_BYTES - jsonBytes(bounded);
+  for (const row of rows) {
+    if (row.await_command && jsonBytes(row) + 1 > budget) row.await_command = undefined;
+  }
+  return { ...bounded, jobs: fitEntries(rows, budget) ?? [] };
 }

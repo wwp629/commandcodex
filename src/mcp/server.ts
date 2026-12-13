@@ -1,9 +1,10 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
+import { LANE_PATTERN } from "../types.js";
 import { createProgressReporter } from "./progress.js";
 import type { JobManager } from "../jobs/manager.js";
-import { projectBriefForMcp, serializeMcpPayload } from "../jobs/projection.js";
+import { projectBriefForMcp, projectStatusList, serializeMcpPayload } from "../jobs/projection.js";
 
 function okResult(payload: unknown) {
   return {
@@ -33,23 +34,35 @@ const opt = <T extends z.ZodTypeAny>(schema: T) =>
   z.preprocess((value) => (value === null ? undefined : value), schema.optional());
 
 const reasoningEffortSchema = opt(z.enum(["low", "medium", "high", "xhigh", "max"]))
-  .describe("Optional Codex reasoning effort override; omit by default to inherit ~/.codex/config.toml.");
+  .describe("Omit to inherit Codex configuration.");
 const contextPacketSchema = opt(z.object({
   goal: opt(z.string()), decisions: opt(z.array(z.string())),
-  constraints: opt(z.array(z.string())).describe("Hard repo/toolchain constraints (e.g. local binaries ./node_modules/.bin/*, writable temp env vars like TMPDIR/ROS_LOG_DIR, banned offline-hanging package managers)."),
+  constraints: opt(z.array(z.string())).describe("Repo, toolchain and environment constraints."),
   files: opt(z.array(z.string())), verify_commands: opt(z.array(z.string())),
-})).describe("Bounded context handoff injected only when creating a fresh worker session; include known local toolchain/env quirks on Turn 1.");
+})).describe("Bounded handoff for fresh sessions only.");
 
 const imagesSchema = opt(z.array(z.string().trim().min(1)))
-  .describe("Optional local image file paths (e.g. Playwright screenshots or design mockups) attached to the Codex turn via --image.");
+  .describe("Local image paths (--image).");
 
 const timeoutSecondsSchema = (description: string) =>
   opt(z.union([z.literal(0), z.number().min(10).max(86400)])).describe(description);
 
 const permissionModeSchema = opt(z.enum(["inherit", "read-only", "workspace-write", "bypass"]))
-  .describe(
-    "Permission preset: omit or use 'inherit' (default, respects ~/.codex/config.toml such as full access), 'read-only', 'workspace-write', or 'bypass' (explicit full access).",
-  );
+  .describe("Default inherit follows CLI config. Bypass grants full access.");
+const conversationIdSchema = opt(z.string()).describe("Injected by hook.");
+const laneSchema = opt(z.string().regex(LANE_PATTERN)).describe("Named worktree lane (max 4 concurrent).");
+const detailSchema = opt(z.enum(["compact", "full"]));
+const workerSchema = opt(z.string()).describe("Default codex.");
+const waitDescription = "Seconds (config, usually 45). COMMANDCODEX_MAX_WAIT_SECONDS caps at 55 by default (5..300).";
+const launchOptions = {
+  worker: workerSchema,
+  model: opt(z.string()).describe("Model override."),
+  extra_args: opt(z.array(z.string())).describe("Extra CLI flags."),
+  timeout_seconds: timeoutSecondsSchema("Wall time in seconds (default 3600, 0 disables)."),
+  idle_timeout_seconds: timeoutSecondsSchema("Idle seconds (default 0, disabled)."),
+  async: opt(z.boolean()).describe("Return running with await_command after launch (=wait_seconds:0)."),
+  wait_seconds: opt(z.number().min(0).max(300)).describe(waitDescription),
+};
 
 /**
  * Create and configure the commandcodex MCP server with 7 1:1 paired-copilot tools.
@@ -63,45 +76,29 @@ export function createMcpServer(jobManager: JobManager): McpServer {
 
   server.tool(
     "worker_send",
-    "Send a message or task to this Antigravity conversation's 1:1 paired Codex CLI session. " +
-      "Automatically starts and binds a fresh worker session on the first turn, and automatically resumes that same bound session on every subsequent turn (including after `agy -c` / `agy -r`). " +
-      "Waits up to wait_seconds (default from config, normally 45s), then returns running status with await_command.",
+    "Start or resume this conversation's paired worker, including after agy -c/-r. On wait expiry return running with await_command.",
     {
-      detail: opt(z.enum(["compact", "full"])),
-      network_access: opt(z.boolean()).describe("Workspace-write network override: true enables loopback AND general network; false explicitly disables network, overriding CLI config/extra_args; omit to inherit CLI config unless COMMANDCODEX_WORKSPACE_NETWORK enables it. Filesystem writes stay restricted. Read-only rejects true. With network disabled, 127.0.0.1 listeners fail with EPERM."),
+      detail: detailSchema,
+      network_access: opt(z.boolean()).describe("Workspace-write: true enables general network + loopback, false overrides CLI flags/config (bind EPERM). Omit to inherit unless COMMANDCODEX_WORKSPACE_NETWORK enables it. Writes stay restricted. Read-only rejects true."),
       context_packet: contextPacketSchema,
       acceptance_criteria: opt(z.array(z.string().trim().min(1)))
-        .describe("Per-turn hard acceptance criteria injected on both fresh and resumed turns (e.g. 'movedF1 === 1.0')."),
+        .describe("Required checks on this turn, including resumes."),
       verify_commands: opt(z.array(z.string().min(1).refine((s) => s.trim().length > 0, "must not be empty")))
-        .describe("Per-turn verification commands the worker must run and report exact pass/fail results for."),
+        .describe("Run this turn and report exact pass/fail results."),
       on_failure: opt(z.enum(["report", "diagnose_and_fix"]))
-        .describe("Per-turn failure handling: 'report' stops speculative edits and reports concrete root-cause evidence; 'diagnose_and_fix' diagnoses root cause and iteratively fixes within allowed_paths (up to 3 focused attempts)."),
+        .describe("report: stop edits and give cause/evidence. diagnose_and_fix: up to 3 fixes within allowed_paths."),
       reasoning_effort: reasoningEffortSchema,
       images: imagesSchema,
-      allowed_paths: opt(z.array(z.string().trim().min(1))).describe("Advisory paths relative to cwd (repo-root-prefixed paths also accepted); unexpected changes are reported without reverting files."),
-      message: z
-        .string()
-        .min(1)
-        .describe("Clear instruction, architecture guidance, or review feedback for the paired worker."),
-      cwd: z.string().min(1).describe("Target repository or working directory path."),
-      conversation_id: opt(z.string())
-        .describe("Current Antigravity conversation ID (auto-injected by PreToolUse hook; pass explicitly if available)."),
+      allowed_paths: opt(z.array(z.string().trim().min(1))).describe("Advisory cwd or repo-root paths. [] forbids edits. Report unexpected changes without reverting."),
+      message: z.string().min(1).describe("Task or feedback."),
+      cwd: z.string().min(1).describe("Working directory."),
+      conversation_id: conversationIdSchema,
+      lane: laneSchema,
       new_session: opt(z.boolean())
-        .describe("Set true ONLY to discard the current paired binding and start a brand new worker session."),
-      worker: opt(z.string()).describe("Worker driver name (default: 'codex')."),
-      model: opt(z.string()).describe("Optional model override."),
+        .describe("Discard pairing and start fresh."),
+      isolated: opt(z.boolean()).describe("One-off read-only task. Leaves pairing untouched."),
       permission_mode: permissionModeSchema,
-      extra_args: opt(z.array(z.string()))
-        .describe("Optional pass-through CLI flags appended to the worker command."),
-      wait_seconds: opt(z.number().min(0).max(300))
-        .describe("Max seconds to wait (default from config, normally 45s; COMMANDCODEX_MAX_WAIT_SECONDS defaults to 55, configurable 5..300)."),
-      timeout_seconds: timeoutSecondsSchema(
-        "Hard execution timeout in seconds (0 disables the wall-clock timeout; otherwise 10..86400, default 3600).",
-      ),
-      idle_timeout_seconds: timeoutSecondsSchema(
-        "Inactivity timeout in seconds (0 disables, default; otherwise 10..86400, e.g. 600 for automatic hang-kill).",
-      ),
-      async: opt(z.boolean()).describe("Return immediately after launch with running status and await_command (equivalent to wait_seconds=0; recommended for medium/large tasks)."),
+      ...launchOptions,
     },
     async (args, extra) => {
       const progress = createProgressReporter(extra);
@@ -118,6 +115,8 @@ export function createMcpServer(jobManager: JobManager): McpServer {
           onProgress: progress.onProgress,
           cwd: args.cwd,
           conversationId: args.conversation_id,
+          lane: args.lane,
+          isolated: args.isolated,
           newSession: args.new_session,
           worker: args.worker,
           model: args.model,
@@ -138,37 +137,23 @@ export function createMcpServer(jobManager: JobManager): McpServer {
 
   server.tool(
     "worker_review",
-    "Run a read-only code review (default: skeptical adversarial review). " +
-      "By default, reuses this conversation's bound paired session so the worker doesn't waste tokens re-reading the entire codebase; set fresh_session=true for a cold blind review.",
+    "Read-only review using the paired session by default.",
     {
-      detail: opt(z.enum(["compact", "full"])),
-      base_ref: opt(z.string().trim().min(1)).describe("Git base ref resolved to pinned commits; review includes branch changes and current dirty files."),
+      detail: detailSchema,
+      base_ref: opt(z.string().trim().min(1)).describe("Pin Git base for branch + dirty changes."),
       reasoning_effort: reasoningEffortSchema,
       images: imagesSchema,
-      structured: opt(z.boolean()).describe("Request and validate a trailing JSON review verdict: APPROVE, REQUEST_CHANGES, or INCOMPLETE (default true; malformed/missing JSON or non-completed runs become INCOMPLETE — treat a review as passed ONLY when status === 'completed' and review_result.verdict === 'APPROVE')."),
-      cwd: z.string().min(1).describe("Target repository directory to review."),
-      conversation_id: opt(z.string())
-        .describe("Current Antigravity conversation ID (auto-injected by hook)."),
-      fresh_session: opt(z.boolean())
-        .describe("Set true to run an isolated cold review without reusing or altering the paired session."),
-      mode: opt(z.enum(["adversarial", "standard"]))
-        .describe("Review rigor: 'adversarial' (default) or 'standard'."),
-      scope_hint: opt(z.string())
-        .describe("What to inspect, e.g. 'uncommitted changes', 'diff against main', or commit SHA."),
-      focus: opt(z.string())
-        .describe("Optional specific concerns, files, or invariants to focus on."),
-      worker: opt(z.string()).describe("Worker driver name (default: 'codex')."),
-      model: opt(z.string()).describe("Optional model override."),
-      extra_args: opt(z.array(z.string())).describe("Optional pass-through CLI flags."),
-      timeout_seconds: timeoutSecondsSchema(
-        "Hard execution timeout in seconds (0 disables the wall-clock timeout; otherwise 10..86400, default 3600).",
-      ),
-      idle_timeout_seconds: timeoutSecondsSchema(
-        "Inactivity timeout in seconds (0 disables, default; otherwise 10..86400, e.g. 600 for automatic hang-kill).",
-      ),
-      async: opt(z.boolean()).describe("Return immediately after launch with running status and await_command (equivalent to wait_seconds=0; recommended for medium/large tasks)."),
-      wait_seconds: opt(z.number().min(0).max(300))
-        .describe("Max seconds to wait (default from config, normally 45s; capped by COMMANDCODEX_MAX_WAIT_SECONDS)."),
+      structured: opt(z.boolean()).describe("Validate JSON (default true). Missing/invalid JSON or unfinished job yields INCOMPLETE. Pass only if status=completed and review_result.verdict=APPROVE, never REQUEST_CHANGES."),
+      cwd: z.string().min(1).describe("Repository directory."),
+      conversation_id: conversationIdSchema,
+      lane: laneSchema,
+      fresh_session: opt(z.boolean()).describe("Cold review preserving the paired session."),
+      session_mode: opt(z.enum(["paired", "isolated", "fresh"])).describe("Paired by default, isolated reuses a reviewer, fresh_session=true forces fresh."),
+      previous_review_job: opt(z.string().regex(/^[a-zA-Z0-9_-]+$/)).describe("Recheck findings from a completed review in this conversation and lane."),
+      mode: opt(z.enum(["adversarial", "standard"])).describe("Default adversarial."),
+      scope_hint: opt(z.string()).describe("Changes or commit to inspect."),
+      focus: opt(z.string()).describe("Concerns, paths or invariants."),
+      ...launchOptions,
     },
     async (args, extra) => {
       const progress = createProgressReporter(extra);
@@ -181,6 +166,9 @@ export function createMcpServer(jobManager: JobManager): McpServer {
           structured: args.structured,
           onProgress: progress.onProgress,
           conversationId: args.conversation_id,
+          lane: args.lane,
+          sessionMode: args.session_mode,
+          previousReviewJob: args.previous_review_job,
           freshSession: args.fresh_session,
           mode: args.mode,
           scopeHint: args.scope_hint,
@@ -202,21 +190,19 @@ export function createMcpServer(jobManager: JobManager): McpServer {
 
   server.tool(
     "worker_session",
-    "Inspect, reset, or manually bind the 1:1 Antigravity conversation <-> worker session mapping.",
+    "Manage conversation and worker pairings.",
     {
-      verbose: opt(z.boolean()).describe("Return full briefs for history instead of compact rows (default false)."),
+      verbose: opt(z.boolean()).describe("Full history briefs (default false)."),
       action: z
         .enum(["get", "reset", "bind", "list", "history"])
-        .describe("'get' current binding, 'reset' to unbind and start fresh next turn, 'bind' an existing session_id, 'list' all bindings, or 'history' for paginated conversation turns (including reviews and prior sessions)."),
-      conversation_id: opt(z.string())
-        .describe("Current Antigravity conversation ID (auto-injected by hook)."),
-      session_id: opt(z.string())
-        .describe("Existing worker session_id to bind (required when action='bind')."),
-      cwd: opt(z.string())
-        .describe("Workspace directory path (required when action='bind', optional fallback for 'get'/'reset')."),
-      worker: opt(z.string()).describe("Worker driver name (default: 'codex')."),
-      limit: opt(z.number().int().min(1).max(200)).describe("History page size (default 20)."),
-      offset: opt(z.number().int().min(0)).describe("History offset, newest first (default 0)."),
+        .describe("Get current, reset for fresh start, bind session, list all, or page history across sessions and reviews."),
+      conversation_id: conversationIdSchema,
+      lane: laneSchema,
+      session_id: opt(z.string()).describe("Required for bind."),
+      cwd: opt(z.string()).describe("Required for bind, fallback for get/reset."),
+      worker: workerSchema,
+      limit: opt(z.number().int().min(1).max(200)).describe("History size (default 20)."),
+      offset: opt(z.number().int().min(0)).describe("Newest first (default 0)."),
     },
     async (args) => {
       try {
@@ -226,6 +212,7 @@ export function createMcpServer(jobManager: JobManager): McpServer {
           limit: args.limit,
           offset: args.offset,
           conversationId: args.conversation_id,
+          lane: args.lane,
           sessionId: args.session_id,
           cwd: args.cwd,
           worker: args.worker,
@@ -239,15 +226,13 @@ export function createMcpServer(jobManager: JobManager): McpServer {
 
   server.tool(
     "worker_wait",
-    "Wait for the paired Codex turn (default from config, normally 45s), or use await_command for background completion wakeup.",
+    "Wait for a turn or use await_command for background wakeup.",
     {
-      detail: opt(z.enum(["compact", "full"])),
-      job_id: opt(z.string())
-        .describe("The job_id returned by an earlier deferred call; omit to infer from conversation_id."),
-      conversation_id: opt(z.string())
-        .describe("Current Antigravity conversation ID (auto-injected by hook)."),
-      wait_seconds: opt(z.number().min(1).max(300))
-        .describe("Max seconds to wait (default from config, normally 45s; capped by COMMANDCODEX_MAX_WAIT_SECONDS)."),
+      detail: detailSchema,
+      job_id: opt(z.string()).describe("Omit to infer from conversation."),
+      conversation_id: conversationIdSchema,
+      lane: laneSchema,
+      wait_seconds: opt(z.number().min(1).max(300)).describe(waitDescription),
     },
     async (args, extra) => {
       const progress = createProgressReporter(extra);
@@ -257,6 +242,7 @@ export function createMcpServer(jobManager: JobManager): McpServer {
           args.wait_seconds,
           args.conversation_id,
           progress.onProgress,
+          args.lane,
         );
         return okResult(projectBriefForMcp(brief, args.detail ?? "compact"));
       } catch (err) {
@@ -267,14 +253,13 @@ export function createMcpServer(jobManager: JobManager): McpServer {
 
   server.tool(
     "worker_status",
-    "Check non-blocking status of a job_id, or view the current conversation's bound session + recent jobs.",
+    "Check job status without waiting.",
     {
-      detail: opt(z.enum(["compact", "full"])),
-      job_id: opt(z.string()).describe("Specific job_id to inspect; omit to list recent jobs and binding."),
-      conversation_id: opt(z.string())
-        .describe("Current Antigravity conversation ID (auto-injected by hook)."),
-      limit: opt(z.number().int().min(1).max(50))
-        .describe("Number of recent jobs to return when job_id is omitted (default 10)."),
+      detail: detailSchema,
+      job_id: opt(z.string()).describe("Omit for pairing and recent jobs."),
+      conversation_id: conversationIdSchema,
+      lane: laneSchema,
+      limit: opt(z.number().int().min(1).max(50)).describe("Recent jobs (default 10)."),
     },
     async (args) => {
       try {
@@ -282,9 +267,10 @@ export function createMcpServer(jobManager: JobManager): McpServer {
           args.job_id,
           args.limit ?? 10,
           args.conversation_id,
+          args.lane,
         );
         return okResult("jobs" in res
-          ? { ...res, jobs: res.jobs.map((brief) => projectBriefForMcp(brief, args.detail ?? "compact", { listRow: true })) }
+          ? projectStatusList(res, args.detail)
           : projectBriefForMcp(res, args.detail ?? "compact"));
       } catch (err) {
         return errResult(err);
@@ -294,17 +280,16 @@ export function createMcpServer(jobManager: JobManager): McpServer {
 
   server.tool(
     "worker_cancel",
-    "Terminate a running background worker turn process group and mark the job cancelled.",
+    "Terminate the process group and mark cancelled.",
     {
-      detail: opt(z.enum(["compact", "full"])),
-      job_id: opt(z.string())
-        .describe("The job_id to cancel; omit to cancel the active turn for conversation_id."),
-      conversation_id: opt(z.string())
-        .describe("Current Antigravity conversation ID (auto-injected by hook)."),
+      detail: detailSchema,
+      job_id: opt(z.string()).describe("Omit for this conversation's active turn."),
+      conversation_id: conversationIdSchema,
+      lane: laneSchema,
     },
     async (args) => {
       try {
-        const brief = await jobManager.cancel(args.job_id, args.conversation_id);
+        const brief = await jobManager.cancel(args.job_id, args.conversation_id, args.lane);
         return okResult(projectBriefForMcp(brief, args.detail ?? "compact"));
       } catch (err) {
         return errResult(err);
@@ -314,19 +299,16 @@ export function createMcpServer(jobManager: JobManager): McpServer {
 
   server.tool(
     "worker_inspect",
-    "Inspect persisted raw artifacts or full git diff for a job without polluting normal briefs.",
+    "Read raw job artifacts or Git diff.",
     {
-      job_id: z.string().min(1).describe("Target job_id."),
-      conversation_id: opt(z.string()).describe("Current Antigravity conversation ID (auto-injected by hook)."),
+      job_id: z.string().min(1),
+      conversation_id: conversationIdSchema,
+      lane: laneSchema,
       section: z
-        .enum(["summary", "last_message", "events", "stderr", "prompt", "diff", "reasoning", "turn_diff", "failed_commands"])
-        .describe("Which artifact or diff to read."),
-      tail_lines: opt(z.number().int().min(1).max(1000))
-        .describe("Optional trailing lines to read (useful for events/stderr)."),
-      offset: opt(z.number().int().min(0))
-        .describe("Character offset for paginated reading of large artifacts (default 0)."),
-      max_chars: opt(z.number().int().min(500).max(200000))
-        .describe("Maximum characters to return (default 20000)."),
+        .enum(["summary", "last_message", "events", "stderr", "prompt", "diff", "reasoning", "turn_diff", "failed_commands"]),
+      tail_lines: opt(z.number().int().min(1).max(1000)).describe("Read last N lines."),
+      offset: opt(z.number().int().min(0)).describe("Character offset (default 0)."),
+      max_chars: opt(z.number().int().min(500).max(200000)).describe("Character limit (default 20000)."),
     },
     async (args) => {
       try {
@@ -334,6 +316,7 @@ export function createMcpServer(jobManager: JobManager): McpServer {
           tailLines: args.tail_lines,
           offset: args.offset,
           conversationId: args.conversation_id,
+          lane: args.lane,
           maxChars: args.max_chars,
         });
         return okResult(data);

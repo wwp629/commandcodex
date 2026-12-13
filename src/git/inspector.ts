@@ -100,6 +100,8 @@ export interface WorkspaceSnapshot {
   root?: string;
   head?: string;
   baseline?: string;
+  lightweight?: boolean;
+  staged?: Record<string, string>;
   worktreeTree?: string;
   indexTree?: string;
   status?: string;
@@ -138,12 +140,12 @@ async function statSignature(root: string, file: string): Promise<string> {
 }
 
 /** Collect Git-native workspace state without reading or hashing full-repo file contents. */
-export async function collectWorkspaceSnapshot(cwd: string): Promise<WorkspaceSnapshot> {
+export async function collectWorkspaceSnapshot(cwd: string, options?: { lightweight?: boolean }): Promise<WorkspaceSnapshot> {
   const { root, error } = await probe(cwd);
   const snapshot: WorkspaceSnapshot = { is_git_repo: Boolean(root), root, untracked: Object.create(null), untrackedPaths: [], error };
   if (!root) return snapshot;
   const [status, head] = await Promise.all([
-    runGit(root, ["status", "--porcelain=v1", "-z", "--untracked-files=all"]),
+    runGit(root, ["status", "--porcelain=v1", "-z", "--untracked-files=all", ...(options?.lightweight ? ["--no-renames"] : [])]),
     runGit(root, ["rev-parse", "--verify", "--quiet", "HEAD"]),
   ]);
   snapshot.status = status.ok ? status.stdout : undefined;
@@ -151,6 +153,29 @@ export async function collectWorkspaceSnapshot(cwd: string): Promise<WorkspaceSn
   const errors = [status.error].filter((value): value is string => Boolean(value));
   // A missing HEAD is normal before the first commit; other Git failures are not.
   if (!head.ok && head.stderr.trim()) errors.push(head.error!);
+
+  if (options?.lightweight) {
+    snapshot.lightweight = true;
+    snapshot.baseline = snapshot.head;
+    const staged = status.ok && /(?:^|\0)[MADRCUT]. /.test(status.stdout);
+    const [tree, index] = await Promise.all([
+      snapshot.head && runGit(root, ["rev-parse", "--verify", `${snapshot.head}^{tree}`]),
+      staged && runGit(root, ["diff", "--cached", "--raw", "--no-abbrev", "--no-renames", "-z", "--"]),
+    ]);
+    if (tree) {
+      if (tree.ok) snapshot.worktreeTree = tree.stdout.trim();
+      else if (tree.error) errors.push(tree.error);
+    }
+    if (index) {
+      if (index.ok) {
+        const entries = index.stdout.split("\0");
+        snapshot.staged = Object.create(null);
+        for (let i = 0; i + 1 < entries.length; i += 2) snapshot.staged![entries[i + 1]] = entries[i];
+      } else if (index.error) errors.push(index.error);
+    } else snapshot.indexTree = snapshot.worktreeTree;
+    snapshot.error = errors.length ? errors.join("; ") : undefined;
+    return snapshot;
+  }
 
   if (snapshot.head && status.ok) {
     try {
@@ -193,6 +218,28 @@ export async function collectTurnChangedFiles(
   const changed = new Set<string>();
   try {
     const root = before.root!;
+    if (before.lightweight && after.lightweight) {
+      if (before.worktreeTree !== after.worktreeTree) {
+        if (before.worktreeTree && after.worktreeTree) {
+          for (const file of await changedTreePaths(root, before.worktreeTree, after.worktreeTree)) changed.add(file);
+        } else {
+          const tree = await runGit(root, ["ls-tree", "-r", "--name-only", "-z", (before.worktreeTree ?? after.worktreeTree)!]);
+          if (!tree.ok) throw new Error(tree.error);
+          for (const file of tree.stdout.split("\0")) if (file) changed.add(file);
+        }
+      }
+      if (before.status !== after.status) {
+        const previous = new Set(before.status?.split("\0"));
+        for (const entry of after.status?.split("\0") ?? []) {
+          if (!previous.delete(entry) && entry) changed.add(entry.slice(3));
+        }
+        for (const entry of previous) if (entry) changed.add(entry.slice(3));
+      }
+      for (const file of new Set([...Object.keys(before.staged ?? {}), ...Object.keys(after.staged ?? {})])) {
+        if (before.staged?.[file] !== after.staged?.[file]) changed.add(file);
+      }
+      return [...changed].sort();
+    }
     const worktree = snapshotWorktreeChanges(root, snapshots);
     if (worktree) {
       for (const file of await worktree) changed.add(file);
@@ -429,7 +476,8 @@ export async function collectGitEvidence(cwd: string, snapshot?: WorkspaceSnapsh
   ]);
   const headRef = snapshot?.head ?? (head?.ok ? head.stdout.trim() : undefined);
   const porcelain = snapshot?.status ?? (status?.ok ? status.stdout : "");
-  const diff = await runGit(root, headRef ? ["diff", "--stat", headRef, "--"] : ["diff", "--stat", "--cached", "--"]);
+  const diff = snapshot?.lightweight ? { stdout: "", error: undefined }
+    : await runGit(root, headRef ? ["diff", "--stat", headRef, "--"] : ["diff", "--stat", "--cached", "--"]);
   const errors = [error, status?.error, diff.error, head && !head.ok && head.stderr.trim() ? head.error : undefined,
     !branch.ok && branch.stderr.trim() ? branch.error : undefined].filter(Boolean);
   return {
@@ -586,6 +634,7 @@ export function fingerprintSnapshot(snapshot: WorkspaceSnapshot): GitFingerprint
   if (!snapshot.is_git_repo) return undefined;
   const hash = crypto.createHash("sha256")
     .update(`${snapshot.head ?? "unborn"}\0${snapshot.worktreeTree ?? ""}\0${snapshot.indexTree ?? ""}\0${snapshot.status ?? ""}`);
+  if (snapshot.staged) hash.update(JSON.stringify(snapshot.staged));
   for (const name of Object.keys(snapshot.untracked).sort()) {
     hash.update(JSON.stringify([name, snapshot.untracked[name]]));
   }

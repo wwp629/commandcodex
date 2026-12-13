@@ -78,14 +78,17 @@ trust_level = "trusted"
 ### 场景 A：多文件编码实现 / 模块重构
 > 「按我们刚刚确认的设计，使用 `commandcodex` 派给 Codex 完成以下重构：…… 仅跑受影响模块的定向单测，禁止过程跑全量，改完后告诉我实测结果。」
 
-### 场景 B：只读调研或复杂故障排查（不动任何文件）
-> 「用 `commandcodex` 让 Codex 以 **read-only 模式** 排查为什么 XX 状态没有正确更新，给出文件行号与可证伪根因。」
+### 场景 B：只读调研或复杂故障排查（不动任何文件、不覆盖主开发上下文）
+> 「用 `commandcodex` 让 Codex 开启 **`read-only` + `isolated=true`** 排查 XX 状态为什么没有正确更新，给出文件行号与可证伪根因（自动走轻量 Git 模式并保护原实施会话）。」
 
 ### 场景 C：代码审查（完全替代独立 `/codex-review`）
-> 「使用 `worker_review` 对当前未提交改动（或自 `<commit>` 起的全部变更）做一次严格只读审查。」
+> 「使用 `worker_review`（推荐 **`session_mode="isolated"`** 开启独立可复用审查会话）对当前未提交改动（或 `base_ref="<commit>"`）做一次严格只读审查；第二轮修复后传 `previous_review_job` 做增量复核。」
 
-若希望不带之前编码对话的先入为主包袱（独立冷盲审）：
-> 「使用 `worker_review` 开启 **`fresh_session`** 对 `base_ref="<commit>"` 做一次冷盲审，最多两轮收敛。」
+若只需一次完全隔离的冷盲审：
+> 「使用 `worker_review` 开启 **`fresh_session: true`** 对 `base_ref="<commit>"` 做一次冷盲审。」
+
+### 场景 D：多 Worktree 独立模块并行开发
+> 「在 `worktree-a` 和 `worktree-b` 两个独立 Git 工作树目录分别传入 `lane="api"` 与 `lane="ui"` 并行派发给 Codex（同一对话最多支持 4 路并受同工作树互斥锁保护）。」
 
 ### 场景 D：UI / 多模态视觉改造
 > 「先用 Playwright 截取当前页面，再通过 `worker_send` 的 `images` 把截图和布局规范传给 Codex，按我们的共享组件与 token 修改后，我再截图目视验收。」
@@ -120,20 +123,25 @@ trust_level = "trusted"
 | `timeout_seconds` | 否 | `3600` | 墙钟硬超时秒数（`0` 关闭，或 `10..86400`） |
 | `idle_timeout_seconds` | 否 | `0` | 无输出静默超时秒数（`0` 关闭，可按需设 `600` 防死锁卡死） |
 | `new_session` | 否 | `false` | 仅当确定抛弃旧会话上下文重新开始时设为 `true` |
-| `detail` | 否 | `"compact"` | 返回体详略；`"compact"` 已裁剪全量脏文件列表及冗余字段且限制摘要字节 |
+| `isolated` | 否 | `false` | 与 `permission_mode: "read-only"` 配合使用，开展一次性不修改、不覆盖主绑定会话的只读调研 |
+| `lane` | 否 | — | 可选独立工作树并行通道名称（最多 4 路并发；同工作区仍严格互斥） |
+| `detail` | 否 | `"compact"` | 返回体详略；`"compact"` 按运行态白名单精简字段并保护列表总预算（保留越界、告警与 `await_command`） |
 | `worker` / `extra_args` | 否 | `"codex"` | 指定驱动名称或透传底层 CLI 参数 |
 
 ---
 
 ### 4.2 `worker_review` —— 只读结构化代码审查
 
-强制以 `read-only` 沙箱执行审查，默认开启结构化裁决验证（`APPROVE` / `REQUEST_CHANGES` / `INCOMPLETE`；仅当 `status === "completed"` 且 `verdict === "APPROVE"` 视为自动通过；最新审查回复如因超长被截断会强制落入 `INCOMPLETE`，绝不退回旧回复误判 `APPROVE`）。
+强制以 `read-only` 沙箱执行审查，默认仅要求输出单份结构化 JSON 裁决（`APPROVE` / `REQUEST_CHANGES` / `INCOMPLETE`；仅 `status === "completed"` 且 `verdict === "APPROVE"` 视为自动通过；最新审查回复被截断会强制落入 `INCOMPLETE`）。在结构化审查已存在完整 `review_result` 时，`compact` 返回会自动省略重复的 raw `last_message`。
 
 | 参数 | 必填 | 默认值 | 说明 |
 | --- | --- | --- | --- |
 | `cwd` | 是 | — | 目标仓库目录 |
-| `base_ref` | 否 | — | Git 基线引用（如 `"main"` 或某 commit SHA），审查该提交以来的分支更改及当前工作区脏文件 |
-| `fresh_session` | 否 | `false` | **`false`**：复用当前配对会话省去重复读库 Token；**`true`**：完全隔离的冷会话盲审（不影响原实现绑定） |
+| `base_ref` | 否 | — | Git 基线引用（如 `"main"` 或某 commit SHA），审查该提交以来的分支更改及当前工作区脏文件（大范围自动仅传输基线 refs + 样本） |
+| `session_mode` | 否 | `"paired"` | `"paired"`（复用实施绑定）、`"isolated"`（复用独立的 `review_session_id`，不污染主实施会话）、`"fresh"`（单次隔离冷审） |
+| `previous_review_job` | 否 | — | 传入上轮已完成审查的 `job_id`，自动构造精简增量核查清单（最多 12 条 finding）供第 2 轮复核 |
+| `fresh_session` | 否 | `false` | **`true`** 等价强制 `"fresh"`（不影响原绑定） |
+| `lane` | 否 | — | 对应并行通道 `lane` 下的审查，配合 `previous_review_job` 受同会话同 lane 校验保护 |
 | `mode` | 否 | `"adversarial"` | `"adversarial"`（默认对抗式严审，重点排查隐蔽边界与假阳性）或 `"standard"`（标准审查） |
 | `scope_hint` / `focus` | 否 | — | 审阅范围说明与重点关注的模块/不变量 |
 | `images` | 否 | — | 附带 UI 截图供多模态检查 |
@@ -158,9 +166,9 @@ trust_level = "trusted"
 
 经项目实测，保持 `model_reasoning_effort = "high"` 时，耗时主要发生在“反复小步读文件往返（20～39 跳）”“沙箱权限碰撞重试”与“过程跑重测试”。插件规则已固化以下优化措施：
 
-1. **精准锚点 + 单跳批读 + 连续写入**
-   - AGY 在派工前先快速定位目标，直接给出**修改文件路径、符号名与起止行号**；
-   - Codex 收到后最多用 **1 条合并命令**一次性读完所缺切片，随即连续使用原生 `apply_patch` 一次改完所有文件，避免“读一段 → 想几十秒 → 再读一段”的串行消耗。
+1. **精准锚点 + 有界批读 + 连续写入**
+   - AGY 在派工前先用 `grep`/`wc -l` 定位目标，直接给出**修改文件路径、符号名与起止行号**；
+   - Codex 收到后用合并命令一次性读完所需切片（**单条输出控制在约 ≤40 KB / ≤1,000 行**；跨多文件超限调研拆 2～3 批有界 `sed -n` 读取，严禁单条命令一次性 dump 多整份大文件；`read-only` 沙箱下严禁使用 `<<` heredoc 或临时文件），随即连续使用原生 `apply_patch` 一次改完所有文件。
 2. **测试分层与禁止过程全量测试**
    - `package.json` 内置了 **`npm run test:fast`**（仅跑无长眠等待的核心单测，实测仅约 **2.8 秒**）。
    - Codex 编码与调试期间**严禁运行全仓 `npm test`**，仅在 `verify_commands` 跑 `tsc`/定向单文件或 `--test-name-pattern` 过滤单用例；全仓回归留待最终封版由 AGY 运行一次（本机高核数环境下推荐带限流并发 `node --test --test-concurrency=6 dist-test/test/*.test.js`）。

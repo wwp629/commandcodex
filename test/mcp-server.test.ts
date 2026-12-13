@@ -324,3 +324,46 @@ process.stdin.on("end", () => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("MCP server flags stale_mcp_server once build stamp changes", async () => {
+  const tmpDir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "cc-mcp-stale-")));
+  const stampFile = path.join(tmpDir, "server.js");
+  fs.writeFileSync(stampFile, "// v1\n");
+
+  const serverEntry = path.resolve(import.meta.dirname, "../..", "dist", "index.js");
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [serverEntry, "mcp"],
+    env: {
+      ...process.env,
+      COMMANDCODEX_RUNS_DIR: path.join(tmpDir, "runs"),
+      COMMANDCODEX_BINDINGS_FILE: path.join(tmpDir, "bindings.json"),
+      COMMANDCODEX_WORKERS_FILE: path.join(tmpDir, "missing-workers.json"),
+      COMMANDCODEX_WORKERS_JSON: "",
+      COMMANDCODEX_MCP_BUILD_STAMP_FILE: stampFile,
+      COMMANDCODEX_MCP_BUILD_CHECK_MS: "0",
+    },
+    stderr: "pipe",
+  });
+  const client = new Client({ name: "commandcodex-stale-client", version: "0.3.0" });
+  const callStatus = async () => {
+    const res = await client.callTool({ name: "worker_status", arguments: { conversation_id: "conv-stale" } });
+    return JSON.parse((res.content as Array<{ text: string }>)[0].text) as Record<string, unknown>;
+  };
+
+  try {
+    await client.connect(transport);
+    const first = await callStatus();
+    assert.equal(first.stale_mcp_server, undefined);
+    assert.equal(first.mcp_restart_notice, undefined);
+
+    fs.writeFileSync(stampFile, "// v2 rebuilt\n");
+    const second = await callStatus();
+    assert.equal(second.stale_mcp_server, true);
+    assert.match(String(second.mcp_restart_notice ?? ""), /new conversation|reconnect MCP/i);
+  } finally {
+    await client.close().catch(() => {});
+    await transport.close().catch(() => {});
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

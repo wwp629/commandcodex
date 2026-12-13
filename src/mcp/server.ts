@@ -1,3 +1,5 @@
+import fs from "node:fs";
+import { fileURLToPath } from "node:url";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
@@ -6,14 +8,45 @@ import { createProgressReporter } from "./progress.js";
 import type { JobManager } from "../jobs/manager.js";
 import { projectBriefForMcp, projectStatusList, serializeMcpPayload } from "../jobs/projection.js";
 
-function okResult(payload: unknown) {
+const DEFAULT_BUILD_STAMP_PATH = fileURLToPath(import.meta.url);
+const STALE_MCP_NOTICE =
+  "Installed commandcodex build changed after this MCP server started; start a new conversation or reconnect MCP to load the latest code.";
+
+function createStaleBuildChecker(stampPath: string, checkIntervalMs: number): () => boolean {
+  const readStamp = () => {
+    try {
+      const stat = fs.statSync(stampPath);
+      return `${stat.ino}:${stat.size}:${stat.mtimeMs}`;
+    } catch {
+      return undefined;
+    }
+  };
+  const bootStamp = readStamp();
+  if (!bootStamp) return () => false;
+
+  let stale = false;
+  let lastCheckedAt = Date.now();
+  return () => {
+    if (stale) return true;
+    const now = Date.now();
+    if (checkIntervalMs > 0 && now - lastCheckedAt < checkIntervalMs) return false;
+    lastCheckedAt = now;
+    const currentStamp = readStamp();
+    if (currentStamp !== undefined && currentStamp !== bootStamp) {
+      stale = true;
+    }
+    return stale;
+  };
+}
+
+function attachStaleNotice(payload: unknown, isStale: boolean): unknown {
+  if (!isStale || !payload || typeof payload !== "object" || Array.isArray(payload)) {
+    return payload;
+  }
   return {
-    content: [
-      {
-        type: "text" as const,
-        text: serializeMcpPayload(payload),
-      },
-    ],
+    ...payload,
+    stale_mcp_server: true,
+    mcp_restart_notice: STALE_MCP_NOTICE,
   };
 }
 
@@ -69,6 +102,19 @@ const launchOptions = {
  * IMPORTANT: Never log to process.stdout; stdio transport owns stdout exclusively.
  */
 export function createMcpServer(jobManager: JobManager): McpServer {
+  const stampPath = process.env.COMMANDCODEX_MCP_BUILD_STAMP_FILE || DEFAULT_BUILD_STAMP_PATH;
+  const intervalRaw = Number(process.env.COMMANDCODEX_MCP_BUILD_CHECK_MS ?? 2000);
+  const checkIntervalMs = Number.isFinite(intervalRaw) && intervalRaw >= 0 ? intervalRaw : 2000;
+  const isStaleBuild = createStaleBuildChecker(stampPath, checkIntervalMs);
+  const okResult = (payload: unknown) => ({
+    content: [
+      {
+        type: "text" as const,
+        text: serializeMcpPayload(attachStaleNotice(payload, isStaleBuild())),
+      },
+    ],
+  });
+
   const server = new McpServer({
     name: "commandcodex",
     version: "2.0.0",

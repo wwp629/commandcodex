@@ -14,7 +14,8 @@ import { DriverRegistry } from "../src/drivers/driver.js";
 import { GenericExecDriver } from "../src/drivers/generic.js";
 import { forceKillProcessGroup, LINE_TRUNCATED_SUFFIX } from "../src/drivers/process-group.js";
 import { canonicalizeExistingPath, collectTouchedIgnoredFiles, findUnexpectedChangedFiles } from "../src/git/inspector.js";
-import { JobManager, type SendInput } from "../src/jobs/manager.js";
+import { JobManager, projectBriefForMcp, type SendInput } from "../src/jobs/manager.js";
+import { COMPACT_BRIEF_MAX_BYTES } from "../src/jobs/projection.js";
 import { createMcpServer } from "../src/mcp/server.js";
 import {
   acquireFileLock,
@@ -33,7 +34,7 @@ import {
 } from "../src/store/file-lock.js";
 import { BindingStore } from "../src/store/binding-store.js";
 import { RunStore } from "../src/store/run-store.js";
-import type { DriverCallbacks, DriverExitResult, JobBrief, WorkerDriver, WorkerRunRequest } from "../src/types.js";
+import type { DriverCallbacks, DriverExitResult, JobBrief, JobMeta, WorkerDriver, WorkerRunRequest } from "../src/types.js";
 
 const exec = promisify(execFile);
 
@@ -94,6 +95,80 @@ function managerFixture(t: TestContext) {
   };
   return { dir, cwd, config, store, bindings, registry, manager, requests, send, emit, emitLine, finish };
 }
+
+test("legacy turn numbering migrates once, includes reviews, and recovers an orphan high water", async (t) => {
+  const f = managerFixture(t);
+  const now = new Date().toISOString();
+  const meta: JobMeta = {
+    job_id: "legacy-turn", worker: "codex", kind: "send", cwd: f.cwd, status: "completed",
+    permission_mode: "inherit", read_only: false, turn_number: 7, conversation_id: "pair", session_id: "paired",
+    created_at: now, updated_at: now,
+  };
+  f.store.createRun(meta, "legacy");
+  f.bindings.set({
+    conversation_id: "pair", worker: "codex", session_id: "paired", cwd: f.cwd,
+    turn_count: 1, last_job_id: meta.job_id, created_at: now, updated_at: now,
+  });
+  const queryRuns = f.store.queryRuns.bind(f.store);
+  let sessionScans = 0;
+  t.mock.method(f.store, "queryRuns", (query: Parameters<typeof queryRuns>[0]) => {
+    if (query?.sessionId === "paired" && query.limit === Infinity) sessionScans++;
+    return queryRuns(query);
+  });
+  const migrated = await f.send();
+  assert.equal(migrated.turn_number, 8);
+  assert.equal(f.bindings.get("pair")?.turn_high_water, 8);
+  await f.finish(migrated);
+  const review = await f.manager.review({ cwd: f.cwd, conversationId: "pair", waitSeconds: 0 });
+  assert.equal(review.turn_number, 9);
+  await f.finish(review);
+  assert.equal(f.bindings.get("pair")?.turn_high_water, 9);
+  assert.equal(f.bindings.get("pair")?.turn_count, 2);
+  const resumed = await f.send();
+  assert.equal(resumed.turn_number, 10);
+  await f.finish(resumed);
+  assert.equal(sessionScans, 1);
+
+  f.store.createRun({ ...meta, job_id: "unreserved-orphan", status: "running", turn_number: 20 }, "orphan");
+  const peer = new JobManager(f.config, f.store, f.bindings, f.registry);
+  t.after(() => peer.shutdown(100));
+  assert.equal((peer.status("unreserved-orphan") as JobBrief).status, "failed");
+  assert.equal(f.bindings.get("pair")?.turn_high_water, 20);
+  const after = await f.send();
+  assert.equal(after.turn_number, 21);
+  await f.finish(after);
+  assert.equal(sessionScans, 2);
+});
+
+test("an external wait ignores unrelated writes and wakes on the target terminal metadata", async (t) => {
+  const f = managerFixture(t);
+  const now = new Date().toISOString();
+  const meta: JobMeta = {
+    job_id: "watched", worker: "codex", kind: "send", cwd: f.cwd, status: "running",
+    permission_mode: "inherit", read_only: false, turn_number: 1, created_at: now, updated_at: now,
+    owner_pid: process.pid,
+  };
+  f.store.createRun(meta, "watched");
+  f.store.createRun({ ...meta, job_id: "unrelated", cwd: f.dir }, "unrelated");
+  const peer = new JobManager(f.config, f.store, f.bindings, f.registry);
+  t.after(() => peer.shutdown(100));
+  const reads = new Map<string, number>();
+  const getMeta = f.store.getMeta.bind(f.store);
+  t.mock.method(f.store, "getMeta", (id: string) => {
+    reads.set(id, (reads.get(id) ?? 0) + 1);
+    return getMeta(id);
+  });
+  const result = peer.wait("watched", 4);
+  const initial = reads.get("watched");
+  for (let i = 0; i < 4; i++) f.store.appendEventLine("watched", "unrelated output");
+  f.store.writeMeta({ ...meta, job_id: "unrelated", cwd: f.dir });
+  await delay(220);
+  assert.equal(reads.get("watched"), initial);
+  assert.equal(reads.get("unrelated"), undefined);
+  f.store.writeMeta({ ...meta, status: "completed", duration_ms: 100 });
+  assert.equal((await withTimeout(result, 1000, "target watcher")).status, "completed");
+  assert.equal(reads.get("unrelated"), undefined);
+});
 
 test("buildAugmentedEnv prioritizes and deduplicates managed PATH entries on macOS and Linux", () => {
   for (const { platform, homeDir, managed, inputs } of [
@@ -2052,6 +2127,317 @@ test("review prompts retain the structured verdict setting through orphan recove
     assert.equal(waitPlain.brief?.review_result, undefined);
   } finally {
     mockWrite.mock.restore();
+  }
+});
+
+test("structured review rejects a clipped latest reply until a complete newer reply arrives", async (t) => {
+  const f = managerFixture(t);
+  const reply = (text: string) => ({ type: "item.completed", item: { type: "agent_message", text } });
+  const approve = '{"verdict":"APPROVE","findings":[]}';
+  for (const recover of [false, true]) {
+    const job = await f.manager.review({ cwd: f.cwd, conversationId: "latest-" + recover, waitSeconds: 0 });
+    f.emit(job, reply(approve));
+    f.emitLine(job, '{"type":"item.completed","item":{"type":"message","text":"clipped' + LINE_TRUNCATED_SUFFIX, true);
+    if (recover) f.emit(job, reply(approve));
+    f.emit(job, { type: "turn.completed" });
+    const done = await f.finish(job);
+    assert.equal(done.status, "completed");
+    assert.equal(done.review_result?.verdict, recover ? "APPROVE" : "INCOMPLETE");
+    if (!recover) assert.match(done.review_result?.parse_error ?? "", /latest .*truncated/i);
+    assert.ok(done.warnings?.includes("oversized_jsonl_line_truncated"));
+  }
+});
+
+test("compact MCP review fits the byte budget and inspect retains every finding", async (t) => {
+  const f = managerFixture(t);
+  const findings = [
+    ...Array.from({ length: 36 }, (_, line) => ({ severity: "low", issue: "low — " + "🙂".repeat(350), line: line + 1 })),
+    ...Array.from({ length: 5 }, () => ({ severity: "high", issue: "high — " + "🙂".repeat(350) })),
+    { severity: "critical", issue: "critical — " + "🙂".repeat(350), suggestion: "action ".repeat(120) },
+  ];
+  const review = { verdict: "REQUEST_CHANGES", summary: "Review detail ".repeat(150), findings };
+  const job = await f.manager.review({ cwd: f.cwd, conversationId: "compact-review", waitSeconds: 0 });
+  f.emit(job, { type: "item.completed", item: { type: "agent_message", text: JSON.stringify(review) } });
+  const done = await f.finish(job);
+  assert.deepEqual(done.review_result, review);
+  assert.equal(projectBriefForMcp(done, "full"), done);
+
+  const server = createMcpServer(f.manager);
+  const client = new Client({ name: "compact-review-test", version: "1" });
+  const [ct, st] = InMemoryTransport.createLinkedPair();
+  await Promise.all([client.connect(ct), server.connect(st)]);
+  t.after(async () => { await client.close(); await server.close(); });
+  const call = async (name: string, args: Record<string, unknown>) => {
+    const result = await client.callTool({ name, arguments: args });
+    assert.notEqual(result.isError, true);
+    return (result.content as Array<{ text: string }>)[0].text;
+  };
+  const output = await call("worker_status", { job_id: job.job_id });
+  const compact = JSON.parse(output) as JobBrief;
+  assert.equal(output, JSON.stringify(compact));
+  assert.ok(Buffer.byteLength(output) <= COMPACT_BRIEF_MAX_BYTES);
+  assert.equal(compact.review_result?.verdict, "REQUEST_CHANGES");
+  assert.deepEqual(compact.review_result?.finding_counts, { critical: 1, high: 5, medium: 0, low: 36, info: 0 });
+  assert.deepEqual(compact.review_result?.findings.map((item) => item.severity), ["critical", "high", "high", "high"]);
+  assert.equal(compact.review_result?.findings_truncated, true);
+  assert.equal(compact.review_result?.summary_truncated, true);
+  assert.match(compact.review_result?.detail_hint ?? "", /worker_inspect.*summary/);
+  const artifact = JSON.parse(await call("worker_inspect", { job_id: job.job_id, section: "summary", max_chars: 200000 }));
+  assert.equal(artifact.truncated, false);
+  assert.deepEqual(JSON.parse(artifact.content).review_result, review);
+
+  const large = projectBriefForMcp({ ...done, last_message: "\u0001".repeat(50000), allowed_paths: Array(5000).fill("large/path") });
+  assert.ok(Buffer.byteLength(JSON.stringify(large)) <= COMPACT_BRIEF_MAX_BYTES);
+  assert.equal(large.last_message_truncated, true);
+  assert.deepEqual(large.review_result?.finding_counts, compact.review_result?.finding_counts);
+});
+
+test("a bwrap command that fails with exit 127 leaves job status, metadata and bridge clean", async (t) => {
+  const f = managerFixture(t);
+  const job = await f.send({ conversationId: "bwrap-not-found" });
+  const item = { type: "command_execution", id: "b1" };
+  f.emit(job, { type: "item.started", item: { ...item, command: "bwrap --tmpfs /tmp -- true" } });
+  const warning = "isolated_bwrap_run_detected";
+  assert.ok(!f.store.getMeta(job.job_id)?.warnings?.includes(warning));
+  assert.ok(!(f.manager.status(job.job_id) as JobBrief).warnings?.includes(warning));
+  f.emit(job, { type: "item.completed", item: { ...item, exit_code: 127, aggregated_output: "bash: bwrap: command not found" } });
+  assert.ok(!(f.manager.status(job.job_id) as JobBrief).warnings?.includes(warning));
+  const done = await f.finish(job);
+  assert.equal(done.status, "completed");
+  assert.ok(!done.warnings?.includes(warning));
+  assert.ok(!f.store.getMeta(job.job_id)?.warnings?.includes(warning));
+  const bridge = JSON.parse(fs.readFileSync(path.join(f.config.waitDir!, "jobs", job.job_id + ".json"), "utf8"));
+  assert.equal(bridge.status, "completed");
+  assert.ok(!bridge.brief.warnings?.includes(warning));
+});
+
+test("spawned identity is shared with all owner records and self identity is cached", {
+  skip: process.platform !== "darwin",
+}, async (t) => {
+  const f = managerFixture(t);
+  const boot = "1700000000";
+  const start = 1_700_000_001_000_000;
+  const pid = 2147483647;
+  const identity = boot + ":" + (start + 10);
+  let selfReads = 0;
+  let workerReads = 0;
+  setDarwinBackendForTests({
+    readBootId: () => boot,
+    readProcess: (target) => {
+      if (target === process.pid) selfReads++;
+      if (target === pid) workerReads++;
+      return { exists: true, state: "R", startUsec: start };
+    },
+  });
+  t.after(() => setDarwinBackendForTests(undefined));
+  let callbacks!: DriverCallbacks;
+  f.registry.register({
+    name: "identity-fixture",
+    checkHealth: async () => ({ worker: "identity-fixture", ok: true }),
+    takeoverCommand: () => "",
+    start(_req, cb) {
+      callbacks = cb;
+      cb.onSpawned?.(pid, identity);
+      return { pid, cancel() {} };
+    },
+  });
+  const job = await f.send({ worker: "identity-fixture" });
+  assert.equal(f.store.getMeta(job.job_id)?.pid_identity, identity);
+  const locks = path.join(f.config.runsDir, ".locks");
+  const owners = fs.readdirSync(locks).filter((file) => file.endsWith(".lock"));
+  assert.ok(owners.length >= 2);
+  for (const name of owners) {
+    const owner = JSON.parse(fs.readFileSync(path.join(locks, name), "utf8"));
+    assert.equal(owner.pid_identity, boot + ":" + start);
+    assert.equal(owner.worker_identity, identity);
+  }
+  assert.equal(workerReads, 0);
+  assert.equal(selfReads, 1);
+  callbacks.onExit({ exitCode: 0, signal: null });
+  assert.equal((await f.manager.wait(job.job_id, 5)).status, "completed");
+});
+
+test("finished jobs retain workspace locks for verified detached descendants without killing them", {
+  skip: process.platform === "darwin" && !isDarwinNativeProbeAvailable(),
+  timeout: 12000,
+}, async (t) => {
+  const f = managerFixture(t);
+  const driver = new GenericExecDriver({
+    name: "descendant-fixture",
+    command: process.execPath,
+    args: ["-e", [
+      'const fs = require("node:fs");',
+      'const child = require("node:child_process").spawn(process.execPath, ["-e", "setTimeout(() => {}, 7000)"],',
+      '{ detached: true, stdio: ["ignore", "inherit", "inherit"] });',
+      'fs.writeFileSync("descendant.pid", String(child.pid));',
+      'child.unref(); process.stdout.write("ready\\n");',
+      'setTimeout(() => process.exit(Number(process.argv[1])), 600);',
+    ].join("\n"), "--"],
+  });
+  f.registry.register(driver);
+  const locksDir = path.join(f.config.runsDir, ".locks");
+  for (const exitCode of [0, 1]) {
+    const cwd = path.join(f.dir, "descendant-" + exitCode);
+    fs.mkdirSync(cwd);
+    const pidFile = path.join(cwd, "descendant.pid");
+    t.after(() => {
+      if (!fs.existsSync(pidFile)) return;
+      const pid = Number(fs.readFileSync(pidFile, "utf8"));
+      if (isProcessAlive(pid)) process.kill(pid, "SIGKILL");
+    });
+    const job = await f.send({ cwd, worker: driver.name, conversationId: "descendant-" + exitCode, extraArgs: [String(exitCode)] });
+    const finished = await f.manager.wait(job.job_id, 5);
+    const pid = Number(fs.readFileSync(pidFile, "utf8"));
+    assert.equal(finished.status, exitCode ? "failed" : "completed");
+    if (!exitCode) assert.equal(finished.error, undefined);
+    assert.ok(finished.warnings?.includes("stdout_drain_timed_out"));
+    assert.ok(finished.warnings?.includes("live_descendants_retained_lock"));
+    assert.equal(isProcessAlive(pid), true);
+    const lockFiles = fs.readdirSync(locksDir).filter((file) => file.endsWith(".lock")).map((file) => path.join(locksDir, file));
+    assert.ok(lockFiles.length >= 2);
+    for (const file of lockFiles) {
+      const owner = JSON.parse(fs.readFileSync(file, "utf8"));
+      assert.ok(owner.surviving_workers.some((worker: { pid: number; identity?: string }) => worker.pid === pid && worker.identity));
+      assert.throws(() => acquireFileLock(file, 0), /Resource is busy/);
+    }
+    process.kill(pid, "SIGKILL");
+    for (let i = 0; i < 80 && (isProcessAlive(pid) || lockFiles.some((file) => fs.existsSync(file))); i++) await delay(25);
+    assert.equal(isProcessAlive(pid), false);
+    assert.ok(lockFiles.every((file) => !fs.existsSync(file)));
+  }
+});
+
+test("persisted surviving workers protect a lock after both owners exit", { timeout: 7000 }, async (t) => {
+  const f = managerFixture(t);
+  const spawnSleeper = () => spawn(process.execPath, ["-e", "setTimeout(() => {}, 5500)"], { detached: true, stdio: "ignore" });
+  const [owner, survivor] = [spawnSleeper(), spawnSleeper()];
+  const [ownerClosed, survivorClosed] = [once(owner, "close"), once(survivor, "close")];
+  t.after(async () => {
+    for (const child of [owner, survivor]) if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    await Promise.all([ownerClosed, survivorClosed]);
+  });
+  const file = path.join(f.dir, "surviving.lock");
+  const lock = acquireFileLock(file, 0);
+  lock.setWorkerPid(owner.pid);
+  lock.setSurvivingWorkers([{ pid: survivor.pid!, identity: readProcessIdentity(survivor.pid) }]);
+  lock.transferTo(owner.pid!);
+  owner.kill("SIGKILL");
+  await ownerClosed;
+  assert.throws(() => acquireFileLock(file, 0), /Resource is busy/);
+  survivor.kill("SIGKILL");
+  await survivorClosed;
+  const next = acquireFileLock(file, 0);
+  assert.notEqual(next.token, lock.token);
+  next.release();
+});
+
+test("strict identity refusals settle attached and detached timeouts and runner cancellation", {
+  skip: process.platform !== "darwin",
+  timeout: 15000,
+}, async (t) => {
+  const f = managerFixture(t);
+  const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 12000)"], { detached: true, stdio: "ignore" });
+  const closed = once(child, "close");
+  const runners = new Set<number>();
+  t.after(async () => {
+    setDarwinBackendForTests(undefined);
+    for (const pid of runners) if (isProcessAlive(pid)) process.kill(pid, "SIGKILL");
+    if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    await closed;
+  });
+  setDarwinBackendForTests({ readBootId: () => null, runPs: () => undefined });
+  const worker = "strict-refusal";
+  f.registry.register({
+    name: worker,
+    checkHealth: async () => ({ ok: true, worker }),
+    takeoverCommand: () => "",
+    start(_req, cb) {
+      cb.onSpawned?.(child.pid);
+      return { pid: child.pid, cancel(_grace, opts) { assert.deepEqual(opts?.knownMembers, []); return false; } };
+    },
+  });
+
+  const runnerEntry = path.join(f.dir, "strict-runner.mjs");
+  fs.writeFileSync(runnerEntry, `
+    import { loadConfig } from ${JSON.stringify(new URL("../src/config.js", import.meta.url).href)};
+    import { DriverRegistry } from ${JSON.stringify(new URL("../src/drivers/driver.js", import.meta.url).href)};
+    import { JobManager } from ${JSON.stringify(new URL("../src/jobs/manager.js", import.meta.url).href)};
+    import { RunStore } from ${JSON.stringify(new URL("../src/store/run-store.js", import.meta.url).href)};
+    import { BindingStore } from ${JSON.stringify(new URL("../src/store/binding-store.js", import.meta.url).href)};
+    import { setDarwinBackendForTests } from ${JSON.stringify(new URL("../src/store/file-lock.js", import.meta.url).href)};
+    const chunks = [];
+    for await (const chunk of process.stdin) chunks.push(chunk);
+    const spec = JSON.parse(Buffer.concat(chunks).toString());
+    const config = loadConfig();
+    const registry = new DriverRegistry();
+    setDarwinBackendForTests({ readBootId: () => null, runPs: () => undefined });
+    registry.register({
+      name: ${JSON.stringify(worker)},
+      validateRequest(req) { if (req.extraArgs.includes("--reject")) throw new Error("detached revalidation rejected request"); },
+      start(_req, cb) {
+        const alive = setTimeout(() => {}, 9000);
+        const pid = ${child.pid};
+        cb.onSpawned(pid);
+        return {
+          pid,
+          cancel(_grace, opts) {
+            if (!Array.isArray(opts?.knownMembers)) throw new Error("missing member snapshot");
+            return false;
+          },
+          disconnect() { clearTimeout(alive); },
+        };
+      },
+      takeoverCommand() { return ""; },
+    });
+    const manager = new JobManager(config, new RunStore(config.runsDir), new BindingStore(config.bindingsFile), registry, { skipOrphanScan: true });
+    await manager.runDetachedJob(spec);
+  `);
+  const detached = new JobManager(f.config, f.store, f.bindings, f.registry, { detachedRunnerEntry: runnerEntry, skipOrphanScan: true });
+  t.after(() => detached.shutdown(100));
+  const locksDir = path.join(f.config.runsDir, ".locks");
+  for (const mode of ["timeout", "idle", "detached-timeout", "detached-signal", "detached-validation"]) {
+    const cwd = path.join(f.dir, mode);
+    fs.mkdirSync(cwd);
+    const manager = mode.startsWith("detached") ? detached : f.manager;
+    const validation = mode === "detached-validation";
+    const job = await manager.send({
+      cwd, worker, message: "refuse", conversationId: mode, waitSeconds: 0,
+      timeoutSeconds: mode.endsWith("timeout") ? 0.2 : 0, idleTimeoutSeconds: mode === "idle" ? 0.2 : 0,
+      extraArgs: validation ? ["--reject"] : [],
+    });
+    const runnerPid = f.store.getMeta(job.job_id)?.runner_pid;
+    if (runnerPid) runners.add(runnerPid);
+    if (mode === "detached-signal") {
+      for (let i = 0; i < 100 && f.store.getMeta(job.job_id)?.pid !== child.pid; i++) await delay(20);
+      assert.equal(f.store.getMeta(job.job_id)?.pid, child.pid);
+      assert.ok(runnerPid);
+      process.kill(runnerPid, "SIGTERM");
+    }
+    const finished = await withTimeout(manager.wait(job.job_id, 5), 5500, mode);
+    if (validation) {
+      assert.equal(finished.status, "failed");
+      assert.match(finished.error ?? "", /detached revalidation rejected request/);
+      assert.equal(f.store.getMeta(job.job_id)?.pid, undefined);
+      continue;
+    }
+    assert.equal(finished.status, mode === "detached-signal" ? "cancelled" : "timed_out", mode);
+    assert.match(finished.error ?? "", /strict identity verification/i);
+    assert.ok(finished.warnings?.includes("strict_identity_termination_refused"));
+    assert.ok(finished.warnings?.includes("live_descendants_retained_lock"));
+    assert.equal(f.store.getMeta(job.job_id)?.status, finished.status);
+    assert.equal(f.store.getSummary(job.job_id)?.error, finished.error);
+    if (runnerPid) {
+      for (let i = 0; i < 100 && isProcessAlive(runnerPid); i++) await delay(20);
+      assert.equal(isProcessAlive(runnerPid), false);
+      runners.delete(runnerPid);
+      const retained = fs.readdirSync(locksDir).filter((file) => file.endsWith(".lock")).map((file) => path.join(locksDir, file))
+        .filter((file) => JSON.parse(fs.readFileSync(file, "utf8")).pid === runnerPid);
+      assert.ok(retained.length >= 2);
+      for (const file of retained) {
+        assert.ok(JSON.parse(fs.readFileSync(file, "utf8")).surviving_workers.some((entry: { pid: number }) => entry.pid === child.pid));
+        assert.throws(() => acquireFileLock(file, 0), /Resource is busy/);
+      }
+    }
   }
 });
 

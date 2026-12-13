@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -106,13 +107,43 @@ test("GenericExecDriver appends read-only and resume arguments only for their re
   }), /sessionId/);
 });
 
-test("GenericExecDriver advertises only configured capabilities and formats takeover templates literally", () => {
+test("GenericExecDriver advertises configured capabilities and quotes takeover session IDs", () => {
   const bare = nodeDriver();
   assert.deepEqual(bare.capabilities, { resume: false, readOnly: false });
   assert.equal(bare.takeoverCommand("id"), "");
   assert.deepEqual(nodeDriver({ readOnlyArgs: [], resumeArgs: [] }).capabilities, bare.capabilities);
   const driver = nodeDriver({ takeoverTemplate: "worker attach {{session_id}} --id={{session_id}}" });
-  assert.equal(driver.takeoverCommand("$&"), "worker attach $& --id=$&");
+  assert.equal(driver.takeoverCommand("$&"), "worker attach '$&' --id='$&'");
+  const literal = "session $(printf replaced); ' &";
+  const printer = nodeDriver({ takeoverTemplate: "printf '%s\\n' {{session_id}} \"{{session_id}}\"" });
+  const output = spawnSync("/bin/sh", ["-c", printer.takeoverCommand(literal)], { encoding: "utf8", timeout: 1000 });
+  assert.equal(output.status, 0, output.stderr);
+  assert.equal(output.stdout, literal + "\n" + literal + "\n");
+  for (const invalid of ["next\ncommand", "x\ry", "x\0y", "x\u001by"]) {
+    assert.throws(() => driver.takeoverCommand(invalid), /control character/);
+  }
+});
+
+test("GenericExecDriver validates capability and read-only overrides before spawn", () => {
+  const bare = nodeDriver();
+  assert.throws(() => bare.validateRequest(request({ permissionMode: "read-only" })), /readOnlyArgs/);
+  assert.throws(() => bare.validateRequest(request({ resume: true, sessionId: "id" })), /resumeArgs/);
+  assert.throws(() => bare.validateRequest(request({ images: ["/tmp/image.png"] })), /images/);
+  assert.throws(() => bare.validateRequest(request({ cwd: "bad\0cwd" })), /null bytes/);
+  assert.throws(() => bare.validateRequest(request({ extraArgs: ["bad\0arg"] })), /null bytes/);
+  const reader = nodeDriver({ readOnlyArgs: ["--read-only"], resumeArgs: ["resume", "{{session_id}}"] });
+  assert.throws(() => reader.validateRequest(request({ resume: true, sessionId: " " })), /sessionId/);
+  const unsafe = [
+    ["-sworkspace-write"], ["--sandbox", "workspace-write"], ["--permission-mode=bypass"],
+    ["--dangerously-skip-permissions"], ["-c", "sandbox_mode=workspace-write"], ["--allowedTools", "Bash"],
+  ];
+  for (const extraArgs of unsafe) {
+    assert.throws(() => reader.validateRequest(request({ permissionMode: "read-only", extraArgs })), /forbidden in read-only/);
+    assert.deepEqual(reader.sanitizeReadOnlyArgs(["--extra", "value", ...extraArgs]), ["--extra", "value"]);
+  }
+  assert.throws(() => reader.start(request({ permissionMode: "read-only", extraArgs: unsafe[0] }), {
+    onStdoutLine() {}, onStderrChunk() {}, onExit() {},
+  }), /forbidden in read-only/);
 });
 
 test("GenericExecDriver bounds oversized output lines and recovers for subsequent lines", async () => {

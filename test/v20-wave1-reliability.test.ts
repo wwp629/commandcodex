@@ -1,21 +1,23 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
-import { EventEmitter } from "node:events";
+import { spawn, spawnSync } from "node:child_process";
+import { EventEmitter, once } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { runGc, runWatch } from "../src/cli/watch.js";
 import { loadConfig } from "../src/config.js";
 import { CODEX_MAX_LINE_BYTES, CodexExecDriver } from "../src/drivers/codex.js";
 import { DriverRegistry } from "../src/drivers/driver.js";
 import { GENERIC_MAX_LINE_BYTES, GenericExecDriver } from "../src/drivers/generic.js";
-import { JsonlStreamParser } from "../src/drivers/jsonl-parser.js";
+import { JSONL_RAW_TAIL_MAX_BYTES, JsonlStreamParser } from "../src/drivers/jsonl-parser.js";
 import { LINE_TRUNCATED_SUFFIX } from "../src/drivers/process-group.js";
 import { JobManager } from "../src/jobs/manager.js";
+import { WaitBridge } from "../src/jobs/wait-bridge.js";
 import { formatContextPacket, parseReviewResult } from "../src/jobs/review.js";
 import { BindingStore } from "../src/store/binding-store.js";
-import { acquireFileLock, readProcessIdentity } from "../src/store/file-lock.js";
+import { acquireFileLock, isProcessAlive, readProcessIdentity } from "../src/store/file-lock.js";
 import { RunStore, type RunQuery } from "../src/store/run-store.js";
 import type { DriverCallbacks, DriverExitResult, JobMeta, SessionBinding, WorkerHandle } from "../src/types.js";
 
@@ -63,23 +65,38 @@ test("both drivers report a forced drain when a descendant holds a pipe open", {
   fs.writeFileSync(bin, [
     "#!/usr/bin/env node",
     'const { spawn } = require("node:child_process");',
-    'const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: ["ignore", "inherit", "inherit"] });',
+    'const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 4000)"], { stdio: ["ignore", "inherit", "inherit"] });',
     "child.unref();",
-    'require("node:fs").writeSync(1, "early\\n");',
+    'require("node:fs").writeSync(1, "early\\n" + child.pid + "\\n");',
     "",
   ].join("\n"), { mode: 0o700 });
   for (const driver of [new CodexExecDriver(bin, 64), new GenericExecDriver({ name: "generic", command: bin }, 64)]) {
     const lines: string[] = [];
     let handle: WorkerHandle | undefined;
-    t.after(() => handle?.forceKill?.());
+    let descendant: number | undefined;
+    t.after(() => {
+      handle?.forceKill?.();
+      if (descendant && isProcessAlive(descendant)) process.kill(descendant, "SIGKILL");
+    });
     const result = await new Promise<DriverExitResult>((resolve) => {
       handle = driver.start({
         jobId: "drain", kind: "send", cwd: dir, prompt: "", permissionMode: "inherit", extraArgs: [],
-      }, { onStdoutLine: (line) => lines.push(line), onStderrChunk() {}, onExit: resolve });
+      }, {
+        onStdoutLine: (line) => {
+          lines.push(line);
+          if (/^\d+$/.test(line)) descendant = Number(line);
+        },
+        onStderrChunk() {}, onExit: resolve,
+      });
     });
-    handle?.forceKill?.();
+    assert.ok(descendant && isProcessAlive(descendant));
+    process.kill(descendant, "SIGKILL");
+    for (let i = 0; i < 40 && isProcessAlive(descendant); i++) await delay(25);
+    assert.equal(isProcessAlive(descendant), false);
+    descendant = undefined;
     handle = undefined;
-    assert.deepEqual(lines, ["early"]);
+    assert.deepEqual(lines.slice(0, 1), ["early"]);
+    assert.equal(lines.length, 2);
     assert.equal(result.exitCode, 0, result.error);
     assert.equal(result.pipeDrainTimedOut, true);
   }
@@ -96,15 +113,43 @@ test("clipped JSONL keeps command identity and leaves raw reply fallbacks clean"
   assert.equal(event.itemId, id);
   assert.equal(event.status, "completed");
   assert.equal(event.command, "(oversized output truncated)");
-  for (const type of ["agent_message", "assistant_message"]) {
+  for (const type of ["agent_message", "assistant_message", "message"]) {
     assert.equal(parser.parseTruncatedLine('{"type":"item.completed","item":{"type":"' + type + '","text":"missing').kind, "warning");
   }
   assert.equal(parser.parseTruncatedLine('{"type":"unknown","text":"missing').kind, "warning");
   const snapshot = parser.getSnapshot();
   assert.equal(snapshot.oversizedAgentMessageTruncated, true);
+  assert.equal(snapshot.latestAgentMessageTruncated, true);
   assert.deepEqual(snapshot.warnings, ["oversized_jsonl_line_truncated"]);
   assert.equal(snapshot.rawTailLines.length, 1);
   assert.equal(snapshot.lastAgentMessage, undefined);
+  parser.parseLine('{"type":"item.completed","item":{"type":"message","text":"complete"}}');
+  assert.equal(parser.getSnapshot().latestAgentMessageTruncated, false);
+  assert.equal(parser.getSnapshot().oversizedAgentMessageTruncated, true);
+});
+
+test("JSONL raw tail has a byte budget under large command output and retains reply text", () => {
+  const parser = new JsonlStreamParser();
+  const output = "🙂".repeat(256 * 1024);
+  const tailBytes = () => Buffer.byteLength(parser.getSnapshot().rawTailLines.join("\n"));
+  for (let i = 0; i < 36; i++) {
+    const item = { type: "command_execution", id: String(i), command: "npm test", exit_code: 0,
+      aggregated_output: i % 3 ? output.slice(0, 32 * 1024) : output };
+    parser.parseLine(JSON.stringify({ type: "item.completed", item }));
+    assert.ok(tailBytes() <= JSONL_RAW_TAIL_MAX_BYTES);
+  }
+  parser.parseLine("Raw fallback reply");
+  parser.parseLine(JSON.stringify([output]));
+  assert.equal(parser.getSnapshot().rawTailLines.at(-1), "Raw fallback reply");
+  parser.parseLine("Oversized plain output " + output);
+  const raw = parser.getSnapshot().rawTailLines.at(-1)!;
+  assert.ok(raw.startsWith("Oversized plain output "));
+  assert.ok(!raw.includes("\uFFFD"));
+  assert.ok(tailBytes() <= JSONL_RAW_TAIL_MAX_BYTES);
+  const reply = "Full assistant reply " + output;
+  parser.parseLine(JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: reply } }));
+  assert.equal(parser.getSnapshot().lastAgentMessage, reply);
+  assert.ok(tailBytes() <= JSONL_RAW_TAIL_MAX_BYTES);
 });
 
 test("manager releases activity for a clipped command and flags an interrupted bwrap command", async (t) => {
@@ -132,6 +177,7 @@ test("manager releases activity for a clipped command and flags an interrupted b
   assert.equal(running().phase, "thinking");
   assert.ok(running().warnings?.includes("oversized_jsonl_line_truncated"));
   callbacks.onStdoutLine('{"type":"item.started","item":{"type":"command_execution","id":"b","command":"bwrap --tmpfs /tmp -- true"}}');
+  assert.ok(!store.getMeta(job.job_id)?.warnings?.includes("isolated_bwrap_run_detected"));
   callbacks.onExit({ exitCode: null, signal: "SIGKILL" });
   assert.ok((await manager.wait(job.job_id, 5)).warnings?.includes("isolated_bwrap_run_detected"));
 });
@@ -182,6 +228,70 @@ test("strict bindings retain the Git head and GC refuses corrupt or unreadable b
   assert.equal(runGc(config, { keep: 0 }), 1);
   assert.ok(fs.existsSync(store.runDir(meta.job_id)));
   assert.equal(errors.filter((line) => line.includes("GC refused to delete runs")).length, 4);
+});
+
+test("wait.mjs filters unrelated notifications and schedules heartbeat expiry independently", { timeout: 7000 }, async (t) => {
+  const { config, dir, meta } = fixture(t);
+  const bridge = new WaitBridge(config.waitDir);
+  t.after(() => bridge.close());
+  const jobId = "watch-target";
+  const jobs = fs.realpathSync(path.join(config.waitDir!, "jobs"));
+  const target = path.join(jobs, jobId + ".json");
+  const heartbeat = path.join(config.waitDir!, "fixture.hb");
+  const reads = path.join(dir, "reads");
+  const preload = path.join(dir, "read-count.mjs");
+  fs.writeFileSync(preload, `import fs from "node:fs";
+const read = fs.readFileSync;
+fs.readFileSync = (file, ...args) => {
+  if (file === ${JSON.stringify(target)}) fs.appendFileSync(${JSON.stringify(reads)}, "x");
+  return read(file, ...args);
+};
+`);
+  fs.writeFileSync(heartbeat, "fresh");
+  fs.writeFileSync(target, JSON.stringify({
+    ...meta, job_id: jobId, status: "running", heartbeat_file: "fixture.hb", heartbeat_ttl_ms: 3200,
+  }));
+  const child = spawn(process.execPath, ["--import", preload, path.join(config.waitDir!, "wait.mjs"), jobId], {
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  const closed = once(child, "close");
+  t.after(() => { if (child.exitCode === null) child.kill(); });
+  let output = "";
+  child.stdout.on("data", (chunk) => { output += chunk; });
+  for (let i = 0; i < 50 && !fs.existsSync(reads); i++) await delay(20);
+  const initialReads = fs.readFileSync(reads, "utf8");
+  assert.equal(initialReads, "x");
+  fs.writeFileSync(path.join(jobs, "different-job.json"), "{}");
+  await delay(2200);
+  assert.equal(fs.readFileSync(reads, "utf8"), initialReads);
+  assert.equal((await closed)[0], 2);
+  assert.equal(JSON.parse(output).status, "orphaned");
+  assert.equal(fs.readFileSync(reads, "utf8"), "xx");
+});
+
+test("GC rereads bindings and job status after measuring each candidate", (t) => {
+  const { config, store, meta, bindings } = fixture(t);
+  const ids = ["newly-bound", "newly-running", "unreferenced"];
+  for (const job_id of ids) store.createRun({ ...meta, job_id }, job_id);
+  bindings.set({
+    conversation_id: "pair", worker: "codex", session_id: "paired", cwd: meta.cwd, turn_count: 1,
+    last_job_id: "", created_at: meta.created_at, updated_at: meta.updated_at,
+  });
+  const readdir = fs.readdirSync;
+  t.mock.method(fs, "readdirSync", ((dir: fs.PathLike, options?: unknown) => {
+    if (dir === store.runDir("newly-bound")) {
+      bindings.update("pair", (binding) => ({ ...binding, last_session_usage_job_id: "newly-bound" }));
+    }
+    if (dir === store.runDir("newly-running")) {
+      store.writeMeta({ ...meta, job_id: "newly-running", status: "running" });
+    }
+    return Reflect.apply(readdir, fs, [dir, options]);
+  }) as typeof fs.readdirSync);
+  t.mock.method(console, "log", () => {});
+  assert.equal(runGc(config, { keep: 0 }), 0);
+  assert.equal(fs.existsSync(store.runDir("newly-bound")), true);
+  assert.equal(fs.existsSync(store.runDir("newly-running")), true);
+  assert.equal(fs.existsSync(store.runDir("unreferenced")), false);
 });
 
 test("binding writes remove staging files on write and rename failure", (t) => {

@@ -311,6 +311,7 @@ fs.statSync = (...args) => { const result = stat(...args); if (String(args[0]).e
   };
   const advance = async (ms: number, count: number) => {
     fs.writeFileSync(clockFile, String(ms));
+    publish({});
     await until(count);
   };
 

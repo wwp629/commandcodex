@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import test, { type TestContext } from "node:test";
-import { collectGitEvidence, collectGitFingerprint, collectTurnChangedFiles, collectWorkspaceSnapshot, parseStatusFiles, captureTurnBaseline, collectTurnPatch, resolveReviewScope, findUnexpectedChangedFiles } from "../src/git/inspector.js";
+import { collectGitEvidence, collectGitFingerprint, collectTurnChangedFiles, collectTurnDiffStat, collectWorkspaceSnapshot, parseStatusFiles, captureTurnBaseline, collectTurnPatch, resolveReviewScope, findUnexpectedChangedFiles, prepareTurnDiff } from "../src/git/inspector.js";
 
 const exec = promisify(execFile);
 async function git(args: string[], cwd: string, input?: string): Promise<string> {
@@ -134,6 +134,71 @@ test("turn baselines preserve index, working tree, and stash list; patches conta
   await git(["apply", "--reverse", "--check", "-"], cwd, patch);
   fs.writeFileSync(path.join(cwd, "dirty.ts"), "later turn\n");
   assert.doesNotMatch(patch, /later turn/);
+});
+
+test("turn evidence includes pure index additions, resets and cached removals", async (t) => {
+  const cwd = await repository(t);
+  for (const file of ["stage", "reset", "cached"]) fs.writeFileSync(path.join(cwd, file), "head\n");
+  await commit(cwd);
+  for (const file of ["reset", "cached"]) fs.writeFileSync(path.join(cwd, file), file + "-index\n");
+  await git(["add", "reset", "cached"], cwd);
+  for (const file of ["reset", "cached"]) fs.writeFileSync(path.join(cwd, file), "head\n");
+  fs.writeFileSync(path.join(cwd, "stage"), "stage-worktree\n");
+  fs.writeFileSync(path.join(cwd, "untracked"), "new-index-entry\n");
+  const before = await collectWorkspaceSnapshot(cwd);
+  await git(["add", "stage", "untracked"], cwd);
+  await git(["reset", "-q", "HEAD", "--", "reset"], cwd);
+  await git(["rm", "-q", "-f", "--cached", "cached"], cwd);
+  const after = await collectWorkspaceSnapshot(cwd);
+  const snapshots = { before, after };
+  const files = await collectTurnChangedFiles(before, after, undefined, snapshots);
+  assert.deepEqual(files, ["cached", "reset", "stage", "untracked"]);
+  const prepared = await prepareTurnDiff(cwd, before.baseline, files!, snapshots);
+  const stat = await collectTurnDiffStat(cwd, before.baseline, files!, before.untracked, undefined, snapshots, prepared);
+  for (const file of files!) assert.match(stat, new RegExp(file + "\\s+\\|"));
+  const patch = await collectTurnPatch(cwd, before.baseline, files!, undefined, before.untracked, snapshots, prepared);
+  assert.match(patch, /-cached-index/);
+  assert.match(patch, /-reset-index/);
+  assert.match(patch, /\+stage-worktree/);
+  assert.match(patch, /\+new-index-entry/);
+  await git(["apply", "--cached", "--reverse", "--check", "-"], cwd, patch);
+});
+
+test("snapshot audit keeps path coverage while bounding untracked diff subprocesses", async (t) => {
+  const cwd = await repository(t);
+  fs.writeFileSync(path.join(cwd, "tracked"), "base\n");
+  await commit(cwd);
+  const before = await collectWorkspaceSnapshot(cwd);
+  for (let i = 0; i < 140; i++) {
+    fs.writeFileSync(path.join(cwd, "new-" + String(i).padStart(3, "0")), "new\n");
+  }
+  const after = await collectWorkspaceSnapshot(cwd);
+  assert.equal((await collectGitEvidence(cwd, after)).changed_files?.length, 140);
+  const snapshots = { before, after };
+  const files = await collectTurnChangedFiles(before, after, undefined, snapshots);
+  assert.equal(files?.length, 140);
+  const prepared = await prepareTurnDiff(cwd, before.baseline, files!, snapshots);
+  const stat = await collectTurnDiffStat(cwd, before.baseline, files!, before.untracked, 50000, snapshots, prepared);
+  const patch = await collectTurnPatch(cwd, before.baseline, files!, undefined, before.untracked, snapshots, prepared);
+  assert.match(stat, /truncated/);
+  assert.match(patch, /turn diff truncated/);
+  assert.equal((patch.match(/^diff --git /gm) ?? []).length, 128);
+  assert.doesNotMatch(stat, /new-128/);
+});
+
+test("turn evidence records a pure staged addition in an unborn repository", async (t) => {
+  const cwd = await repository(t);
+  fs.writeFileSync(path.join(cwd, "initial"), "initial content\n");
+  const before = await collectWorkspaceSnapshot(cwd);
+  await git(["add", "initial"], cwd);
+  const after = await collectWorkspaceSnapshot(cwd);
+  const files = await collectTurnChangedFiles(before, after);
+  assert.deepEqual(files, ["initial"]);
+  const snapshots = { before, after };
+  assert.match(await collectTurnDiffStat(cwd, undefined, files!, before.untracked, undefined, snapshots), /initial\s+\|/);
+  const patch = await collectTurnPatch(cwd, undefined, files!, undefined, before.untracked, snapshots);
+  assert.match(patch, /\+initial content/);
+  await git(["apply", "--cached", "--reverse", "--check", "-"], cwd, patch);
 });
 
 test("turn patch budgets are explicit and UTF-8 safe; unborn HEAD has no baseline", async (t) => {

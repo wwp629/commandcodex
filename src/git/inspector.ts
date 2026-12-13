@@ -9,11 +9,22 @@ import type { GitEvidence, ReviewScope } from "../types.js";
 
 const execFileAsync = promisify(execFile);
 
+export function gitEnvironment(): NodeJS.ProcessEnv {
+  const env = { ...process.env };
+  for (const key of ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES"]) {
+    delete env[key];
+  }
+  for (const key of Object.keys(env)) {
+    if (key.startsWith("GIT_CONFIG_")) delete env[key];
+  }
+  return env;
+}
+
 async function runGit(cwd: string, args: string[], allowedExitCodes: number[] = [0]) {
   try {
     const { stdout, stderr } = await execFileAsync("git", args, {
       cwd, timeout: 15000, maxBuffer: 16 * 1024 * 1024,
-      env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" },
+      env: { ...gitEnvironment(), GIT_OPTIONAL_LOCKS: "0" },
     });
     return { ok: true, stdout, stderr, error: undefined as string | undefined };
   } catch (err) {
@@ -392,7 +403,7 @@ export async function collectTouchedIgnoredFiles(
   return new Promise((resolve) => {
     const child = execFile("git", ["check-ignore", "-z", "--stdin"], {
       cwd: root, timeout: 15000, maxBuffer: 16 * 1024 * 1024,
-      env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" },
+      env: { ...gitEnvironment(), GIT_OPTIONAL_LOCKS: "0" },
     }, (err, stdout, stderr) => {
       resolve({
         ignored: err ? [] : stdout.split("\0").filter(Boolean).sort(),
@@ -713,7 +724,7 @@ function runGitDiffStream(
     const child = spawn("git", args, {
       cwd,
       stdio: ["ignore", "pipe", "pipe"],
-      env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" },
+      env: { ...gitEnvironment(), GIT_OPTIONAL_LOCKS: "0" },
     });
     const chunks: Buffer[] = [];
     let bytes = 0;

@@ -134,6 +134,8 @@ test("v0.6 charter, maxBriefChars, and maxWaitSeconds (up to 300s) bounds", () =
   assert.match(defaults.executorCharter!, /never copy node_modules/);
   assert.match(defaults.executorCharter!, /ONE batched command/);
   assert.match(defaults.executorCharter!, /NEVER run the full test suite/);
+  assert.match(defaults.executorCharter!, /except at final release closeout or for explicitly requested final acceptance/);
+  assert.match(defaults.executorCharter!, /non-Git isolation fixtures.*outside all \.git ancestors/);
   assert.match(defaults.executorCharter!, /realpathSync\.native/);
   assert.equal(defaults.maxBriefChars, 6000);
   assert.equal(defaults.detachJobs, true);

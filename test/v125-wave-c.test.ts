@@ -370,7 +370,7 @@ test("detached cancellation kills the worker first and lets the runner publish a
     'setInterval(() => {}, 1000);',
   ].join("\n"), { mode: 0o755 });
   const entry = path.join(f.dir, "runner.mjs");
-  const moduleUrl = (file: string) => JSON.stringify(pathToFileURL(path.resolve("dist", file)).href);
+  const moduleUrl = (file: string) => JSON.stringify(pathToFileURL(path.resolve(import.meta.dirname, "../..", "dist", file)).href);
   fs.writeFileSync(entry, [
     "import { CodexExecDriver } from " + moduleUrl("drivers/codex.js") + ";",
     "import { RunStore } from " + moduleUrl("store/run-store.js") + ";",

@@ -29,7 +29,7 @@ const tokens = (input_tokens: number, cached_input_tokens: number, output_tokens
   ({ input_tokens, cached_input_tokens, output_tokens });
 
 function fixture(t: TestContext, notifySpawn = true, usageMode?: "cumulative" | "turn") {
-  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "cc-v11-"))), cwd = path.join(dir, "repo");
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "cc-v11-"))), cwd = path.join(dir, "repo");
   fs.mkdirSync(cwd);
   const config = loadConfig({ COMMANDCODEX_HOME: dir, COMMANDCODEX_WAIT_DIR: path.join(dir, "wait"),
     COMMANDCODEX_DEFAULT_WAIT_SECONDS: "0" });

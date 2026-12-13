@@ -5,11 +5,11 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import test, { type TestContext } from "node:test";
-import { collectGitEvidence, collectGitFingerprint, collectTurnChangedFiles, collectTurnDiffStat, collectWorkspaceSnapshot, parseStatusFiles, captureTurnBaseline, collectTurnPatch, resolveReviewScope, findUnexpectedChangedFiles, prepareTurnDiff } from "../src/git/inspector.js";
+import { collectGitEvidence, collectGitFingerprint, collectTurnChangedFiles, collectTurnDiffStat, collectWorkspaceSnapshot, parseStatusFiles, captureTurnBaseline, collectTurnPatch, resolveReviewScope, findUnexpectedChangedFiles, prepareTurnDiff, gitEnvironment } from "../src/git/inspector.js";
 
 const exec = promisify(execFile);
 async function git(args: string[], cwd: string, input?: string): Promise<string> {
-  const pending = exec("git", args, { cwd, encoding: "utf8", maxBuffer: 16 * 1024 * 1024 });
+  const pending = exec("git", args, { cwd, env: gitEnvironment(), encoding: "utf8", maxBuffer: 16 * 1024 * 1024 });
   if (input !== undefined) pending.child.stdin?.end(input);
   return (await pending).stdout;
 }
@@ -25,6 +25,29 @@ async function commit(cwd: string): Promise<void> {
   await git(["add", "-A"], cwd);
   await git(["-c", "user.name=test", "-c", "user.email=test@local", "commit", "-qm", "snapshot"], cwd);
 }
+
+test("Git fixtures and inspector leave an external GIT_INDEX_FILE untouched", async (t) => {
+  const external = await repository(t);
+  const sentinel = path.join(external, "sentinel.index");
+  fs.writeFileSync(sentinel, "external index");
+  const previous = process.env.GIT_INDEX_FILE;
+  process.env.GIT_INDEX_FILE = sentinel;
+  try {
+    const cwd = await repository(t);
+    const file = path.join(cwd, "tracked");
+    fs.writeFileSync(file, "before\n");
+    await commit(cwd);
+    const snapshot = await collectWorkspaceSnapshot(cwd);
+    assert.equal(snapshot.error, undefined);
+    assert.ok(snapshot.baseline);
+    fs.writeFileSync(file, "after\n");
+    assert.match(await collectTurnPatch(cwd, snapshot.baseline, ["tracked"]), /\+after/);
+    assert.equal(fs.readFileSync(sentinel, "utf8"), "external index");
+  } finally {
+    if (previous === undefined) delete process.env.GIT_INDEX_FILE;
+    else process.env.GIT_INDEX_FILE = previous;
+  }
+});
 
 test("Git snapshots detect dirty-to-dirty content, deletions, modes, renames, and changes committed during a turn", async (t) => {
   const cwd = await repository(t);

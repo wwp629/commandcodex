@@ -43,19 +43,33 @@ async function runDriver(
   let spawned: number | undefined;
   let handle: WorkerHandle | undefined;
   let timer: NodeJS.Timeout | undefined;
-  try {
-    const result = await new Promise<DriverExitResult>((resolve, reject) => {
-      timer = setTimeout(() => reject(new Error("worker did not finish within 5s")), 5000);
-      handle = driver.start(req, {
-        onSpawned: (pid) => { spawned = pid; },
-        onStdoutLine: (line) => { lines.push(line); onLine?.(line, handle!); },
-        onStderrChunk: (chunk) => { stderr += chunk; },
-        onExit: resolve,
-      });
+  const exited = new Promise<DriverExitResult>((resolve) => {
+    handle = driver.start(req, {
+      onSpawned: (pid) => { spawned = pid; },
+      onStdoutLine: (line) => { lines.push(line); onLine?.(line, handle!); },
+      onStderrChunk: (chunk) => { stderr += chunk; },
+      onExit: resolve,
     });
+  });
+  try {
+    const result = await Promise.race([
+      exited,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error("worker did not finish within 5s")), 5000);
+      }),
+    ]);
     return { lines, stderr, result, spawned };
   } catch (err) {
-    handle?.forceKill?.();
+    if (!handle) throw err;
+    const killed = handle.forceKill?.();
+    clearTimeout(timer);
+    const stopped = await Promise.race([
+      exited,
+      new Promise<undefined>((resolve) => { timer = setTimeout(() => resolve(undefined), 6500); }),
+    ]);
+    if (!stopped || killed === false) {
+      throw new Error(`Worker ${spawned} cleanup: forceKill=${killed}, exit confirmed=${Boolean(stopped)}`, { cause: err });
+    }
     throw err;
   } finally {
     clearTimeout(timer);
@@ -63,7 +77,7 @@ async function runDriver(
 }
 
 test("GenericExecDriver delivers the exact prompt on stdin, preserves argv, cwd, and env without a shell", async (t) => {
-  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "cc-generic-")));
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "cc-generic-")));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const sentinel = path.join(dir, "shell-was-used");
   const literal = `$(touch '${sentinel}'); echo unsafe`;
@@ -201,7 +215,7 @@ test("GenericExecDriver reports spawn failure and tolerates a closed stdin with 
 
 test("GenericExecDriver cancel terminates a worker process group", async () => {
   const run = await runDriver(nodeDriver({ args: ["-e", `
-    process.stdout.write("ready\\n"); setInterval(() => {}, 1000);
+    process.stdout.write("ready\\n"); setTimeout(() => process.exit(0), 10000);
   `] }), request(), (line, handle) => {
     if (line === "ready") handle.cancel(50);
   });
@@ -211,7 +225,7 @@ test("GenericExecDriver cancel terminates a worker process group", async () => {
 test("GenericExecDriver cancel escalates for a worker ignoring SIGTERM", async () => {
   const run = await runDriver(nodeDriver({ args: ["-e", `
     process.on("SIGTERM", () => {});
-    process.stdout.write("ready\\n"); setInterval(() => {}, 1000);
+    process.stdout.write("ready\\n"); setTimeout(() => process.exit(0), 10000);
   `] }), request(), (line, handle) => {
     if (line === "ready") handle.cancel(50);
   });
@@ -220,7 +234,7 @@ test("GenericExecDriver cancel escalates for a worker ignoring SIGTERM", async (
 
 test("GenericExecDriver forceKill immediately terminates a worker process group", async () => {
   const run = await runDriver(nodeDriver({ args: ["-e", `
-    process.stdout.write("ready\\n"); setInterval(() => {}, 1000);
+    process.stdout.write("ready\\n"); setTimeout(() => process.exit(0), 10000);
   `] }), request(), (line, handle) => {
     if (line === "ready") handle.forceKill?.();
   });

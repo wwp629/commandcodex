@@ -93,7 +93,7 @@ test("BindingStore serializes competing process writers without losing pairings"
   const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "cc-binding-writers-")));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const file = path.join(dir, "bindings.json");
-  const moduleUrl = pathToFileURL(path.resolve("dist/store/binding-store.js")).href;
+  const moduleUrl = pathToFileURL(path.resolve(import.meta.dirname, "../..", "dist/store/binding-store.js")).href;
   const script = `
     const { BindingStore } = await import(process.argv[1]);
     const store = new BindingStore(process.argv[2]);

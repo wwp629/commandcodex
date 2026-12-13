@@ -39,7 +39,7 @@ test("MCP Stdio server exposes 7 paired tools and runs 1:1 send/review/session/s
   const repoDir = path.join(tmpDir, "repo");
   fs.mkdirSync(repoDir, { recursive: true });
 
-  const serverEntry = path.resolve(process.cwd(), "dist", "index.js");
+  const serverEntry = path.resolve(import.meta.dirname, "../..", "dist", "index.js");
   const transport = new StdioClientTransport({
     command: process.execPath,
     args: [serverEntry, "mcp"],
@@ -183,7 +183,7 @@ process.stdin.on("end", () => {
   }]));
   const transport = new StdioClientTransport({
     command: process.execPath,
-    args: [path.resolve(process.cwd(), "dist", "index.js"), "mcp"],
+    args: [path.resolve(import.meta.dirname, "../..", "dist", "index.js"), "mcp"],
     env: {
       ...process.env,
       COMMANDCODEX_CODEX_BIN: createMockCodex(tmpDir),

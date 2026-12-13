@@ -23,7 +23,7 @@ const exec = promisify(execFile);
 const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 function fixture(t: TestContext) {
-  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "cc-v10-"))), cwd = path.join(dir, "repo");
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "cc-v10-"))), cwd = path.join(dir, "repo");
   fs.mkdirSync(cwd);
   const config = loadConfig({ COMMANDCODEX_HOME: dir, COMMANDCODEX_WAIT_DIR: path.join(dir, "wait"), COMMANDCODEX_DEFAULT_WAIT_SECONDS: "0" });
   const store = new RunStore(config.runsDir), bindings = new BindingStore(config.bindingsFile), registry = new DriverRegistry();

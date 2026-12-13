@@ -4,7 +4,8 @@ import path from "node:path";
 import test from "node:test";
 
 const HOOK_SCRIPT = path.resolve(
-  process.cwd(),
+  import.meta.dirname,
+  "../..",
   "plugin",
   "hooks",
   "inject-conversation.mjs",

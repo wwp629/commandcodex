@@ -2,14 +2,15 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import { createProgressReporter } from "./progress.js";
-import { projectBriefForMcp, type JobManager } from "../jobs/manager.js";
+import type { JobManager } from "../jobs/manager.js";
+import { projectBriefForMcp, serializeMcpPayload } from "../jobs/projection.js";
 
 function okResult(payload: unknown) {
   return {
     content: [
       {
         type: "text" as const,
-        text: JSON.stringify(payload, null, 2),
+        text: serializeMcpPayload(payload),
       },
     ],
   };
@@ -22,7 +23,7 @@ function errResult(err: unknown) {
     content: [
       {
         type: "text" as const,
-        text: JSON.stringify({ error: message }, null, 2),
+        text: serializeMcpPayload({ error: message }),
       },
     ],
   };

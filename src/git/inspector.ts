@@ -72,10 +72,13 @@ export async function resolveGitRoot(cwd: string): Promise<string | undefined> {
   return root;
 }
 
-async function trackedBaseline(root: string, head: string): Promise<string> {
-  const status = await runGit(root, ["status", "--porcelain=v1", "-z", "--untracked-files=no"]);
-  if (!status.ok) throw new Error(status.error);
-  if (!status.stdout) return head;
+async function trackedBaseline(root: string, head: string, porcelain?: string): Promise<string> {
+  if (porcelain === undefined) {
+    const status = await runGit(root, ["status", "--porcelain=v1", "-z", "--untracked-files=no"]);
+    if (!status.ok) throw new Error(status.error);
+    porcelain = status.stdout;
+  }
+  if (!porcelain.split("\0").some((entry) => entry && !entry.startsWith("?? "))) return head;
   const created = await runGit(root, ["stash", "create"]);
   if (!created.ok) throw new Error(`Cannot capture turn baseline: ${created.error}`);
   return created.stdout.trim() || head;
@@ -140,7 +143,7 @@ export async function collectWorkspaceSnapshot(cwd: string): Promise<WorkspaceSn
 
   if (snapshot.head && status.ok) {
     try {
-      snapshot.baseline = await trackedBaseline(root, snapshot.head);
+      snapshot.baseline = await trackedBaseline(root, snapshot.head, status.stdout);
       const refs = [snapshot.baseline];
       if (snapshot.baseline !== snapshot.head) refs.push(`${snapshot.baseline}^2`);
       const trees = await Promise.all(refs.map((ref) => runGit(root, ["rev-parse", "--verify", "--quiet", `${ref}^{tree}`])));
@@ -149,6 +152,10 @@ export async function collectWorkspaceSnapshot(cwd: string): Promise<WorkspaceSn
       snapshot.indexTree = index.ok ? index.stdout.trim() : undefined;
       for (const tree of trees) if (tree.error) errors.push(tree.error);
     } catch (err) { errors.push(err instanceof Error ? err.message : String(err)); }
+  } else if (status.ok) {
+    const index = await runGit(root, ["write-tree"]);
+    if (index.ok) snapshot.indexTree = index.stdout.trim();
+    else errors.push(index.error!);
   }
 
   if (status.ok) {
@@ -169,21 +176,30 @@ export async function collectTurnChangedFiles(
   before: WorkspaceSnapshot,
   after: WorkspaceSnapshot,
   errors?: string[],
+  snapshots: TurnSnapshots = { before, after },
 ): Promise<string[] | undefined> {
   if (!before.is_git_repo || !after.is_git_repo || before.error || after.error || before.root !== after.root) return undefined;
   const changed = new Set<string>();
-  const ref = before.baseline ?? after.head;
-  if (ref) {
-    const result = await runGit(before.root!, before.baseline
-      ? ["diff", "--no-renames", "--name-only", "-z", ref, "--"]
-      : ["ls-tree", "-r", "--name-only", "-z", ref]);
-    if (!result.ok) {
-      errors?.push(result.error!);
-      return undefined;
+  try {
+    const root = before.root!;
+    const worktree = snapshotWorktreeChanges(root, snapshots);
+    if (worktree) {
+      for (const file of await worktree) changed.add(file);
+    } else {
+      const ref = before.baseline ?? after.head;
+      if (ref) {
+        const result = await runGit(root, before.baseline
+          ? ["diff", "--no-renames", "--name-only", "-z", ref, "--"]
+          : ["ls-tree", "-r", "--name-only", "-z", ref]);
+        if (!result.ok) throw new Error(result.error);
+        for (const file of result.stdout.split("\0")) if (file) changed.add(file);
+      }
     }
-    for (const file of result.stdout.split("\0")) {
-      if (file) changed.add(file);
-    }
+    const indexDiff = await snapshotIndexChanges(root, snapshots);
+    for (const file of indexDiff?.files ?? []) changed.add(file);
+  } catch (err) {
+    errors?.push(err instanceof Error ? err.message : String(err));
+    return undefined;
   }
   for (const file of new Set([...Object.keys(before.untracked), ...Object.keys(after.untracked)])) {
     if ((before.untracked[file] ?? "missing") !== (after.untracked[file] ?? "missing")) {
@@ -191,6 +207,78 @@ export async function collectTurnChangedFiles(
     }
   }
   return [...changed].sort();
+}
+
+interface TurnSnapshots {
+  before: WorkspaceSnapshot;
+  after: WorkspaceSnapshot;
+  indexChanges?: Promise<TreeChanges | undefined>;
+  worktreeChanges?: Promise<string[]>;
+}
+
+interface TreeChanges {
+  oldTree: string;
+  newTree: string;
+  files: string[];
+}
+
+async function changedTreePaths(root: string, before: string, after: string): Promise<string[]> {
+  if (before === after) return [];
+  const diff = await runGit(root, ["diff-tree", "-r", "--no-renames", "--no-commit-id", "--name-only", "-z", before, after]);
+  if (!diff.ok) throw new Error(diff.error);
+  return diff.stdout.split("\0").filter(Boolean);
+}
+
+async function collectIndexTreeChanges(root: string, { before, after }: TurnSnapshots): Promise<TreeChanges | undefined> {
+  if (before.indexTree === after.indexTree) return undefined;
+  let empty: string | undefined;
+  if (!before.indexTree || !after.indexTree) {
+    const result = await runGit(root, ["hash-object", "-w", "-t", "tree", "/dev/null"]);
+    if (!result.ok) throw new Error(result.error);
+    empty = result.stdout.trim();
+  }
+  const oldTree = before.indexTree ?? empty!;
+  const newTree = after.indexTree ?? empty!;
+  return { oldTree, newTree, files: await changedTreePaths(root, oldTree, newTree) };
+}
+
+function snapshotIndexChanges(root: string, snapshots: TurnSnapshots): Promise<TreeChanges | undefined> {
+  return snapshots.indexChanges ??= collectIndexTreeChanges(root, snapshots);
+}
+
+function snapshotWorktreeChanges(root: string, snapshots: TurnSnapshots): Promise<string[]> | undefined {
+  const { before, after } = snapshots;
+  if (before.worktreeTree && after.worktreeTree) {
+    return snapshots.worktreeChanges ??= compareWorktreeSnapshots(root, before, after.worktreeTree);
+  }
+}
+
+async function compareWorktreeSnapshots(root: string, before: WorkspaceSnapshot, afterTree: string): Promise<string[]> {
+  if (!before.baseline) return changedTreePaths(root, before.worktreeTree!, afterTree);
+  if (before.baseline === before.head && before.worktreeTree === afterTree) return [];
+  const diff = await runGit(root, ["diff", "--no-renames", "--name-only", "-z", before.baseline, afterTree, "--"]);
+  if (!diff.ok) throw new Error(diff.error);
+  return diff.stdout.split("\0").filter(Boolean);
+}
+
+async function collectIndexOnlyDiff(root: string, files: string[], snapshots?: TurnSnapshots) {
+  if (!snapshots || snapshots.before.error || snapshots.after.error) return undefined;
+  const index = await snapshotIndexChanges(root, snapshots);
+  if (!index?.files.length) return undefined;
+  const { before, after } = snapshots;
+  const worktree = await snapshotWorktreeChanges(root, snapshots);
+  const worktreeChanges = worktree && new Set(worktree);
+  const untrackedAfter = new Set(after.untrackedPaths);
+  const requested = new Set(files);
+  const onlyIndex: string[] = [];
+  for (const file of index.files) {
+    if (!requested.has(file)) continue;
+    if (untrackedAfter.has(file) || (worktreeChanges && !worktreeChanges.has(file)) ||
+        (Object.hasOwn(before.untracked, file) && before.untracked[file] === await statSignature(root, file))) {
+      onlyIndex.push(file);
+    }
+  }
+  return onlyIndex.length ? { ...index, files: onlyIndex } : undefined;
 }
 
 export async function collectRemovedUntrackedFiles(
@@ -320,23 +408,79 @@ export async function collectTouchedIgnoredFiles(
   });
 }
 
-export async function collectGitEvidence(cwd: string): Promise<GitEvidence> {
-  const { root, error } = await probe(cwd);
+export async function collectGitEvidence(cwd: string, snapshot?: WorkspaceSnapshot): Promise<GitEvidence> {
+  const { root, error } = snapshot ?? await probe(cwd);
   if (!root) return { is_git_repo: false, changed_files: [], diff_stat: "", error };
   const [branch, status, head] = await Promise.all([
     runGit(root, ["symbolic-ref", "--quiet", "--short", "HEAD"]),
-    runGit(root, ["status", "--porcelain=v1", "-z", "--untracked-files=all"]),
-    runGit(root, ["rev-parse", "--verify", "--quiet", "HEAD"]),
+    snapshot ? undefined : runGit(root, ["status", "--porcelain=v1", "-z", "--untracked-files=all"]),
+    snapshot ? undefined : runGit(root, ["rev-parse", "--verify", "--quiet", "HEAD"]),
   ]);
-  const diff = await runGit(root, head.ok ? ["diff", "--stat", "HEAD", "--"] : ["diff", "--stat", "--cached", "--"]);
-  const errors = [status.error, diff.error, !head.ok && head.stderr.trim() ? head.error : undefined,
+  const headRef = snapshot?.head ?? (head?.ok ? head.stdout.trim() : undefined);
+  const porcelain = snapshot?.status ?? (status?.ok ? status.stdout : "");
+  const diff = await runGit(root, headRef ? ["diff", "--stat", headRef, "--"] : ["diff", "--stat", "--cached", "--"]);
+  const errors = [error, status?.error, diff.error, head && !head.ok && head.stderr.trim() ? head.error : undefined,
     !branch.ok && branch.stderr.trim() ? branch.error : undefined].filter(Boolean);
   return {
     is_git_repo: true, branch: branch.ok ? branch.stdout.trim() : "HEAD",
-    changed_files: status.ok ? parseStatusFiles(status.stdout) : [], diff_stat: diff.stdout.trim(),
+    changed_files: parseStatusFiles(porcelain), diff_stat: diff.stdout.trim(),
     error: errors.length ? errors.join("; ") : undefined,
   };
 }
+
+interface TurnDiffPlan {
+  root?: string;
+  baseline?: string;
+  tracked: string[];
+  untracked: string[];
+  index?: TreeChanges;
+}
+
+export async function prepareTurnDiff(
+  cwd: string,
+  baselineRef: string | undefined,
+  turnChangedFiles: string[],
+  snapshots?: TurnSnapshots,
+): Promise<TurnDiffPlan> {
+  const { root, error } = snapshots ? { root: snapshots.after.root, error: snapshots.after.root ? undefined : snapshots.after.error }
+    : await probe(cwd);
+  if (error) throw new Error(error);
+  if (!root || !turnChangedFiles.length) return { root, tracked: [], untracked: [] };
+  let files = [...new Set(turnChangedFiles)];
+  for (const file of files) {
+    const relative = path.relative(root, path.resolve(root, file));
+    if (!file || !relative || path.isAbsolute(file) || relative === ".." || relative.startsWith(".." + path.sep)) {
+      throw new Error("Invalid turn diff path");
+    }
+  }
+  const index = await collectIndexOnlyDiff(root, files, snapshots);
+  if (index) {
+    const indexFiles = new Set(index.files);
+    files = files.filter((file) => !indexFiles.has(file));
+  }
+  if (!baselineRef || !files.length) return { root, index, tracked: [], untracked: files };
+  let baseline = baselineRef;
+  const knownBaseline = snapshots && baselineRef === snapshots.before.baseline;
+  if (!knownBaseline) {
+    const ref = await runGit(root, ["rev-parse", "--verify", "--quiet", "--end-of-options", baselineRef + "^{commit}"]);
+    if (!ref.ok) throw new Error("Invalid turn baseline: " + ref.error);
+    baseline = ref.stdout.trim();
+  }
+  const limitPaths = files.reduce((bytes, file) => bytes + Buffer.byteLength(file) + 11, 0) <= 64 * 1024;
+  const tree = await runGit(root, ["ls-tree", "-r", "--name-only", "-z",
+    (knownBaseline && snapshots.before.worktreeTree) || baseline,
+    ...(limitPaths ? ["--", ...files.map((file) => ":(literal)" + file)] : []),
+  ]);
+  if (!tree.ok) throw new Error(tree.error);
+  const tracked = new Set(tree.stdout.split("\0"));
+  return {
+    root, baseline, index,
+    tracked: files.filter((file) => tracked.has(file)),
+    untracked: files.filter((file) => !tracked.has(file)),
+  };
+}
+
+const MAX_UNTRACKED_DIFFS = 128;
 
 /** Native per-turn stats; pre-existing untracked contents have no saved preimage. */
 export async function collectTurnDiffStat(
@@ -345,52 +489,55 @@ export async function collectTurnDiffStat(
   turnChangedFiles: string[],
   beforeUntracked: Record<string, string> = {},
   maxChars = 1500,
+  snapshots?: TurnSnapshots,
+  prepared?: TurnDiffPlan,
 ): Promise<string> {
-  const { root, error } = await probe(cwd);
-  if (error) throw new Error(error);
-  if (!root || !turnChangedFiles.length) return "";
-  const files = [...new Set(turnChangedFiles)];
-  for (const file of files) {
-    const relative = path.relative(root, path.resolve(root, file));
-    if (!file || !relative || path.isAbsolute(file) || relative === ".." || relative.startsWith(`..${path.sep}`)) {
-      throw new Error("Invalid turn diff path");
-    }
-  }
-  const tracked = new Set<string>();
+  const { root, baseline, tracked, untracked, index } = prepared ?? await prepareTurnDiff(cwd, baselineRef, turnChangedFiles, snapshots);
+  if (!root) return "";
   const parts: string[] = [];
-  if (baselineRef) {
-    const ref = await runGit(root, ["rev-parse", "--verify", "--quiet", "--end-of-options", `${baselineRef}^{commit}`]);
-    if (!ref.ok) throw new Error(`Invalid turn baseline: ${ref.error}`);
-    const sha = ref.stdout.trim();
-    const tree = await runGit(root, ["ls-tree", "-r", "--name-only", "-z", sha, "--", ...files.map((file) => `:(literal)${file}`)]);
-    if (!tree.ok) throw new Error(tree.error);
-    for (const file of tree.stdout.split("\0").filter(Boolean)) tracked.add(file);
-    if (tracked.size) {
-      const diff = await runGit(root, ["diff", "--stat", "--no-ext-diff", "--no-textconv", sha, "--", ...[...tracked].map((file) => `:(literal)${file}`)]);
-      if (!diff.ok) throw new Error(diff.error);
-      if (diff.stdout.trim()) parts.push(diff.stdout.trimEnd());
-    }
+  if (index) {
+    const diff = await runGit(root, ["diff-tree", "-r", "--no-commit-id", "--stat", "--no-ext-diff", "--no-textconv",
+      index.oldTree, index.newTree, "--", ...index.files.map((file) => ":(literal)" + file)]);
+    if (!diff.ok) throw new Error(diff.error);
+    if (diff.stdout.trim()) parts.push(diff.stdout.trimEnd());
   }
-  for (const file of files) {
-    if (tracked.has(file)) continue;
+  if (baseline && tracked.length) {
+    const diff = await runGit(root, ["diff", "--stat", "--no-ext-diff", "--no-textconv", baseline, "--", ...tracked.map((file) => ":(literal)" + file)]);
+    if (!diff.ok) throw new Error(diff.error);
+    if (diff.stdout.trim()) parts.push(diff.stdout.trimEnd());
+  }
+  let used = parts.reduce((total, part) => total + part.length + 1, 0);
+  let diffCount = 0;
+  let truncated = false;
+  for (const file of untracked) {
+    if (used >= maxChars || diffCount >= MAX_UNTRACKED_DIFFS) {
+      truncated = true;
+      break;
+    }
     if (Object.hasOwn(beforeUntracked, file)) {
       let removed = false;
       try { await fs.promises.lstat(path.join(root, file)); }
       catch (err) { if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err; removed = true; }
       parts.push(` (${removed ? "removed" : "modified"} pre-existing untracked: ${file})`);
+      used += parts.at(-1)!.length + 1;
       continue;
     }
     try {
       const stat = await fs.promises.lstat(path.join(root, file));
       if (!stat.isFile() && !stat.isSymbolicLink()) continue;
     } catch (err) { if ((err as NodeJS.ErrnoException).code === "ENOENT") continue; throw err; }
+    diffCount++;
     const diff = await runGit(root, ["diff", "--no-index", "--stat", "--", "/dev/null", file], [0, 1]);
     if (!diff.ok) throw new Error(diff.error);
-    if (diff.stdout.trim()) parts.push(diff.stdout.trimEnd());
+    if (diff.stdout.trim()) {
+      parts.push(diff.stdout.trimEnd());
+      used += parts.at(-1)!.length + 1;
+    }
   }
   const content = parts.join("\n");
-  if (content.length <= maxChars) return content;
+  if (!truncated && content.length <= maxChars) return content;
   const notice = safeSliceHead("\n...(truncated)", maxChars);
+  if (content.length + notice.length <= maxChars) return content + notice;
   const head = safeSliceHead(content, maxChars - notice.length);
   const boundary = head.lastIndexOf("\n");
   return (boundary < 0 ? head : safeSliceHead(head, boundary)) + notice;
@@ -605,52 +752,38 @@ export async function collectTurnPatch(
   turnChangedFiles: string[],
   maxBytes = 2 * 1024 * 1024,
   beforeUntracked: Record<string, string> = {},
+  snapshots?: TurnSnapshots,
+  prepared?: TurnDiffPlan,
 ): Promise<string> {
   if (!Number.isSafeInteger(maxBytes) || maxBytes < 1) throw new Error("maxBytes must be a positive safe integer");
-  const { root, error } = await probe(cwd);
-  if (error) throw new Error(error);
+  const { root, baseline, tracked, untracked, index } = prepared ?? await prepareTurnDiff(cwd, baselineRef, turnChangedFiles, snapshots);
   if (!root) return "(turn diff unavailable outside a Git repository)\n";
-  const files = [...new Set(turnChangedFiles)];
-  for (const file of files) {
-    const relative = path.relative(root, path.resolve(root, file));
-    if (!file || !relative || path.isAbsolute(file) || relative === ".." || relative.startsWith(`..${path.sep}`)) {
-      throw new Error("Invalid turn diff path");
-    }
-  }
-  if (!files.length) return "";
 
   const parts: Buffer[] = [];
   let remaining = maxBytes;
   let truncated = false;
 
-  const trackedSet = new Set<string>();
-  if (baselineRef) {
-    const ref = await runGit(root, ["rev-parse", "--verify", "--quiet", "--end-of-options", `${baselineRef}^{commit}`]);
-    if (!ref.ok) throw new Error(`Invalid turn baseline: ${ref.error}`);
-    const refSha = ref.stdout.trim();
-    const tree = await runGit(root, [
-      "ls-tree", "-r", "--name-only", "-z", refSha, "--", ...files.map((file) => `:(literal)${file}`),
-    ]);
-    if (!tree.ok) throw new Error(tree.error);
-    for (const entry of tree.stdout.split("\0").filter(Boolean)) trackedSet.add(entry);
-
-    if (trackedSet.size > 0) {
-      const res = await runGitDiffStream(
-        root,
-        ["diff", "--binary", "--no-color", "--no-ext-diff", "--no-textconv", refSha, "--", ...[...trackedSet].sort().map((file) => `:(literal)${file}`)],
-        remaining,
-      );
-      if (res.content.length > 0) {
-        parts.push(res.content);
-        remaining = Math.max(0, remaining - res.content.length);
-      }
-      if (res.truncated) truncated = true;
-    }
+  if (index) {
+    const res = await runGitDiffStream(root, [
+      "diff-tree", "-r", "--no-commit-id", "-p", "--binary", "--no-color", "--no-ext-diff", "--no-textconv",
+      index.oldTree, index.newTree, "--", ...index.files.map((file) => ":(literal)" + file),
+    ], remaining);
+    parts.push(res.content);
+    remaining -= res.content.length;
+    truncated = res.truncated;
+  }
+  if (!truncated && baseline && tracked.length) {
+    const res = await runGitDiffStream(root,
+      ["diff", "--binary", "--no-color", "--no-ext-diff", "--no-textconv", baseline, "--", ...tracked.map((file) => ":(literal)" + file)],
+      remaining);
+    parts.push(res.content);
+    remaining -= res.content.length;
+    truncated = res.truncated;
   }
 
-  for (const file of files) {
+  let diffCount = 0;
+  for (const file of untracked) {
     if (truncated) break;
-    if (trackedSet.has(file)) continue;
     if (Object.hasOwn(beforeUntracked, file)) {
       let removed = false;
       try { await fs.promises.lstat(path.join(root, file)); }
@@ -665,6 +798,11 @@ export async function collectTurnPatch(
     try { stat = await fs.promises.lstat(path.join(root, file)); }
     catch (err) { if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err; }
     if (!stat || (!stat.isFile() && !stat.isSymbolicLink())) continue;
+    if (diffCount >= MAX_UNTRACKED_DIFFS) {
+      truncated = true;
+      break;
+    }
+    diffCount++;
     const res = await runGitDiffStream(
       root,
       ["diff", "--no-index", "--binary", "--no-color", "--no-ext-diff", "--no-textconv", "--", "/dev/null", file],

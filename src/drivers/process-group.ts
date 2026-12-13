@@ -4,7 +4,7 @@ import {
   isProcessGroupAlive,
   snapshotProcessGroupMembers,
   type ProcessGroupMemberSnapshot,
-} from "../store/file-lock.js";
+} from "../store/process-identity.js";
 
 export const LINE_TRUNCATED_SUFFIX = "...(line truncated)";
 

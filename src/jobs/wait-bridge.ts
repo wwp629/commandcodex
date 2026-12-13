@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { defaultWaitDir } from "../config.js";
 import { shellQuote } from "../drivers/shell-quote.js";
-import { projectBriefForMcp } from "./manager.js";
+import { projectBriefForMcp } from "./projection.js";
 import type { JobBrief, JobMeta } from "../types.js";
 
 const HEARTBEAT_INTERVAL_MS = 10_000;
@@ -25,6 +25,7 @@ import { fileURLToPath } from "node:url";
 const root = fileURLToPath(new URL("./", import.meta.url));
 const jobs = root + "jobs/";
 const [jobId, flag, seconds] = process.argv.slice(2);
+const jobFile = jobs + jobId + ".json";
 const timeout = flag === "--timeout" ? Number(seconds) : undefined;
 const finish = (code, record) => {
   const pretty = JSON.stringify(record, null, 2);
@@ -36,17 +37,25 @@ if (!/^[A-Za-z0-9_-]+$/.test(jobId ?? "") || (timeout !== undefined && (!Number.
   finish(1, { error: "Usage: wait.mjs <jobId> [--timeout <positive seconds>]" });
 const started = Date.now();
 let seen = false, lastOwnerCheck = -Infinity, lastProgress = started, lastPhase, lastKey, owner, missingSince;
-let lastVerifyStep, timeoutWarned = false, parseErrorSince, parseRetry;
-const readRecord = () => JSON.parse(fs.readFileSync(jobs + jobId + ".json", "utf8"));
-const checkOwner = () => {
-  if (!owner || Date.now() - lastOwnerCheck < 2000) return;
+let lastVerifyStep, timeoutWarned = false, parseErrorSince, parseRetry, missingRetry, ownerRetry, runningRecord, lastVersion;
+const readRecord = () => JSON.parse(fs.readFileSync(jobFile, "utf8"));
+const recordVersion = () => {
+  try {
+    const { ino, size, mtimeNs, ctimeNs } = fs.statSync(jobFile, { bigint: true });
+    return ino + ":" + size + ":" + mtimeNs + ":" + ctimeNs;
+  } catch { return undefined; }
+};
+const checkOwner = (scheduled = false) => {
+  if (!owner || (!scheduled && Date.now() - lastOwnerCheck < 2000)) return;
   lastOwnerCheck = Date.now();
+  clearTimeout(ownerRetry);
   let error;
   if (typeof owner.heartbeat_file === "string" && /^[A-Za-z0-9._-]+$/.test(owner.heartbeat_file)) {
     const ttl = Number.isFinite(owner.heartbeat_ttl_ms) && owner.heartbeat_ttl_ms > 0 ? owner.heartbeat_ttl_ms : 60000;
-    let alive = false;
-    try { alive = Date.now() - fs.statSync(root + owner.heartbeat_file).mtimeMs <= ttl; } catch {}
-    if (!alive) error = "Supervisor heartbeat expired (process may have exited or suspended)";
+    let remaining = -1;
+    try { remaining = fs.statSync(root + owner.heartbeat_file).mtimeMs + ttl - Date.now(); } catch {}
+    if (remaining < 0) error = "Supervisor heartbeat expired (process may have exited or suspended)";
+    else ownerRetry = setTimeout(() => checkOwner(true), Math.min(remaining + 1, 60000));
   } else if (Number.isInteger(owner.owner_pid) && owner.owner_pid > 0) {
     try { process.kill(owner.owner_pid, 0); }
     catch (err) {
@@ -61,66 +70,79 @@ const checkOwner = () => {
     finish(2, { job_id: jobId, status: "orphaned", error });
   }
 };
-const tick = () => {
+const timeoutWarningRemaining = (record, now) => {
+  const timeoutSec = Number.isFinite(record.timeout_seconds) && record.timeout_seconds > 0 ? record.timeout_seconds : 0;
+  const deadlineAt = Number.isFinite(record.deadline_at) ? record.deadline_at
+    : timeoutSec > 0 && Number.isFinite(record.started_at) ? record.started_at + timeoutSec * 1000 : NaN;
+  const remainingSec = Math.max(0, Math.ceil((deadlineAt - now) / 1000));
+  const warnWindow = Math.min(600, Math.floor(timeoutSec * 0.2));
+  return remainingSec <= warnWindow ? remainingSec : 0;
+};
+const reportProgress = (record, now) => {
+  const phase = record.phase ?? "-";
+  const verifyStep = typeof record.verify_step === "string" ? record.verify_step : "";
+  const filesTouched = Number.isInteger(record.files_touched_count) && record.files_touched_count > 0 ? record.files_touched_count : 0;
+  const remainingSec = timeoutWarningRemaining(record, now);
+  const nearTimeout = remainingSec > 0;
+  const phaseUrgent = record.phase !== lastPhase && ["reconnecting", "finalizing"].includes(record.phase);
+  const verifyMilestone = phase === "verifying" && (lastPhase !== "verifying" || verifyStep && verifyStep !== lastVerifyStep);
+  const timeoutMilestone = nearTimeout && !timeoutWarned;
+  const urgent = phaseUrgent || verifyMilestone || timeoutMilestone;
+  lastPhase = record.phase;
+  lastVerifyStep = verifyStep;
+  if (timeoutMilestone) timeoutWarned = true;
+  if (!urgent && now - lastProgress < 60000) return;
+  lastProgress = now;
+  const cmdElapsedSec = Number.isFinite(record.command_started_at)
+    ? Math.max(0, Math.floor((now - record.command_started_at) / 1000)) : 0;
+  const repeatCount = Number.isInteger(record.command_repeat_count) ? record.command_repeat_count : 0;
+  const repeatElapsedSec = Number.isFinite(record.command_repeat_since)
+    ? Math.max(0, Math.floor((now - record.command_repeat_since) / 1000)) : 0;
+  const elapsedSec = Math.max(0, Math.floor((now - (record.started_at ?? started)) / 1000));
+  const act = String(record.current_activity ?? "").replace(/\\s+/g, " ").slice(0, 120).replace(/[\\uD800-\\uDBFF]$/, "");
+  const reconnects = record.reconnect_count ?? 0;
+  const key = phase + "\\0" + act + "\\0" + reconnects + "\\0" + verifyStep + "\\0" + filesTouched;
+  const isFull = urgent || key !== lastKey;
+  const reconnectText = reconnects > 0 ? " reconnects=" + reconnects : "";
+  const filesText = filesTouched > 0 ? " files=" + filesTouched : "";
+  const verifyTag = !isFull && verifyStep ? " verify=" + verifyStep : "";
+  const activityAt = typeof record.last_activity_at === "string" ? Date.parse(record.last_activity_at) : NaN;
+  const notes = [];
+  if (cmdElapsedSec >= 600) notes.push("same cmd " + Math.floor(cmdElapsedSec / 60) + "m");
+  if (repeatCount >= 5 || repeatCount >= 3 && repeatElapsedSec >= 300)
+    notes.push("repeated x" + repeatCount + (repeatElapsedSec >= 60 ? " over " + Math.floor(repeatElapsedSec / 60) + "m" : ""));
+  if (nearTimeout) notes.push("timeout in " + (remainingSec >= 120 ? Math.ceil(remainingSec / 60) + "m" : remainingSec + "s"));
+  if (!phaseUrgent && Number.isFinite(activityAt)) {
+    const idleSec = Math.max(0, Math.floor((now - activityAt) / 1000));
+    if (idleSec >= 600) notes.push("idle " + idleSec + "s; possible stall");
+    else if (key === lastKey) notes.push("idle " + idleSec + "s");
+  }
+  const line = isFull
+    ? "[commandcodex] " + elapsedSec + "s phase=" + phase + reconnectText + filesText + (act ? " " + act : "")
+    : "[hb] " + elapsedSec + "s " + phase + reconnectText + verifyTag + filesText;
+  fs.writeSync(2, line + (notes.length ? " (" + notes.join("; ") + ")" : "") + "\\n");
+  lastKey = key;
+};
+const tick = (fromWatcher = false) => {
+  const version = recordVersion();
+  if (fromWatcher && version !== undefined && version === lastVersion) return;
   const now = Date.now();
   try {
     const record = readRecord();
+    lastVersion = version;
     parseErrorSince = undefined;
     clearTimeout(parseRetry);
+    clearTimeout(missingRetry);
     seen = true;
     owner = { heartbeat_file: record.heartbeat_file, heartbeat_ttl_ms: record.heartbeat_ttl_ms, owner_pid: record.owner_pid };
     missingSince = undefined;
     if (record.status !== "running") finish(0, record.brief ?? record);
-    const phase = record.phase ?? "-";
-    const verifyStep = typeof record.verify_step === "string" ? record.verify_step : "";
-    const filesTouched = Number.isInteger(record.files_touched_count) && record.files_touched_count > 0 ? record.files_touched_count : 0;
-    const timeoutSec = Number.isFinite(record.timeout_seconds) && record.timeout_seconds > 0 ? record.timeout_seconds : 0;
-    const deadlineAt = Number.isFinite(record.deadline_at) ? record.deadline_at
-      : timeoutSec > 0 && Number.isFinite(record.started_at) ? record.started_at + timeoutSec * 1000 : NaN;
-    const remainingSec = Math.max(0, Math.ceil((deadlineAt - now) / 1000));
-    const warnWindow = timeoutSec > 0 ? Math.min(600, Math.floor(timeoutSec * 0.2)) : 0;
-    const nearTimeout = remainingSec > 0 && remainingSec <= warnWindow;
-    const cmdElapsedSec = Number.isFinite(record.command_started_at)
-      ? Math.max(0, Math.floor((now - record.command_started_at) / 1000)) : 0;
-    const repeatCount = Number.isInteger(record.command_repeat_count) ? record.command_repeat_count : 0;
-    const repeatElapsedSec = Number.isFinite(record.command_repeat_since)
-      ? Math.max(0, Math.floor((now - record.command_repeat_since) / 1000)) : 0;
-    const phaseUrgent = record.phase !== lastPhase && ["reconnecting", "finalizing"].includes(record.phase);
-    const verifyMilestone = phase === "verifying" && (lastPhase !== "verifying" || verifyStep && verifyStep !== lastVerifyStep);
-    const timeoutMilestone = nearTimeout && !timeoutWarned;
-    const urgent = phaseUrgent || verifyMilestone || timeoutMilestone;
-    lastPhase = record.phase;
-    lastVerifyStep = verifyStep;
-    if (timeoutMilestone) timeoutWarned = true;
-    if (urgent || now - lastProgress >= 60000) {
-      lastProgress = now;
-      const elapsedSec = Math.max(0, Math.floor((now - (record.started_at ?? started)) / 1000));
-      const act = String(record.current_activity ?? "").replace(/\\s+/g, " ").slice(0, 120).replace(/[\\uD800-\\uDBFF]$/, "");
-      const reconnects = record.reconnect_count ?? 0;
-      const key = phase + "\\0" + act + "\\0" + reconnects + "\\0" + verifyStep + "\\0" + filesTouched;
-      const isFull = urgent || key !== lastKey;
-      const reconnectText = reconnects > 0 ? " reconnects=" + reconnects : "";
-      const filesText = filesTouched > 0 ? " files=" + filesTouched : "";
-      const verifyTag = !isFull && verifyStep ? " verify=" + verifyStep : "";
-      const activityAt = typeof record.last_activity_at === "string" ? Date.parse(record.last_activity_at) : NaN;
-      const notes = [];
-      if (cmdElapsedSec >= 600) notes.push("same cmd " + Math.floor(cmdElapsedSec / 60) + "m");
-      if (repeatCount >= 5 || repeatCount >= 3 && repeatElapsedSec >= 300)
-        notes.push("repeated x" + repeatCount + (repeatElapsedSec >= 60 ? " over " + Math.floor(repeatElapsedSec / 60) + "m" : ""));
-      if (nearTimeout) notes.push("timeout in " + (remainingSec >= 120 ? Math.ceil(remainingSec / 60) + "m" : remainingSec + "s"));
-      if (!phaseUrgent && Number.isFinite(activityAt)) {
-        const idleSec = Math.max(0, Math.floor((now - activityAt) / 1000));
-        if (idleSec >= 600) notes.push("idle " + idleSec + "s; possible stall");
-        else if (key === lastKey) notes.push("idle " + idleSec + "s");
-      }
-      const line = isFull
-        ? "[commandcodex] " + elapsedSec + "s phase=" + phase + reconnectText + filesText + (act ? " " + act : "")
-        : "[hb] " + elapsedSec + "s " + phase + reconnectText + verifyTag + filesText;
-      fs.writeSync(2, line + (notes.length ? " (" + notes.join("; ") + ")" : "") + "\\n");
-      lastKey = key;
-    }
+    runningRecord = record;
+    reportProgress(record, now);
     checkOwner();
   } catch (err) {
+    lastVersion = undefined;
+    runningRecord = undefined;
     if (err instanceof SyntaxError) {
       parseErrorSince ??= now;
       const retryMs = 2000 - (now - parseErrorSince);
@@ -137,6 +159,8 @@ const tick = () => {
         checkOwner();
         if (now - missingSince >= 5000) finish(1, { job_id: jobId, error: "Job file disappeared while waiting" });
       }
+      clearTimeout(missingRetry);
+      missingRetry = setTimeout(tick, Math.max(1, 5000 - (now - (missingSince ?? started))));
     }
   }
   if (!seen && parseErrorSince === undefined && now - started >= 5000) finish(1, { job_id: jobId, error: "Job file did not appear within 5s" });
@@ -145,13 +169,20 @@ const tick = () => {
 let watched = false, poll;
 const pollForUpdates = () => {
   clearInterval(poll);
-  poll = setInterval(tick, watched ? 2000 : 500);
+  poll = setInterval(tick, watched ? 10000 : 500);
 };
 try {
-  fs.watch(jobs, tick).on("error", () => { watched = false; pollForUpdates(); });
+  const watcher = fs.watch(jobs, (_event, name) => { if (!name || name === jobId + ".json") tick(true); });
+  watcher.on("error", () => { watcher.close(); watched = false; pollForUpdates(); tick(); });
   watched = true;
 } catch {}
 pollForUpdates();
+setInterval(() => {
+  if (!runningRecord) return;
+  const now = Date.now();
+  if (now - lastProgress >= 60000 || (!timeoutWarned && timeoutWarningRemaining(runningRecord, now) > 0)) tick();
+}, 1000);
+if (timeout !== undefined) setTimeout(tick, Math.min(Math.ceil(timeout * 1000) + 1, 2147483647));
 tick();
 `;
 

@@ -33,6 +33,10 @@ export interface ReviewResult {
   summary?: string;
   findings: ReviewFinding[];
   parse_error?: string;
+  finding_counts?: Record<ReviewFinding["severity"], number>;
+  findings_truncated?: boolean;
+  summary_truncated?: boolean;
+  detail_hint?: string;
 }
 export interface ReviewScope {
   base_ref?: string;
@@ -161,6 +165,7 @@ export interface SessionBinding {
   session_id: string;
   cwd: string;
   turn_count: number;
+  turn_high_water?: number;
   last_job_id: string;
   latest_job_id?: string;
   last_session_turn_job_id?: string;
@@ -308,7 +313,7 @@ export interface DriverExitResult {
 
 export interface DriverCallbacks {
   onActivity?: () => void;
-  onSpawned?: (pid: number | undefined) => void;
+  onSpawned?: (pid: number | undefined, identity?: string | null) => void;
   onLineTruncated?: () => void;
   onStdoutLine: (line: string, truncated?: boolean) => void;
   onStderrChunk: (chunk: string) => void;
@@ -319,10 +324,16 @@ export interface WorkerCancelOptions {
   knownMembers?: Array<{ pid: number; identity: string }>;
 }
 
+export interface WorkerProcessRef {
+  pid: number;
+  identity?: string;
+}
+
 export interface WorkerHandle {
   readonly pid: number | undefined;
   cancel: (graceMs?: number, options?: WorkerCancelOptions) => boolean | void;
   forceKill?: (options?: WorkerCancelOptions) => boolean | void;
+  disconnect?: () => void;
 }
 
 export interface DriverHealth {

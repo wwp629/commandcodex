@@ -11,6 +11,7 @@ const bindingSchema = z.object({
   session_id: z.string().trim().min(1),
   cwd: z.string().min(1),
   turn_count: z.number().int().nonnegative(),
+  turn_high_water: z.number().int().nonnegative().optional(),
   last_job_id: z.string(),
   latest_job_id: z.string().optional(),
   last_session_turn_job_id: z.string().optional(),
@@ -43,6 +44,13 @@ function writeFileAtomic(filePath: string, content: string): void {
     try { fs.unlinkSync(tmpPath); } catch {}
     throw err;
   }
+}
+
+function preserveTurnHighWater(binding: SessionBinding, previous?: SessionBinding): SessionBinding {
+  const prior = previous?.worker === binding.worker && previous.session_id === binding.session_id
+    ? previous.turn_high_water : undefined;
+  if (prior === undefined && binding.turn_high_water === undefined) return binding;
+  return { ...binding, turn_high_water: Math.max(prior ?? 0, binding.turn_high_water ?? 0, binding.turn_count) };
 }
 
 /**
@@ -105,7 +113,7 @@ export class BindingStore {
           throw new Error(`Worker session is already bound to conversation "${existing.conversation_id}"`);
         }
       }
-      map[validated.conversation_id] = validated;
+      map[validated.conversation_id] = preserveTurnHighWater(validated, map[validated.conversation_id]);
       this.saveMap(map);
     });
   }
@@ -120,7 +128,7 @@ export class BindingStore {
           binding.session_id !== map[conversationId].session_id) {
         throw new Error("Binding updates cannot change pairing identity; use set instead");
       }
-      map[conversationId] = binding;
+      map[conversationId] = preserveTurnHighWater(binding, map[conversationId]);
       this.saveMap(map);
     });
   }
@@ -141,6 +149,10 @@ export class BindingStore {
 
   listStrict(): SessionBinding[] {
     return this.listBindings("strict");
+  }
+
+  withStrictBindings<T>(action: (bindings: SessionBinding[]) => T): T {
+    return withFileLock(this.filePath + ".lock", () => action(Object.values(this.loadMap("strict"))));
   }
 
   private listBindings(mode: "tolerant" | "strict"): SessionBinding[] {

@@ -12,9 +12,9 @@ import type { DriverRegistry } from "../drivers/driver.js";
 import { JsonlStreamParser } from "../drivers/jsonl-parser.js";
 import { createDriverRegistry } from "../drivers/registry.js";
 import { BindingStore } from "../store/binding-store.js";
-import { isDarwinNativeProbeAvailable, isProcessAlive, isProcessGroupAlive } from "../store/file-lock.js";
+import { isDarwinNativeProbeAvailable, isProcessAlive, isProcessGroupAlive } from "../store/process-identity.js";
 import { RunStore, aggregateConversationUsage, historyRow } from "../store/run-store.js";
-import type { AppConfig, ConversationUsageStats, JobBrief, JobMeta, ParsedEvent } from "../types.js";
+import type { AppConfig, ConversationUsageStats, JobBrief, JobMeta, ParsedEvent, SessionBinding } from "../types.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -355,13 +355,13 @@ export function runGc(
   }
 
   const store = new RunStore(config.runsDir, config.maxLogBytes);
+  const bindings = new BindingStore(config.bindingsFile);
   const protectedIds = new Set<string>();
+  const references = (binding: SessionBinding) =>
+    [binding.last_job_id, binding.latest_job_id, binding.last_session_turn_job_id, binding.last_session_usage_job_id];
   try {
-    for (const b of new BindingStore(config.bindingsFile).listStrict()) {
-      if (b.last_job_id) protectedIds.add(b.last_job_id);
-      if (b.latest_job_id) protectedIds.add(b.latest_job_id);
-      if (b.last_session_turn_job_id) protectedIds.add(b.last_session_turn_job_id);
-      if (b.last_session_usage_job_id) protectedIds.add(b.last_session_usage_job_id);
+    for (const binding of bindings.listStrict()) {
+      for (const id of references(binding)) if (id) protectedIds.add(id);
     }
   } catch (err) {
     console.error(`[commandcodex] GC refused to delete runs because bindings could not be read (${config.bindingsFile}):`, err instanceof Error ? err.message : String(err));
@@ -410,15 +410,24 @@ export function runGc(
   for (const id of targets) {
     const dir = path.join(config.runsDir, id);
     const bytes = dirSizeBytes(dir);
-    const meta = readRun(id);
-    if (!meta) continue;
-    if (protectedIds.has(id) || meta.status === "running") {
-      protectedCount++;
-      continue;
+    try {
+      const recheck = (current: SessionBinding[]) => {
+        const meta = readRun(id);
+        if (!meta) return;
+        if (meta.status === "running" || current.some((binding) => references(binding).includes(id))) {
+          protectedCount++;
+          return;
+        }
+        if (!options.dryRun) fs.rmSync(dir, { recursive: true, force: true });
+        freedBytes += bytes;
+        removed++;
+      };
+      if (options.dryRun) recheck(bindings.listStrict());
+      else bindings.withStrictBindings(recheck);
+    } catch (err) {
+      console.error("[commandcodex] GC stopped while rechecking or removing " + id + ":", err instanceof Error ? err.message : String(err));
+      return 1;
     }
-    if (!options.dryRun) fs.rmSync(dir, { recursive: true, force: true });
-    freedBytes += bytes;
-    removed++;
   }
 
   const prefix = options.dryRun ? "[dry-run] Would remove" : "Removed";

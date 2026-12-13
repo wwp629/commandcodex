@@ -1,27 +1,15 @@
-import { execFile, spawn } from "node:child_process";
+import { execFile } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
 import { buildAugmentedEnv, readCodexConfigDefaults, resolveBinary } from "../config.js";
 import { shellQuote } from "./shell-quote.js";
-import {
-  createBoundedLineReader,
-  forceKillProcessGroup,
-  killProcessGroup,
-} from "./process-group.js";
-import {
-  isProcessAlive,
-  isProcessGroupAlive,
-  readProcessIdentity,
-  snapshotProcessGroupMembers,
-  type ProcessGroupMemberSnapshot,
-} from "../store/file-lock.js";
+import { startSubprocess } from "./subprocess.js";
 import type {
   DriverCallbacks,
   DriverCapabilities,
   DriverHealth,
   PermissionMode,
-  WorkerCancelOptions,
   WorkerDriver,
   WorkerHandle,
   WorkerRunRequest,
@@ -312,124 +300,10 @@ export class CodexExecDriver implements WorkerDriver {
     const env = buildAugmentedEnv(req.env ?? process.env);
     const resolved = resolveBinary(this.codexBin, env.PATH) ?? this.codexBin;
     const args = this.argsForRequest(req, env);
-    const stdout = createBoundedLineReader((line, truncated) => {
-      if (truncated) callbacks.onLineTruncated?.();
-      if (line.trim().length > 0) callbacks.onStdoutLine(line, truncated);
-    }, this.maxLineBytes);
-
-    const child = spawn(resolved, args, {
-      cwd: req.cwd,
-      env,
-      detached: true,
-      stdio: ["pipe", "pipe", "pipe"],
-    });
-
-    const pidIdentity = readProcessIdentity(child.pid);
-    callbacks.onSpawned?.(child.pid);
-
-    let exited = false;
-    let leaderExited = false;
-    let knownMembers: ProcessGroupMemberSnapshot[] = [];
-    let pipeDrainTimedOut = false;
-    let killTimer: NodeJS.Timeout | undefined;
-    let drainTimer: NodeJS.Timeout | undefined;
-
-    const finish = (
-      exitCode: number | null,
-      signal: string | null,
-      error?: string,
-    ): void => {
-      if (exited) return;
-      exited = true;
-      clearTimeout(drainTimer);
-      if (killTimer) {
-        clearTimeout(killTimer);
-        killTimer = undefined;
-      }
-      stdout.flush();
-      callbacks.onExit({ exitCode, signal, error, ...(pipeDrainTimedOut && { pipeDrainTimedOut }) });
-    };
-
-    child.stdout.on("data", (chunk: Buffer) => {
-      callbacks.onActivity?.();
-      stdout.push(chunk);
-    });
-
-    child.stderr.setEncoding("utf8");
-    child.stderr.on("data", (chunk: string) => {
-      callbacks.onStderrChunk(chunk);
-    });
-
-    child.on("error", (err: Error) => {
-      finish(null, null, `Failed to spawn codex (${resolved}): ${err.message}`);
-    });
-
-    child.on("exit", (code, signal) => {
-      leaderExited = true;
-      if (exited) return;
-      drainTimer = setTimeout(() => {
-        pipeDrainTimedOut = true;
-        child.stdout.destroy();
-        child.stderr.destroy();
-        finish(code, signal);
-      }, 250);
-      drainTimer.unref();
-    });
-    child.on("close", (code, signal) => {
-      finish(code, signal);
-    });
-
-    child.stdin.on("error", () => {
-      // Ignore EPIPE if child exits before consuming stdin.
-    });
-    child.stdin.write(req.prompt);
-    child.stdin.end();
-
-    const mergeMembers = (extra?: ProcessGroupMemberSnapshot[]) => {
-      if (!extra?.length) return;
-      const merged = new Map<number, ProcessGroupMemberSnapshot>();
-      for (const member of [...knownMembers, ...extra]) merged.set(member.pid, member);
-      knownMembers = [...merged.values()];
-    };
-    const captureMembers = () => {
-      if (leaderExited || !child.pid || !pidIdentity) return;
-      mergeMembers(snapshotProcessGroupMembers(child.pid, pidIdentity));
-    };
-
-    return {
-      pid: child.pid,
-      cancel: (graceMs?: number, options?: WorkerCancelOptions) => {
-        if (exited) return true;
-        if (options?.knownMembers !== undefined) mergeMembers(options.knownMembers);
-        else captureMembers();
-        if (killTimer) clearTimeout(killTimer);
-        killTimer = killProcessGroup(child.pid, graceMs, {
-          expectedIdentity: pidIdentity,
-          strictIdentity: true,
-          knownMembers,
-        });
-        if (killTimer) return true;
-        if (child.pid && (isProcessAlive(child.pid, pidIdentity) ||
-            isProcessGroupAlive(child.pid, pidIdentity) ||
-            knownMembers.some((member) => isProcessAlive(member.pid, member.identity)))) {
-          return false;
-        }
-        return true;
-      },
-      forceKill: (options?: WorkerCancelOptions) => {
-        if (killTimer) {
-          clearTimeout(killTimer);
-          killTimer = undefined;
-        }
-        if (options?.knownMembers !== undefined) mergeMembers(options.knownMembers);
-        else if (!exited) captureMembers();
-        return forceKillProcessGroup(child.pid, {
-          expectedIdentity: pidIdentity,
-          strictIdentity: true,
-          knownMembers,
-        });
-      },
-    };
+    return startSubprocess({
+      executable: resolved, args, cwd: req.cwd, env, prompt: req.prompt,
+      maxLineBytes: this.maxLineBytes, workerLabel: "codex", skipBlankLines: true,
+    }, callbacks);
   }
 
   async checkHealth(baseEnv: NodeJS.ProcessEnv = process.env): Promise<DriverHealth> {

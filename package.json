@@ -11,6 +11,7 @@
     "prepack": "npm run build",
     "build": "tsc -p tsconfig.json",
     "build:test": "tsc -p tsconfig.test.json",
+    "test:fast": "npm run build && npm run build:test && node --test dist-test/test/binding-store.test.js dist-test/test/codex-driver.test.js dist-test/test/config.test.js dist-test/test/generic-driver.test.js dist-test/test/git-inspector.test.js dist-test/test/hook-inject.test.js dist-test/test/jsonl-parser.test.js dist-test/test/process-group.test.js dist-test/test/run-store.test.js dist-test/test/session-hooks.test.js dist-test/test/v05-cli.test.js dist-test/test/v20-installer.test.js dist-test/test/watch.test.js",
     "test": "npm run build && npm run build:test && node --test dist-test/test/*.test.js",
     "install:agy": "npm run build && node scripts/install-agy.mjs"
   },

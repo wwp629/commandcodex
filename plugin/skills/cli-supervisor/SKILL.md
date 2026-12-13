@@ -7,12 +7,12 @@ description: Collaborate serially with a persistent paired Codex CLI session thr
 
 ## 派工
 
-1. AGY 定架构、接口、UI 与验收。≤50 行、1–2 文件的小修直接闭环。多文件实现或批跑走 `worker_send`，一条 conversation 串行绑定一个 worker。单轮宜为 1–2 个目标、4–8 个文件、5–15 分钟。
-2. 传 `conversation_id`、`cwd`、`allowed_paths` 和精确规格。首轮 `context_packet` 可含 `goal` / `decisions` / `constraints` / `files` / `verify_commands`，写明本地二进制、venv、可写临时目录、离线依赖。后续沿用绑定，明确换上下文才传 `new_session:true`。
-3. 每轮顶层传 `acceptance_criteria`、`verify_commands` 和 `on_failure`。`diagnose_and_fix` 在范围内最多三次定向修复。`report` 给源码、可证伪根因和量化证据。按任务闭环并报告实跑结果。算法、阈值和评分附 3–5 行 Self-Audit，覆盖边界与真实样本。
-4. 编码省略 `permission_mode`、`model`、`reasoning_effort`，继承本机配置。只读讨论可传 `permission_mode:"read-only"`，恢复编码时省略。`workspace-write` 下 `network_access:true` 同时放行一般网络和回环。
-5. 用原生 `apply_patch` 手改源码，避免无关文件、注释和防御性抽象。验证直跑真实工作区与本地二进制，禁止 bwrap 只读层、tmpfs 或临时副本。gitignored 构建产物不计入手工越界，禁止复制 `node_modules`、擅自提交、推送、改写历史或暂存秘密。下载、常驻进程和重试须有超时与清理。逐轮跑定向验证，封版再跑全仓。
-6. 中大型任务传 `async:true` 或 `wait_seconds:0`，小任务可等 45–55s。`timeout_seconds` 默认 3600，0 关闭。`idle_timeout_seconds` 默认 0，可按需设 600。
+1. AGY 定架构、接口、UI 与验收；≤50 行、1–2 文件的小修直接本地闭环。大改走 `worker_send`，一条 conversation 串行绑定一个 worker，单轮控制在 1–2 个目标、2–6 个文件。
+2. **上下文裁剪与单跳批读**（参照 `codex-review` 省往返原则）：AGY 派工必须写明精确改动文件路径、关键符号名与起止行号，连同 `allowed_paths`、`acceptance_criteria`、`verify_commands` 和 `on_failure` 一次性给足；`context_packet.constraints` 预埋环境避坑项（本地二进制、venv、可写临时目录及 `macOS realpathSync.native` 路径约定），避免 Codex 开局 20+ 次 `sed/nl/rg` 盲扫或撞沙箱试错。后续续用同一绑定，明确换新主题才传 `new_session:true`。
+3. **测试分层与严禁过程跑全量**：调试与单轮 `verify_commands` 仅限编译检查与 `--test-name-pattern` / 单一受影响测试文件（<10s 级），**过程绝不允许运行全仓 `npm test` 或重复重跑无关慢测试套件**；全仓回归仅在全部波次收尾时由 AGY 运行一次。`diagnose_and_fix` 范围内最多三次定向修复，`report` 需给源码、可证伪根因与量化证据；算法/阈值改动附 3–5 行 Self-Audit。
+4. 编码省略 `permission_mode`、`model`、`reasoning_effort` 继承本机配置（不靠降思考等级换速度，只靠单条批读 + 连续 `apply_patch` 压缩 RTT 往返）。只读讨论可传 `permission_mode:"read-only"`，恢复编码时省略。`workspace-write` 下 `network_access:true` 同时放行一般网络和回环。
+5. 用原生 `apply_patch` 手改源码，避免无关注释和防御性抽象。验证直跑真实工作区与本地二进制，禁止 bwrap 只读层、tmpfs 或临时副本。gitignored 构建产物不计越界，禁止复制 `node_modules`、擅自提交/推送/改写历史或暂存秘密。涉及跨进程信号、进程探针或跨目录读写的验证按所需权限直接执行，避免受限沙箱挂掉重跑；下载与常驻进程需自带超时与清理。
+6. 中大型任务传 `async:true` 或 `wait_seconds:0`，小任务可等 45–55s。`timeout_seconds` 默认 3600，`idle_timeout_seconds` 默认 0（可按需设 600）。
 
 ### 前端几何自检
 

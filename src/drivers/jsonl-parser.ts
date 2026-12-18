@@ -115,7 +115,7 @@ function parseUsage(raw: unknown): TokenUsage | undefined {
   const rec = asRecord(raw);
   if (!rec) return undefined;
   const input = asNumber(rec.input_tokens);
-  const cached = asNumber(rec.cached_input_tokens);
+  const cached = asNumber(rec.cached_input_tokens) ?? asNumber(rec.cache_read_input_tokens);
   const output = asNumber(rec.output_tokens);
   if (input === undefined && cached === undefined && output === undefined) {
     return undefined;
@@ -149,6 +149,8 @@ export class JsonlStreamParser {
   private oversizedAgentMessageTruncated = false;
   private latestAgentMessageTruncated = false;
   private readonly pendingBwrapCommands = new Map<string, "single" | "compound">();
+  private readonly pendingToolCommands = new Map<string, string>();
+  private readonly pendingToolFiles = new Map<string, string[]>();
   private isolatedBwrapConfirmed = false;
   private turnFailed = false;
   private turnCompleted = false;
@@ -306,7 +308,10 @@ export class JsonlStreamParser {
     }
 
     const obj = asRecord(parsed);
-    if ((asRecord(obj?.item) ?? obj)?.type !== "reasoning") {
+    const assistantContent = asString(obj?.type) === "assistant" ? asRecord(obj?.message)?.content : undefined;
+    const isCodeBuddyThinking = Array.isArray(assistantContent) &&
+      assistantContent.some((entry) => asString(asRecord(entry)?.type) === "thinking");
+    if ((asRecord(obj?.item) ?? obj)?.type !== "reasoning" && !isCodeBuddyThinking) {
       this.captureRawLine(line, parsed !== null && typeof parsed === "object");
     }
     if (!obj) {
@@ -371,6 +376,41 @@ export class JsonlStreamParser {
       const warnMsg = asString(obj.message) ?? asString(obj.text) ?? "worker warning";
       pushBounded(this.recentActivity, `warning: ${warnMsg}`, MAX_ACTIVITY);
       return { kind: "warning", timestamp, text: warnMsg, raw: obj };
+    }
+
+    if (type === "system") {
+      if (asString(obj.subtype) === "init") {
+        pushBounded(this.recentActivity, `session started${sessionId ? `: ${sessionId}` : ""}`, MAX_ACTIVITY);
+        return { kind: "thread_started", timestamp, sessionId, raw: obj };
+      }
+      return { kind: "unknown", timestamp, sessionId, raw: obj };
+    }
+
+    if (type === "assistant" && Array.isArray(assistantContent)) {
+      return this.parseCodeBuddyAssistant(obj, assistantContent, timestamp);
+    }
+
+    if (type === "user" && Array.isArray(asRecord(obj.message)?.content)) {
+      return this.parseCodeBuddyUser(obj, asRecord(obj.message)!.content as unknown[], timestamp, sessionId);
+    }
+
+    if (type === "result") {
+      if (obj.is_error === true || asString(obj.subtype) === "error") {
+        this.turnFailed = true;
+        const errMsg = asString(obj.result) ?? asString(asRecord(obj.error)?.message) ?? asString(obj.error) ?? "Worker result error";
+        pushBounded(this.errors, errMsg, MAX_ERRORS);
+        pushBounded(this.recentActivity, `error: ${errMsg}`, MAX_ACTIVITY);
+        return { kind: "turn_failed", timestamp, sessionId, usage, text: errMsg, raw: obj };
+      }
+      this.turnCompleted = true;
+      const resText = asString(obj.result);
+      if (resText?.trim() && !this.lastAgentMessage) this.lastAgentMessage = resText;
+      pushBounded(this.recentActivity, "turn completed", MAX_ACTIVITY);
+      return { kind: "turn_completed", timestamp, sessionId, usage, text: resText, raw: obj };
+    }
+
+    if (type === "ai-title") {
+      return { kind: "unknown", timestamp, sessionId, raw: obj };
     }
 
     if (type.startsWith("item.") || asRecord(obj.item) || type === "reasoning") {
@@ -565,6 +605,128 @@ export class JsonlStreamParser {
       status,
       raw: obj,
     };
+  }
+
+  private setBoundedPending<T>(map: Map<string, T>, key: string, value: T): void {
+    map.delete(key);
+    map.set(key, value);
+    const oldest = map.keys().next().value;
+    if (map.size > 200 && oldest !== undefined) map.delete(oldest);
+  }
+
+  private formatCommandLabel(command: string, exitCode?: number): string {
+    const compactCmd = command.replace(/\s+/g, " ").trim();
+    const clippedCmd = compactCmd.length > 180 ? `${compactCmd.slice(0, 177)}...` : compactCmd;
+    return exitCode !== undefined ? `${clippedCmd} (exit ${exitCode})` : clippedCmd;
+  }
+
+  private parseCodeBuddyAssistant(
+    obj: Record<string, unknown>,
+    content: unknown[],
+    timestamp: string,
+  ): ParsedEvent {
+    let lastText: string | undefined;
+    let lastThinking: string | undefined;
+    for (const entry of content) {
+      const block = asRecord(entry);
+      if (!block) continue;
+      const blockType = asString(block.type);
+      if (blockType === "thinking") {
+        const thinking = asString(block.thinking);
+        if (thinking) {
+          lastThinking = thinking;
+          this.captureReasoning(thinking, asString(obj.uuid));
+          pushBounded(this.recentActivity, "thinking", MAX_ACTIVITY);
+        }
+      } else if (blockType === "text") {
+        const text = asString(block.text);
+        if (text) {
+          lastText = text;
+          this.lastAgentMessage = text;
+          if (text.trim()) this.latestAgentMessageTruncated = false;
+          pushBounded(this.recentActivity, `message: ${text.slice(0, 140)}`, MAX_ACTIVITY);
+        }
+      } else if (blockType === "tool_use") {
+        const toolId = asString(block.id);
+        const toolName = asString(block.name);
+        const input = asRecord(block.input);
+        if (toolName === "Bash") {
+          const cmd = asString(input?.command);
+          if (cmd) {
+            if (toolId) {
+              this.setBoundedPending(this.pendingToolCommands, toolId, cmd);
+              const bwrap = classifyIsolatedBwrap(cmd);
+              if (bwrap) this.setBoundedPending(this.pendingBwrapCommands, toolId, bwrap);
+              else this.pendingBwrapCommands.delete(toolId);
+            }
+            pushBounded(this.recentActivity, `cmd: ${this.formatCommandLabel(cmd).slice(0, 140)}`, MAX_ACTIVITY);
+            return { kind: "command", timestamp, itemId: toolId, command: cmd, status: "in_progress", raw: obj };
+          }
+        } else if (toolName === "Edit" || toolName === "Write" || toolName === "MultiEdit" || toolName === "NotebookEdit") {
+          const fp = asString(input?.file_path) ?? asString(input?.path) ?? asString(input?.notebook_path);
+          if (fp) {
+            if (toolId) this.setBoundedPending(this.pendingToolFiles, toolId, [fp]);
+            return { kind: "file_change", timestamp, itemId: toolId, files: [fp], status: "in_progress", raw: obj };
+          }
+        }
+      }
+    }
+    if (lastText !== undefined) {
+      return { kind: "agent_message", timestamp, text: lastText, status: "completed", raw: obj };
+    }
+    if (lastThinking !== undefined) {
+      return { kind: "reasoning", timestamp, text: lastThinking, status: "completed", raw: obj };
+    }
+    return { kind: "unknown", timestamp, sessionId: asString(obj.session_id), raw: obj };
+  }
+
+  private parseCodeBuddyUser(
+    obj: Record<string, unknown>,
+    content: unknown[],
+    timestamp: string,
+    sessionId?: string,
+  ): ParsedEvent {
+    for (const entry of content) {
+      const block = asRecord(entry);
+      if (!block || asString(block.type) !== "tool_result") continue;
+      const toolId = asString(block.tool_use_id);
+      const isErr = block.is_error === true;
+      if (toolId && this.pendingToolCommands.has(toolId)) {
+        const cmd = this.pendingToolCommands.get(toolId)!;
+        this.pendingToolCommands.delete(toolId);
+        const outText = extractTextFromContent(block.content) ?? "";
+        const metaExit = asNumber(asRecord(asRecord(block._meta)?.rawResponse)?.exitCode);
+        const textExitMatch = /^Exit Code:\s*(-?\d+)/m.exec(outText);
+        const exitCode = metaExit ?? (textExitMatch ? Number(textExitMatch[1]) : undefined);
+        const bwrap = this.pendingBwrapCommands.get(toolId) ?? classifyIsolatedBwrap(cmd);
+        this.pendingBwrapCommands.delete(toolId);
+        if (bwrap && confirmedIsolatedBwrap(bwrap, exitCode, outText)) {
+          this.isolatedBwrapConfirmed = true;
+        }
+        const label = this.formatCommandLabel(cmd, exitCode);
+        pushUniqueBounded(this.commandsRun, label, MAX_COMMANDS);
+        pushBounded(this.recentActivity, `cmd: ${label.slice(0, 140)}`, MAX_ACTIVITY);
+        return {
+          kind: "command",
+          timestamp,
+          itemId: toolId,
+          command: cmd,
+          ...(exitCode !== undefined ? { exitCode } : {}),
+          status: isErr ? "failed" : "completed",
+          raw: obj,
+        };
+      }
+      if (toolId && this.pendingToolFiles.has(toolId)) {
+        const files = this.pendingToolFiles.get(toolId)!;
+        this.pendingToolFiles.delete(toolId);
+        if (!isErr) {
+          for (const f of files) this.filesTouched.add(f);
+          pushBounded(this.recentActivity, `files: ${files.join(", ").slice(0, 140)}`, MAX_ACTIVITY);
+        }
+        return { kind: "file_change", timestamp, itemId: toolId, files, status: isErr ? "failed" : "completed", raw: obj };
+      }
+    }
+    return { kind: "unknown", timestamp, sessionId, raw: obj };
   }
 
   getSnapshot(): JsonlSnapshot {

@@ -85,7 +85,7 @@ const permissionModeSchema = opt(z.enum(["inherit", "read-only", "workspace-writ
 const conversationIdSchema = opt(z.string()).describe("Injected by hook.");
 const laneSchema = opt(z.string().regex(LANE_PATTERN)).describe("Named worktree lane (max 4 concurrent).");
 const detailSchema = opt(z.enum(["compact", "full"]));
-const workerSchema = opt(z.string()).describe("Default codex.");
+const workerSchema = opt(z.string()).describe("Worker override (defaults to role config or codex).");
 const waitDescription = "Seconds (config, usually 45). COMMANDCODEX_MAX_WAIT_SECONDS caps at 55 by default (5..300).";
 const launchOptions = {
   worker: workerSchema,

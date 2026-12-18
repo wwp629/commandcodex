@@ -27,9 +27,9 @@ Usage:
                                 Remove old run directories (protects running & bound jobs)
   commandcodex list [limit]      List recent worker turns
   commandcodex sessions          List 1:1 Antigravity conversation <-> worker session bindings
-  commandcodex doctor            Inspect Node, Codex CLI, agy CLI, and RunStore health
+  commandcodex doctor            Inspect Node, Codex CLI, CodeBuddy CLI, agy CLI, and RunStore health
   commandcodex config [show|set|unset]
-                                Show or update hot-reloaded role model routing in config.json
+                                Show or update hot-reloaded role worker/model routing in config.json
   commandcodex --help            Show this help message
 `);
 }

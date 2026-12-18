@@ -82,6 +82,7 @@ function installEnv(permissionMode, explicitPermissionMode = false) {
   }
   for (const name of [
     "COMMANDCODEX_CODEX_BIN",
+    "COMMANDCODEX_CODEBUDDY_BIN",
     "COMMANDCODEX_DEFAULT_MODEL",
     "COMMANDCODEX_DEFAULT_WORKER",
     "COMMANDCODEX_EXTRA_ARGS",
@@ -105,7 +106,7 @@ function installEnv(permissionMode, explicitPermissionMode = false) {
     const value = process.env[name];
     if (value === undefined) continue;
     const trimmed = value.trim();
-    const binaryPath = name === "COMMANDCODEX_CODEX_BIN" && (trimmed === "~" || /[\\/]/.test(trimmed));
+    const binaryPath = (name === "COMMANDCODEX_CODEX_BIN" || name === "COMMANDCODEX_CODEBUDDY_BIN") && (trimmed === "~" || /[\\/]/.test(trimmed));
     envBlock[name] = trimmed && (pathKeys.has(name) || binaryPath) ? path.resolve(expandHome(trimmed)) : value;
   }
   return envBlock;

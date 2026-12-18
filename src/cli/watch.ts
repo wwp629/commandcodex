@@ -552,6 +552,7 @@ const DIAGNOSTIC_MCP_ENV_KEYS = new Set([
   "COMMANDCODEX_BINDINGS_FILE",
   "COMMANDCODEX_WORKERS_FILE",
   "COMMANDCODEX_CODEX_BIN",
+  "COMMANDCODEX_CODEBUDDY_BIN",
   "COMMANDCODEX_DEFAULT_WORKER",
   "COMMANDCODEX_DEFAULT_MODEL",
   "COMMANDCODEX_DEFAULT_WAIT_SECONDS",
@@ -704,13 +705,19 @@ export function runConfigCli(config: AppConfig, argv: string[]): number {
       args: argv.slice(1),
       allowPositionals: true,
       options: {
+        worker: { type: "string" },
         effort: { type: "string" },
         profile: { type: "string" },
       },
     });
     const [roleArg, modelArg, ...rest] = parsed.positionals;
     if (rest.length > 0 || !roleArg || !modelArg?.trim() || !WORKER_ROLES.includes(roleArg as WorkerRole)) {
-      console.error("Usage: commandcodex config set <review|execute|fast> <model> [--effort <low|medium|high|xhigh|max>] [--profile <name>]");
+      console.error("Usage: commandcodex config set <review|execute|fast> <model> [--worker <name>] [--effort <low|medium|high|xhigh|max>] [--profile <name>]");
+      return 1;
+    }
+    const worker = parsed.values.worker?.trim();
+    if (parsed.values.worker !== undefined && !worker) {
+      console.error("Invalid --worker: must not be empty");
       return 1;
     }
     const effort = parsed.values.effort?.trim();
@@ -724,6 +731,7 @@ export function runConfigCli(config: AppConfig, argv: string[]): number {
       return 1;
     }
     const updated = saveRoleConfig(configFile, roleArg as WorkerRole, {
+      ...(worker !== undefined ? { worker } : {}),
       model: modelArg.trim(),
       ...(effort !== undefined ? { reasoning_effort: effort as ReasoningEffort } : {}),
       ...(profile !== undefined ? { profile } : {}),
@@ -751,6 +759,6 @@ export function runConfigCli(config: AppConfig, argv: string[]): number {
     return 0;
   }
 
-  console.error("Usage: commandcodex config [show | set <review|execute|fast> <model> [--effort <effort>] [--profile <name>] | unset <review|execute|fast>]");
+  console.error("Usage: commandcodex config [show | set <review|execute|fast> <model> [--worker <name>] [--effort <effort>] [--profile <name>] | unset <review|execute|fast>]");
   return 1;
 }

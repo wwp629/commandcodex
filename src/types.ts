@@ -9,6 +9,7 @@ export type ReviewSessionMode = "paired" | "isolated" | "fresh";
 export const LANE_PATTERN = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 
 export interface RoleModelSpec {
+  worker?: string;
   model?: string;
   reasoning_effort?: ReasoningEffort;
   profile?: string;
@@ -395,6 +396,7 @@ export interface AppConfig {
   defaultWorkspaceNetwork: boolean;
   detachJobs: boolean;
   codexBin: string;
+  codebuddyBin?: string;
   runsDir: string;
   bindingsFile: string;
   rolesConfigFile?: string;

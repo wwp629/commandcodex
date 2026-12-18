@@ -22,7 +22,7 @@ export const DEFAULT_MAX_BRIEF_CHARS = 6000;
 export const DEFAULT_EXECUTOR_CHARTER =
   "[Executor charter: Implement the architect's specified paths and plan, interfaces, and UI specs using the designated components and tokens. " +
   "Never stop halfway or leave TODOs. Finish all edits and verification in this turn unless an external error blocks progress. " +
-  "When inspecting code beyond the provided anchors, read ALL needed slices in ONE batched command (split large >40 KB multi-file reads into 2–3 bounded sed -n/rg batches; avoid shell heredocs << and temp files), then apply all edits continuously via native apply_patch (do NOT waste turns on serial single-slice loops). " +
+  "When inspecting code beyond the provided anchors, read ALL needed slices in ONE batched command (split large >40 KB multi-file reads into 2–3 bounded sed -n/rg batches; avoid shell heredocs << and temp files), then apply all edits continuously via native file-editing tools (Edit/Write or apply_patch; do NOT waste turns on serial single-slice loops). " +
   "Stay within allowed_paths, including gitignored local docs/configs. Generated gitignored build/test/cache outputs do NOT count as allowed_paths violations. " +
   "Run builds and verify_commands in the real workspace. NEVER wrap builds or tests in read-only bwrap overlays, tmpfs overlays, or temporary copies. " +
   "During intermediate coding/debugging, run ONLY typecheck/build plus targeted --test-name-pattern or specific changed test files. NEVER run the full test suite (npm test) except at final release closeout or for explicitly requested final acceptance. " +
@@ -266,6 +266,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   const homeDir = os.homedir();
   const stateDir = path.resolve(expandHome(env.COMMANDCODEX_HOME?.trim() || "~/.commandcodex", homeDir));
   const codexBin = expandHome(env.COMMANDCODEX_CODEX_BIN?.trim() || "codex", homeDir);
+  const codebuddyBin = expandHome(env.COMMANDCODEX_CODEBUDDY_BIN?.trim() || "codebuddy-lowmem", homeDir);
   const maxWaitSeconds = parseIntBounded(
     env.COMMANDCODEX_MAX_WAIT_SECONDS,
     55,
@@ -284,6 +285,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     defaultWorkspaceNetwork: /^(true|1)$/i.test(env.COMMANDCODEX_WORKSPACE_NETWORK?.trim() ?? ""),
     detachJobs: !/^(false|0|off)$/i.test(env.COMMANDCODEX_DETACH_JOBS?.trim() ?? ""),
     codexBin: codexBin.includes(path.sep) ? path.resolve(codexBin) : codexBin,
+    codebuddyBin: codebuddyBin.includes(path.sep) ? path.resolve(codebuddyBin) : codebuddyBin,
     runsDir: path.resolve(expandHome(
       env.COMMANDCODEX_RUNS_DIR?.trim() || path.join(stateDir, "runs"),
       homeDir,
@@ -375,6 +377,7 @@ export const WORKER_ROLES = ["review", "execute", "fast"] as const;
 const VALID_REASONING_EFFORTS = ["low", "medium", "high", "xhigh", "max"] as const;
 
 const roleModelSpecSchema = z.object({
+  worker: z.string().trim().min(1).optional(),
   model: z.string().trim().min(1).optional(),
   reasoning_effort: z.enum(VALID_REASONING_EFFORTS).optional(),
   profile: z.string().trim().min(1).optional(),
@@ -397,6 +400,7 @@ export interface LoadedRolesConfig {
 
 export interface ResolvedRoleRouting {
   role: WorkerRole;
+  worker?: string;
   model?: string;
   reasoningEffort?: ReasoningEffort;
   profile?: string;
@@ -489,6 +493,7 @@ export function loadRolesConfig(configFile?: string): LoadedRolesConfig {
 export function saveRoleConfig(configFile: string, role: WorkerRole, spec: RoleModelSpec): LoadedRolesConfig {
   const resolvedPath = path.resolve(expandHome(configFile.trim() || defaultRolesConfigFile()));
   const validated = roleModelSpecSchema.parse({
+    ...(spec.worker !== undefined ? { worker: spec.worker } : {}),
     ...(spec.model !== undefined ? { model: spec.model } : {}),
     ...(spec.reasoning_effort !== undefined ? { reasoning_effort: spec.reasoning_effort } : {}),
     ...(spec.profile !== undefined ? { profile: spec.profile } : {}),
@@ -509,6 +514,7 @@ export function saveRoleConfig(configFile: string, role: WorkerRole, spec: RoleM
   }
   const nextRoles: Record<string, unknown> = existingRolesRaw ? { ...(existingRolesRaw as Record<string, unknown>) } : {};
   const cleanSpec: RoleModelSpec = {};
+  if (validated.worker !== undefined) cleanSpec.worker = validated.worker;
   if (validated.model !== undefined) cleanSpec.model = validated.model;
   if (validated.reasoning_effort !== undefined) cleanSpec.reasoning_effort = validated.reasoning_effort;
   if (validated.profile !== undefined) cleanSpec.profile = validated.profile;
@@ -544,10 +550,14 @@ export function resolveRoleRouting(
   config: Pick<AppConfig, "rolesConfigFile">,
 ): ResolvedRoleRouting {
   const role: WorkerRole = explicitRole ?? (kind === "review" ? "review" : "execute");
+  if (!config.rolesConfigFile?.trim()) {
+    return { role };
+  }
   const loaded = loadRolesConfig(config.rolesConfigFile);
   const spec = loaded.roles[role];
   return {
     role,
+    worker: spec?.worker,
     model: spec?.model,
     reasoningEffort: spec?.reasoning_effort,
     profile: spec?.profile,

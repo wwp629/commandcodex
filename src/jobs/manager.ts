@@ -622,7 +622,8 @@ export class JobManager {
     const repoRoot = resolveGitRootSync(cwd);
     this.assertNotBusy(conversationId, repoRoot ?? cwd);
 
-    const workerName = input.worker ?? this.config.defaultWorker;
+    const roleRouting = resolveRoleRouting("send", input.role, this.config);
+    const workerName = input.worker ?? roleRouting.worker ?? this.config.defaultWorker;
     const driver = this.registry.get(workerName);
     const permissionMode = input.permissionMode ?? this.config.defaultPermissionMode;
     const readOnly = permissionMode === "read-only";
@@ -637,7 +638,6 @@ export class JobManager {
       throw new Error(`Worker "${driver.name}" does not support image attachments`);
     }
 
-    const roleRouting = resolveRoleRouting("send", input.role, this.config);
     const baseExtraArgs = applyRoleProfileArgs(input.extraArgs ?? this.config.extraArgs, roleRouting.profile);
     const effectiveExtraArgs = readOnly && driver.sanitizeReadOnlyArgs
       ? (input.extraArgs ? baseExtraArgs : driver.sanitizeReadOnlyArgs(baseExtraArgs))
@@ -685,7 +685,8 @@ export class JobManager {
     const repoRoot = resolveGitRootSync(cwd);
     this.assertNotBusy(conversationId, repoRoot ?? cwd);
 
-    const driver = this.registry.get(input.worker ?? this.config.defaultWorker);
+    const roleRouting = resolveRoleRouting("review", input.role, this.config);
+    const driver = this.registry.get(input.worker ?? roleRouting.worker ?? this.config.defaultWorker);
     if (driver.capabilities && !driver.capabilities.readOnly) {
       throw new Error(`Worker "${driver.name}" does not support read-only mode`);
     }
@@ -713,7 +714,6 @@ export class JobManager {
       prompt = formatReviewFollowup(id, previous.review_result ?? summary?.review_result, previous.review_scope ?? summary?.review_scope);
     }
 
-    const roleRouting = resolveRoleRouting("review", input.role, this.config);
     const rawExtraArgs = applyRoleProfileArgs(input.extraArgs ?? this.config.extraArgs, roleRouting.profile);
     const effectiveExtraArgs = input.extraArgs
       ? rawExtraArgs
@@ -1539,20 +1539,24 @@ export class JobManager {
     if (!meta.conversation_id) return;
     const reviewer = meta.review_session_mode === "isolated";
     const paired = !reviewer && meta.review_session_mode !== "fresh";
-    this.bindingStore.update(meta.conversation_id, (binding) => ({
-      ...binding, latest_job_id: meta.job_id,
-      active_job_id: meta.status === "running" ? meta.job_id : null,
-      ...(reviewer && meta.status === "completed" && meta.session_id && (meta.session_id !== binding.session_id || meta.worker !== binding.worker) ? {
-        review_session_id: meta.session_id, review_worker: meta.worker, latest_review_job_id: meta.job_id,
-      } : {}),
-      ...(paired && binding.session_id === meta.session_id ? {
-        last_session_turn_job_id: active.meta.job_id, last_permission_mode: active.meta.permission_mode,
-      } : {}),
-      ...(paired && active.meta.session_usage && binding.session_id === active.meta.session_id ? {
-        last_session_usage: active.meta.session_usage, last_session_usage_job_id: active.meta.job_id,
-      } : {}),
-      updated_at: new Date().toISOString(),
-    }));
+    this.bindingStore.update(meta.conversation_id, (binding) => {
+      const separatePairedReview = paired && meta.kind === "review" && meta.worker !== binding.worker;
+      return {
+        ...binding, latest_job_id: meta.job_id,
+        active_job_id: meta.status === "running" ? meta.job_id : null,
+        ...((reviewer || separatePairedReview) && meta.status === "completed" && meta.session_id &&
+            (meta.session_id !== binding.session_id || meta.worker !== binding.worker) ? {
+          review_session_id: meta.session_id, review_worker: meta.worker, latest_review_job_id: meta.job_id,
+        } : {}),
+        ...(paired && binding.worker === meta.worker && binding.session_id === meta.session_id ? {
+          last_session_turn_job_id: active.meta.job_id, last_permission_mode: active.meta.permission_mode,
+        } : {}),
+        ...(paired && active.meta.session_usage && binding.worker === meta.worker && binding.session_id === active.meta.session_id ? {
+          last_session_usage: active.meta.session_usage, last_session_usage_job_id: active.meta.job_id,
+        } : {}),
+        updated_at: new Date().toISOString(),
+      };
+    });
   }
 
   private deliverProgress(listener: ProgressListener, brief: JobBrief): void {
@@ -1961,14 +1965,16 @@ export class JobManager {
     }
     const now = new Date().toISOString();
     const prev = this.bindingStore.get(active.meta.conversation_id);
+    const defaultExecuteWorker = resolveRoleRouting("send", "execute", this.config).worker ?? this.config.defaultWorker;
+    const seedSeparateReviewer = !prev && active.meta.kind === "review" && active.meta.worker !== defaultExecuteWorker;
     const binding: SessionBinding = {
       conversation_id: active.meta.conversation_id,
       worker: active.meta.worker,
       session_id: active.meta.session_id,
       cwd: active.meta.cwd,
-      review_session_id: prev?.review_session_id,
-      review_worker: prev?.review_worker,
-      latest_review_job_id: prev?.latest_review_job_id,
+      review_session_id: seedSeparateReviewer ? active.meta.session_id : prev?.review_session_id,
+      review_worker: seedSeparateReviewer ? active.meta.worker : prev?.review_worker,
+      latest_review_job_id: seedSeparateReviewer ? active.meta.job_id : prev?.latest_review_job_id,
       turn_count: active.meta.kind === "review"
         ? (prev?.session_id === active.meta.session_id ? prev.turn_count : 0)
         : (active.resumedSession && prev?.session_id === active.meta.session_id ? prev.turn_count : 1),
@@ -2057,6 +2063,18 @@ export class JobManager {
           previousReview = prior;
           turnNumber = prior.turn_number + 1;
         }
+      } else if (params.kind === "review" && params.reviewSessionMode === "paired" && driver.capabilities?.resume !== false &&
+          binding && binding.worker !== driver.name && binding.review_worker === driver.name && binding.review_session_id) {
+        const prior = binding.latest_review_job_id ? this.store.getMeta(binding.latest_review_job_id) : undefined;
+        if (prior && prior.session_id === binding.review_session_id && prior.worker === driver.name &&
+            prior.conversation_id === params.conversationId && prior.kind === "review" && prior.status === "completed") {
+          if (driver.name === "codex" && prior.cwd !== params.cwd) {
+            throw new Error(`Paired review session "${binding.review_session_id}" is bound to "${prior.cwd}", but cwd is "${params.cwd}". ` +
+              `Codex resume stays in its original cwd; pass cwd="${prior.cwd}", or pass fresh_session=true to start a new session.`);
+          }
+          previousReview = prior;
+          turnNumber = prior.turn_number + 1;
+        }
       }
       if (params.useExistingBinding && binding?.worker === driver.name && driver.capabilities?.resume !== false) {
         if (driver.name === "codex" && binding.cwd !== params.cwd) {
@@ -2097,11 +2115,12 @@ export class JobManager {
       ? existingBinding.last_session_usage : undefined;
     const usageBaselines: UsageBaselines = {
       sessionUsageBaseline,
-      lastRecordedSessionUsage: existingBinding?.last_session_usage,
-      lastRecordedUsageJobId: existingBinding?.last_session_usage_job_id,
+      lastRecordedSessionUsage: previousReview ? previousReview.session_usage : existingBinding?.last_session_usage,
+      lastRecordedUsageJobId: previousReview ? previousReview.job_id : existingBinding?.last_session_usage_job_id,
       usageUnavailableReason: resume && !sessionUsageBaseline
-        ? existingBinding?.last_session_usage || existingBinding?.last_session_turn_job_id
-          ? "previous_turn_missing_usage" : "no_usage_baseline"
+        ? (previousReview ? "previous_turn_missing_usage"
+          : existingBinding?.last_session_usage || existingBinding?.last_session_turn_job_id
+            ? "previous_turn_missing_usage" : "no_usage_baseline")
         : undefined,
     };
     const persistBinding = params.persistBinding || seedUnboundPairing;
@@ -2722,6 +2741,7 @@ export class JobManager {
         extraArgs: params.extraArgs,
       });
       const codexBin = this.config.codexBin;
+      const codebuddyBin = this.config.codebuddyBin;
       const runnerEnv: NodeJS.ProcessEnv = {
         ...process.env,
         COMMANDCODEX_RUNS_DIR: path.resolve(this.config.runsDir),
@@ -2729,6 +2749,7 @@ export class JobManager {
         ...(this.config.rolesConfigFile ? { COMMANDCODEX_CONFIG_FILE: path.resolve(this.config.rolesConfigFile) } : {}),
         COMMANDCODEX_WAIT_DIR: path.resolve(this.config.waitDir ?? defaultWaitDir()),
         COMMANDCODEX_CODEX_BIN: codexBin.includes(path.sep) ? path.resolve(codexBin) : codexBin,
+        ...(codebuddyBin ? { COMMANDCODEX_CODEBUDDY_BIN: codebuddyBin.includes(path.sep) ? path.resolve(codebuddyBin) : codebuddyBin } : {}),
         COMMANDCODEX_MAX_LOG_BYTES: String(this.config.maxLogBytes),
         COMMANDCODEX_MAX_BRIEF_CHARS: String(this.config.maxBriefChars ?? DEFAULT_MAX_BRIEF_CHARS),
         COMMANDCODEX_DEFAULT_WORKER: this.config.defaultWorker,

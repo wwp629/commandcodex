@@ -78,6 +78,11 @@ const shellControlWords = new Set([
   "set", "setopt", "unsetopt", "shopt", "enable", "disable", "emulate", "coproc", "repeat", "select",
   "foreach", "trap", "break", "continue", "alias", "function",
 ]);
+const timeoutWrapperSpec = {
+  flags: new Set(["--preserve-status", "--foreground", "-v", "--verbose"]),
+  valueOpts: new Set(["-s", "--signal", "-k", "--kill-after"]),
+  eqPrefixes: ["--signal=", "--kill-after="], consumesDuration: true,
+};
 const wrapperOptions = new Map<string, {
   flags: Set<string>; valueOpts: Set<string>; eqPrefixes?: string[]; consumesDuration?: boolean;
 }>([
@@ -85,11 +90,8 @@ const wrapperOptions = new Map<string, {
     flags: new Set(["-", "-i", "-0", "--ignore-environment", "--null"]),
     valueOpts: new Set(["-u", "--unset", "-C", "--chdir"]), eqPrefixes: ["--unset=", "--chdir="],
   }],
-  ["timeout", {
-    flags: new Set(["--preserve-status", "--foreground", "-v", "--verbose"]),
-    valueOpts: new Set(["-s", "--signal", "-k", "--kill-after"]),
-    eqPrefixes: ["--signal=", "--kill-after="], consumesDuration: true,
-  }],
+  ["timeout", timeoutWrapperSpec],
+  ["gtimeout", timeoutWrapperSpec],
   ["nice", { flags: new Set(), valueOpts: new Set(["-n", "--adjustment"]), eqPrefixes: ["--adjustment="] }],
   ["nohup", { flags: new Set(), valueOpts: new Set() }],
   ["exec", { flags: new Set(["-c", "-l"]), valueOpts: new Set(["-a"]) }],
@@ -102,6 +104,29 @@ const wrapperOptions = new Map<string, {
 ]);
 const zshPrecommandModifiers = new Set(["noglob", "nocorrect", "-"]);
 const shellBuiltinWrappers = new Set(["exec", "command", "builtin"]);
+const perlAlarmExecScript = /^\s*alarm(?:\s*\(\s*\d+\s*\)|\s+\d+)\s*;\s*exec(?:\s*\(\s*@ARGV\s*\)|\s+@ARGV)\s*;?\s*$/;
+
+function perlAlarmWrapperEnd(words: string[], start: number, rawWords?: string[]): number | undefined {
+  if (start + 3 > words.length) return undefined;
+  if (rawWords && (
+    staticCommandWord(rawWords[start]) === undefined ||
+    staticCommandWord(rawWords[start + 1]) === undefined ||
+    staticCommandWord(rawWords[start + 2]) === undefined
+  )) {
+    return undefined;
+  }
+  const flag = words[start + 1];
+  const script = words[start + 2];
+  if ((flag !== "-e" && flag !== "-E") || !perlAlarmExecScript.test(script)) return undefined;
+  let next = start + 3;
+  if (words[next] === "--") {
+    if (rawWords && staticCommandWord(rawWords[next]) === undefined) return undefined;
+    next++;
+  } else if (words[next]?.startsWith("-")) {
+    return undefined;
+  }
+  return next < words.length ? next : undefined;
+}
 
 function invocationIndex(
   words: string[],
@@ -133,7 +158,19 @@ function invocationIndex(
       ? undefined
       : wrapperOptions.get(base);
     const wrapperIdx = i - 1;
-    if (!spec) return wrapperIdx;
+    if (!spec) {
+      if (base === "perl") {
+        const perlNext = perlAlarmWrapperEnd(words, wrapperIdx, rawWords);
+        if (perlNext !== undefined) {
+          i = perlNext;
+          allowAssignments = false;
+          inShellBuiltinContext = false;
+          checkRawAssignment = false;
+          continue;
+        }
+      }
+      return wrapperIdx;
+    }
     let sawCommandPortablePath = false;
     if (spec.flags.size > 0 || spec.valueOpts.size > 0 || Boolean(spec.eqPrefixes?.length)) {
       while (words[i]?.startsWith("-")) {
@@ -783,6 +820,7 @@ function matchVerifyCommands(
     list: Array<{ actual: string; dialect: ShellDialect; safePass: boolean }>,
     invoked: { command: string; dialect: ShellDialect },
     outerSafe: boolean,
+    includeSubsegments = false,
   ): void => {
     if (!invoked.command) return;
     const invokedNest = invoked.dialect !== "bash" && invoked.dialect !== "sh";
@@ -805,6 +843,26 @@ function matchVerifyCommands(
         safePass: invokedSafe,
       });
     }
+    if (includeSubsegments && invokedSplit.segments.length > 1) {
+      let subSafe = invokedSafe && invokedSplit.onlyAnd;
+      for (const sub of invokedSplit.segments) {
+        pushExpandedCandidate(list, invocationWithDialect(sub, invoked.dialect, false), subSafe, false);
+        if (!subSafe) continue;
+        const subRawWords = extractSegmentCommandWords(sub);
+        const subFirstRaw = subRawWords.find((word) => !shellAssignment.test(word));
+        const subResolvedWords = subRawWords.map((word) => staticCommandWord(word) ?? word);
+        const subCallIdx = invocationIndex(
+          subResolvedWords,
+          true,
+          invoked.dialect === "zsh" || invoked.dialect === "unknown",
+          true,
+          subRawWords,
+        );
+        const subFirst = staticCommandWord(subFirstRaw);
+        const subCall = subCallIdx >= 0 && subCallIdx < subRawWords.length ? staticCommandWord(subRawWords[subCallIdx]) : undefined;
+        subSafe = [subFirst, subCall].every((word) => !!word && !/^[({]/.test(word) && !shellControlWords.has(word));
+      }
+    }
   };
   if (segments.length === 1) {
     pushExpandedCandidate(wholeCandidates, invocationWithDialect(effectiveFull, dialect, true), !unbalanced);
@@ -819,7 +877,7 @@ function matchVerifyCommands(
   const segmentCandidates: Array<{ actual: string; dialect: ShellDialect; safePass: boolean }> = [];
   let safePass = onlyAnd;
   for (const segment of segments) {
-    pushExpandedCandidate(segmentCandidates, invocationWithDialect(segment, dialect, segments.length === 1), safePass);
+    pushExpandedCandidate(segmentCandidates, invocationWithDialect(segment, dialect, segments.length === 1), safePass, true);
     if (!safePass) continue;
     const rawWords = extractSegmentCommandWords(segment);
     const firstRaw = rawWords.find((word) => !shellAssignment.test(word));
@@ -1226,7 +1284,7 @@ function isIsolatedBwrapTokens(tokens: string[], depth = 0): boolean {
       }
       continue;
     }
-    if (base === "timeout") {
+    if (base === "timeout" || base === "gtimeout") {
       i++;
       while (i < tokens.length && tokens[i].startsWith("-")) {
         const flag = tokens[i++];
@@ -1235,6 +1293,13 @@ function isIsolatedBwrapTokens(tokens: string[], depth = 0): boolean {
       }
       if (i < tokens.length) i++;
       continue;
+    }
+    if (base === "perl") {
+      const perlNext = perlAlarmWrapperEnd(tokens, i);
+      if (perlNext !== undefined) {
+        i = perlNext;
+        continue;
+      }
     }
     if (SHELL_NAMES.has(base)) {
       let hasC = false;

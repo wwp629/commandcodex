@@ -1,10 +1,22 @@
 export type PermissionMode = "inherit" | "read-only" | "workspace-write" | "bypass";
 export type BindingOrigin = "conversation" | "cwd";
 export type ReasoningEffort = "low" | "medium" | "high" | "xhigh" | "max";
+export type WorkerRole = "review" | "execute" | "fast";
+export type ReviewTarget = "plan" | "code";
 export type BriefDetail = "compact" | "full";
 export type OnFailurePolicy = "report" | "diagnose_and_fix";
 export type ReviewSessionMode = "paired" | "isolated" | "fresh";
 export const LANE_PATTERN = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+
+export interface RoleModelSpec {
+  model?: string;
+  reasoning_effort?: ReasoningEffort;
+  profile?: string;
+}
+
+export interface RolesConfig {
+  roles?: Partial<Record<WorkerRole, RoleModelSpec>>;
+}
 export type JobPhase = "preparing" | "thinking" | "editing" | "testing" | "verifying" | "executing" | "reconnecting" | "responding" | "finalizing";
 export type TurnUsageUnavailableReason = "previous_turn_missing_usage" | "no_usage_baseline" | "session_changed" | "usage_baseline_mismatch";
 
@@ -29,11 +41,13 @@ export interface ReviewFinding {
   line?: number;
   issue: string;
   suggestion?: string;
+  in_scope?: boolean;
 }
 export interface ReviewResult {
   verdict: ReviewVerdict;
   summary?: string;
   findings: ReviewFinding[];
+  blocking_count?: number;
   parse_error?: string;
   finding_counts?: Record<ReviewFinding["severity"], number>;
   findings_truncated?: boolean;
@@ -69,8 +83,10 @@ export interface TurnEvidence {
   phase?: JobPhase;
   reconnect_count?: number;
   last_error?: string;
+  role?: WorkerRole;
   model?: string;
   reasoning_effort?: ReasoningEffort;
+  review_target?: ReviewTarget;
   allowed_paths?: string[];
   turn_baseline_ref?: string;
   review_scope?: ReviewScope;
@@ -93,7 +109,7 @@ export type JobStatus =
 
 export type JobKind = "send" | "review";
 
-export type ReviewMode = "adversarial" | "standard";
+export type ReviewMode = "pragmatic" | "adversarial" | "standard";
 
 export type InspectSection =
   | "failed_commands"
@@ -381,6 +397,7 @@ export interface AppConfig {
   codexBin: string;
   runsDir: string;
   bindingsFile: string;
+  rolesConfigFile?: string;
   maxLogBytes: number;
   workersFile?: string;
   workersJson?: string;

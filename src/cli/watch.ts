@@ -2,19 +2,19 @@ import { execFile } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { promisify } from "node:util";
+import { parseArgs, promisify } from "node:util";
 import { StringDecoder } from "node:string_decoder";
 import { resolveGitRootSync } from "../git/inspector.js";
 import { activityFields } from "../jobs/activity.js";
 import { isJobHeartbeatAlive, readTerminalWaitBrief } from "../jobs/wait-bridge.js";
-import { buildAugmentedEnv, defaultWaitDir, readCodexConfigDefaults } from "../config.js";
+import { buildAugmentedEnv, defaultWaitDir, loadRolesConfig, readCodexConfigDefaults, saveRoleConfig, WORKER_ROLES } from "../config.js";
 import type { DriverRegistry } from "../drivers/driver.js";
 import { JsonlStreamParser } from "../drivers/jsonl-parser.js";
 import { createDriverRegistry } from "../drivers/registry.js";
 import { BindingStore } from "../store/binding-store.js";
 import { isDarwinNativeProbeAvailable, isProcessAlive, isProcessGroupAlive } from "../store/process-identity.js";
 import { RunStore, aggregateConversationUsage, historyRow } from "../store/run-store.js";
-import type { AppConfig, ConversationUsageStats, JobBrief, JobMeta, ParsedEvent, SessionBinding } from "../types.js";
+import type { AppConfig, ConversationUsageStats, JobBrief, JobMeta, ParsedEvent, ReasoningEffort, SessionBinding, WorkerRole } from "../types.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -547,6 +547,7 @@ const DIAGNOSTIC_MCP_ENV_KEYS = new Set([
   "COMMANDCODEX_WORKSPACE_NETWORK",
   "COMMANDCODEX_WAIT_DIR",
   "COMMANDCODEX_HOME",
+  "COMMANDCODEX_CONFIG_FILE",
   "COMMANDCODEX_RUNS_DIR",
   "COMMANDCODEX_BINDINGS_FILE",
   "COMMANDCODEX_WORKERS_FILE",
@@ -633,6 +634,7 @@ export async function runDoctor(
     registry.list().map((name) => registry.get(name).checkHealth(env)),
   );
   const codexConfig = readCodexConfigDefaults(env);
+  const rolesConfig = loadRolesConfig(config.rolesConfigFile);
 
   const report = {
     node: process.version,
@@ -651,6 +653,10 @@ export async function runDoctor(
     hooks_file_exists: fs.existsSync(path.join(pluginDir, "hooks.json")),
     agy_ok: agyOk,
     bindings_file: config.bindingsFile,
+    roles_config_path: rolesConfig.path,
+    roles_config_exists: rolesConfig.exists,
+    roles_config: rolesConfig.roles,
+    ...(rolesConfig.error ? { roles_config_error: rolesConfig.error } : {}),
     default_worker: config.defaultWorker,
     default_permission_mode: config.defaultPermissionMode,
     default_workspace_network: config.defaultWorkspaceNetwork,
@@ -668,4 +674,83 @@ export async function runDoctor(
 
   console.log(JSON.stringify(report, null, 2));
   return storeWritable && waitWritable && drivers.every((d) => d.ok) ? 0 : 1;
+}
+
+const VALID_EFFORTS = new Set<ReasoningEffort>(["low", "medium", "high", "xhigh", "max"]);
+
+/**
+ * Inspect or update ~/.commandcodex/config.json role model routing (`commandcodex config ...`).
+ */
+export function runConfigCli(config: AppConfig, argv: string[]): number {
+  const sub = argv[0] ?? "show";
+  const configFile = config.rolesConfigFile ?? path.join(path.dirname(config.bindingsFile), "config.json");
+  if (sub === "show") {
+    if (argv.length > 1) {
+      console.error("Usage: commandcodex config [show]");
+      return 1;
+    }
+    const loaded = loadRolesConfig(configFile);
+    console.log(JSON.stringify({
+      config_file: loaded.path,
+      exists: loaded.exists,
+      roles: loaded.roles,
+      ...(loaded.error ? { error: loaded.error } : {}),
+    }, null, 2));
+    return loaded.error ? 1 : 0;
+  }
+
+  if (sub === "set") {
+    const parsed = parseArgs({
+      args: argv.slice(1),
+      allowPositionals: true,
+      options: {
+        effort: { type: "string" },
+        profile: { type: "string" },
+      },
+    });
+    const [roleArg, modelArg, ...rest] = parsed.positionals;
+    if (rest.length > 0 || !roleArg || !modelArg?.trim() || !WORKER_ROLES.includes(roleArg as WorkerRole)) {
+      console.error("Usage: commandcodex config set <review|execute|fast> <model> [--effort <low|medium|high|xhigh|max>] [--profile <name>]");
+      return 1;
+    }
+    const effort = parsed.values.effort?.trim();
+    if (effort !== undefined && !VALID_EFFORTS.has(effort as ReasoningEffort)) {
+      console.error(`Invalid --effort "${effort}". Expected one of: low, medium, high, xhigh, max`);
+      return 1;
+    }
+    const profile = parsed.values.profile?.trim();
+    if (parsed.values.profile !== undefined && !profile) {
+      console.error("Invalid --profile: must not be empty");
+      return 1;
+    }
+    const updated = saveRoleConfig(configFile, roleArg as WorkerRole, {
+      model: modelArg.trim(),
+      ...(effort !== undefined ? { reasoning_effort: effort as ReasoningEffort } : {}),
+      ...(profile !== undefined ? { profile } : {}),
+    });
+    console.log(JSON.stringify({
+      config_file: updated.path,
+      exists: updated.exists,
+      roles: updated.roles,
+    }, null, 2));
+    return 0;
+  }
+
+  if (sub === "unset") {
+    const roleArg = argv[1];
+    if (argv.length !== 2 || !roleArg || !WORKER_ROLES.includes(roleArg as WorkerRole)) {
+      console.error("Usage: commandcodex config unset <review|execute|fast>");
+      return 1;
+    }
+    const updated = saveRoleConfig(configFile, roleArg as WorkerRole, {});
+    console.log(JSON.stringify({
+      config_file: updated.path,
+      exists: updated.exists,
+      roles: updated.roles,
+    }, null, 2));
+    return 0;
+  }
+
+  console.error("Usage: commandcodex config [show | set <review|execute|fast> <model> [--effort <effort>] [--profile <name>] | unset <review|execute|fast>]");
+  return 1;
 }

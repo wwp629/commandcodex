@@ -1,8 +1,9 @@
 import { safeSliceHead } from "../store/run-store.js";
 import type { BriefDetail, JobBrief, ReviewFinding, ReviewResult } from "../types.js";
+import { countBlockingFindings } from "./review.js";
 
 export const COMPACT_BRIEF_MAX_BYTES = 32 * 1024;
-const FINDINGS_LIMIT = 4;
+const FINDINGS_LIMIT = 8;
 const severities = ["critical", "high", "medium", "low", "info"] as const;
 const reviewInspectHint = "Read the full review with worker_inspect(section='summary').";
 
@@ -39,8 +40,13 @@ function projectReviewResult(result: ReviewResult | undefined): ReviewResult | u
     if (buckets[finding.severity].length < FINDINGS_LIMIT) buckets[finding.severity].push(finding);
   }
   const selected = severities.flatMap((severity) => buckets[severity]).slice(0, FINDINGS_LIMIT);
-  const findings = selected.map(({ severity, line, file, issue, suggestion }) => ({
-    severity, line, file: clipText(file, 160), issue: clipText(issue, 420), suggestion: clipText(suggestion, 280),
+  const findings = selected.map(({ severity, line, file, issue, suggestion, in_scope }) => ({
+    severity,
+    line,
+    file: clipText(file, 160),
+    issue: clipText(issue, 420),
+    suggestion: clipText(suggestion, 280),
+    ...(in_scope !== undefined ? { in_scope } : {}),
   }));
   const findingsTruncated = result.findings_truncated || result.findings.length > findings.length || selected.some((finding, index) =>
     finding.issue !== findings[index].issue || finding.file !== findings[index].file || finding.suggestion !== findings[index].suggestion);
@@ -49,6 +55,7 @@ function projectReviewResult(result: ReviewResult | undefined): ReviewResult | u
   const summaryTruncated = result.summary_truncated || summary !== result.summary;
   return {
     verdict: result.verdict, summary, findings,
+    blocking_count: result.blocking_count ?? countBlockingFindings(result.findings),
     finding_counts: result.finding_counts ?? counts,
     ...(findingsTruncated ? { findings_truncated: true } : {}),
     ...(summaryTruncated ? { summary_truncated: true } : {}),
@@ -96,7 +103,8 @@ export function projectBriefForMcp(brief: BriefInput, detail: BriefDetail = "com
   const preview = listRow && message !== undefined ? clipLabel(message, 240) : message;
   const compact: CompactBrief = {
     job_id: brief.job_id, kind: brief.kind, status: brief.status, worker: brief.worker,
-    model: brief.model, session_id: brief.session_id, turn_number: brief.turn_number,
+    role: brief.role, model: brief.model, reasoning_effort: brief.reasoning_effort, review_target: brief.review_target,
+    session_id: brief.session_id, turn_number: brief.turn_number,
     resumed_session: brief.resumed_session, permission_mode: brief.permission_mode, duration_ms: brief.duration_ms,
     last_message: preview,
     has_turn_diff: brief.has_turn_diff, has_reasoning: brief.has_reasoning,

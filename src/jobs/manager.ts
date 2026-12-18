@@ -3,7 +3,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { setTimeout as delay, setImmediate as nextTurn } from "node:timers/promises";
-import { DEFAULT_MAX_BRIEF_CHARS, defaultWaitDir, expandHome } from "../config.js";
+import { DEFAULT_MAX_BRIEF_CHARS, defaultWaitDir, expandHome, resolveRoleRouting } from "../config.js";
 import type { DriverRegistry } from "../drivers/driver.js";
 import { resolveEffectiveCodexModel } from "../drivers/codex.js";
 import { explicitCommandText, isReconnectMessage, JsonlStreamParser } from "../drivers/jsonl-parser.js";
@@ -70,12 +70,14 @@ import type {
   PermissionMode,
   ReviewMode,
   ReviewSessionMode,
+  ReviewTarget,
   SessionBinding,
   TokenUsage,
   TurnUsageUnavailableReason,
   WorkerDriver,
   WorkerHandle,
   WorkerProcessRef,
+  WorkerRole,
 } from "../types.js";
 
 const MAX_BRIEF_DIFF_STAT_CHARS = 1500;
@@ -149,6 +151,7 @@ export interface DetachedRunnerSpec extends UsageBaselines {
   conversationId: string;
   sessionId?: string;
   worker: string;
+  role?: WorkerRole;
   model?: string;
   reasoningEffort?: ReasoningEffort;
   permissionMode: PermissionMode;
@@ -262,6 +265,7 @@ export interface SendInput {
   cwd: string;
   conversationId?: string;
   worker?: string;
+  role?: WorkerRole;
   model?: string;
   permissionMode?: PermissionMode;
   extraArgs?: string[];
@@ -276,6 +280,10 @@ export interface SendInput {
 
 export interface ReviewInput {
   baseRef?: string;
+  target?: ReviewTarget;
+  plan?: string;
+  nonGoals?: string[];
+  paths?: string[];
   reasoningEffort?: ReasoningEffort;
   structured?: boolean;
   images?: string[];
@@ -286,6 +294,7 @@ export interface ReviewInput {
   scopeHint?: string;
   focus?: string;
   worker?: string;
+  role?: WorkerRole;
   model?: string;
   extraArgs?: string[];
   waitSeconds?: number;
@@ -408,31 +417,101 @@ function resolveImagePaths(cwd: string, images?: string[]): string[] | undefined
   return resolved.length ? resolved : undefined;
 }
 
-function buildReviewPrompt(
-  mode: ReviewMode,
-  scopeHint?: string,
-  focus?: string,
-  reviewScope?: ReviewScope,
-  structured = true,
-): string {
+function hasModelArg(args: string[]): boolean {
+  return args.some((arg) => arg === "-m" || arg === "--model" || arg.startsWith("-m=") || arg.startsWith("--model="));
+}
+
+function applyRoleProfileArgs(extraArgs: string[], profile: string | undefined): string[] {
+  if (!profile) return extraArgs;
+  const hasProfile = extraArgs.some((arg) =>
+    arg === "-p" || arg === "--profile" || arg.startsWith("-p=") || arg.startsWith("--profile="),
+  );
+  return hasProfile ? extraArgs : ["-p", profile, ...extraArgs];
+}
+
+function buildReviewPrompt(options: {
+  target: ReviewTarget;
+  mode: ReviewMode;
+  scopeHint?: string;
+  focus?: string;
+  plan?: string;
+  nonGoals?: string[];
+  paths?: string[];
+  reviewScope?: ReviewScope;
+  structured?: boolean;
+  isFollowup?: boolean;
+}): string {
+  const {
+    target,
+    mode,
+    scopeHint,
+    focus,
+    plan,
+    nonGoals,
+    paths,
+    reviewScope,
+    structured = true,
+    isFollowup = false,
+  } = options;
+  const verdict = "APPROVE, REQUEST_CHANGES, or INCOMPLETE if unable to finish.";
+  const verdictRule =
+    "Verdict rule: Return REQUEST_CHANGES ONLY when there is at least one directly observed, in-scope critical or high defect backed by concrete file:line evidence. If there are only medium/low/info suggestions or out-of-scope observations, return APPROVE.";
+  const output = structured ? [
+    "Return only one JSON object, bare or in a fenced ```json block. No separate report.",
+    `{verdict, summary, findings}. verdict: ${verdict}`,
+    "findings: array (may be empty) of {severity: critical|high|medium|low|info, file?: string, line?: positive integer, issue: string, suggestion?: string, in_scope?: boolean}.",
+    verdictRule,
+  ].join("\n") : `Verdict: ${verdict}\n${verdictRule}`;
+  const focusLine = focus?.trim()
+    ? `\nSpecific review focus:\n${focus.trim()}\n`
+    : "";
+  const cleanPaths = paths?.map((item) => item.trim()).filter(Boolean);
+  const cleanNonGoals = nonGoals?.map((item) => item.trim()).filter(Boolean);
+  const pathGuard = cleanPaths?.length
+    ? `Restrict inspection strictly to paths: ${cleanPaths.join(", ")}. Ignore unrelated dirty files outside these paths.`
+    : "";
+  const nonGoalGuard = cleanNonGoals?.length
+    ? `Out-of-scope / Non-goals (DO NOT critique, request features for, or ask to refactor):\n${cleanNonGoals.map((item) => `- ${item}`).join("\n")}`
+    : "";
+  const readOnlyTip = "Avoid shell heredocs (<<) or temp files; inspect bounded slices via sed -n / rg in small outputs.";
+
+  if (isFollowup) {
+    return [pathGuard, nonGoalGuard, focusLine, output].filter(Boolean).join("\n");
+  }
+
+  const { scope_files: files, ...refs } = reviewScope ?? {};
+  const sampled = files && files.length > 20;
+  const pinned = sampled ? { ...refs, scope_files_count: files.length, scope_files_sample: files.slice(0, 20) } : reviewScope;
+  const hasPinnedKeys = Boolean(pinned && Object.keys(pinned).length > 0);
+
+  if (target === "plan") {
+    const evidence = hasPinnedKeys ? `Scoped files/refs:\n${JSON.stringify(pinned)}` : "";
+    return [
+      "You are performing a READ-ONLY IMPLEMENTATION PLAN REVIEW. Do NOT modify any files.",
+      readOnlyTip,
+      scopeHint?.trim() ? `Review scope: ${scopeHint.trim()}.` : "",
+      plan?.trim() ? `Plan to review:\n${plan.trim()}` : "",
+      focusLine,
+      pathGuard,
+      nonGoalGuard,
+      evidence,
+      "Verify ONLY these 3 points against the actual source code:",
+      "1. File paths, symbol names, and function signatures referenced in the plan match the real codebase.",
+      "2. The plan will not break existing callers, session bindings, locks, or core invariants.",
+      "3. Flag any clear, much simpler reuse path or fatal logical flaw.",
+      "Do NOT propose unrequested features, unrelated historical cleanups, or items listed in Non-goals.",
+      "Only cite issues directly observed in files, with exact file paths and line numbers.",
+      output,
+    ]
+      .filter(Boolean)
+      .join("\n");
+  }
+
   const scope =
     scopeHint?.trim() ||
     (reviewScope?.base_ref ? "branch changes from the resolved merge base through HEAD, plus current uncommitted changes"
       : "current uncommitted working tree changes and recent local diff");
-  const { scope_files: files, ...refs } = reviewScope ?? {};
-  const sampled = files && files.length > 20;
-  const pinned = sampled ? { ...refs, scope_files_count: files.length, scope_files_sample: files.slice(0, 20) } : reviewScope;
-  const evidence = pinned ? `Resolved review scope (use these pinned commits):\n${JSON.stringify(pinned)}` : "";
-  const verdict = "APPROVE, REQUEST_CHANGES, or INCOMPLETE if unable to finish.";
-  const output = structured ? [
-    "Return only one JSON object, bare or in a fenced ```json block. No separate report.",
-    `{verdict, summary, findings}. verdict: ${verdict}`,
-    "findings: array (may be empty) of {severity: critical|high|medium|low|info, file?: string, line?: positive integer, issue: string, suggestion?: string}.",
-  ].join("\n") : `Verdict: ${verdict}`;
-  const focusLine = focus?.trim()
-    ? `\nSpecific review focus:\n${focus.trim()}\n`
-    : "";
-  const readOnlyTip = "Avoid shell heredocs (<<) or temp files; inspect bounded slices via sed -n / rg in small outputs.";
+  const evidence = hasPinnedKeys ? `Resolved review scope (use these pinned commits):\n${JSON.stringify(pinned)}` : "";
 
   if (mode === "standard") {
     return [
@@ -440,6 +519,8 @@ function buildReviewPrompt(
       readOnlyTip,
       `Review scope: ${scope}.`,
       focusLine,
+      pathGuard,
+      nonGoalGuard,
       evidence,
       sampled && "Review the entire diff, including paths outside the sample.",
       "Inspect code and diff for bugs, regressions, missing error handling (file:line) and test gaps.",
@@ -449,22 +530,46 @@ function buildReviewPrompt(
       .join("\n");
   }
 
+  if (mode === "adversarial") {
+    return [
+      "You are performing a SKEPTICAL ADVERSARIAL CODE REVIEW (read-only). Do NOT modify any files.",
+      readOnlyTip,
+      `Review scope: ${scope}.`,
+      focusLine,
+      pathGuard,
+      nonGoalGuard,
+      evidence,
+      sampled && "Review the entire diff, including paths outside the sample.",
+      "Assume subtle bugs exist. Actively hunt for:",
+      "- Architecture flaws, leaky abstractions, and violated invariants",
+      "- Race conditions, async/cleanup leaks, process/file locking bugs",
+      "- Edge cases, silent failures, and security/data-loss hazards",
+      "- Degenerate parameters, mutually shadowing thresholds, simplex/normalization violations, or metric false positives",
+      "- Missing tests or unverified claims",
+      "",
+      "Only cite issues you directly observed in files or diff, with exact file paths and line numbers.",
+      "Rank findings by severity.",
+      output,
+    ]
+      .filter(Boolean)
+      .join("\n");
+  }
+
   return [
-    "You are performing a SKEPTICAL ADVERSARIAL CODE REVIEW (read-only). Do NOT modify any files.",
+    "You are performing a PRAGMATIC READ-ONLY CODE REVIEW. Do NOT modify any files.",
     readOnlyTip,
     `Review scope: ${scope}.`,
     focusLine,
+    pathGuard,
+    nonGoalGuard,
     evidence,
-    sampled && "Review the entire diff, including paths outside the sample.",
-    "Assume subtle bugs exist. Actively hunt for:",
-    "- Architecture flaws, leaky abstractions, and violated invariants",
-    "- Race conditions, async/cleanup leaks, process/file locking bugs",
-    "- Edge cases, silent failures, and security/data-loss hazards",
-    "- Degenerate parameters, mutually shadowing thresholds, simplex/normalization violations, or metric false positives",
-    "- Missing tests or unverified claims",
+    sampled && "Review the entire scoped diff, including paths outside the sample.",
+    "Focus strictly on directly observed, in-scope defects in the changed code:",
+    "- Crashes, wrong logic, broken invariants, or violated acceptance criteria",
+    "- Race conditions, async/cleanup leaks, process/file locking, or security/data-loss hazards",
+    "- Missing error handling on real failure paths or missing tests for changed behavior",
     "",
-    "Only cite issues you directly observed in files or diff, with exact file paths and line numbers.",
-    "Rank findings by severity.",
+    "Only cite issues directly observed in files or diff with exact file:line. Ignore stylistic preferences, speculative future requirements, and unrelated legacy code.",
     output,
   ]
     .filter(Boolean)
@@ -532,6 +637,14 @@ export class JobManager {
       throw new Error(`Worker "${driver.name}" does not support image attachments`);
     }
 
+    const roleRouting = resolveRoleRouting("send", input.role, this.config);
+    const baseExtraArgs = applyRoleProfileArgs(input.extraArgs ?? this.config.extraArgs, roleRouting.profile);
+    const effectiveExtraArgs = readOnly && driver.sanitizeReadOnlyArgs
+      ? (input.extraArgs ? baseExtraArgs : driver.sanitizeReadOnlyArgs(baseExtraArgs))
+      : baseExtraArgs;
+    const effectiveModel = input.model ?? (hasModelArg(effectiveExtraArgs) ? undefined : roleRouting.model) ?? this.config.defaultModel;
+    const effectiveEffort = input.reasoningEffort ?? roleRouting.reasoningEffort;
+
     return this.launchAndWait({
       kind: "send",
       bindingOrigin: input.conversationId?.trim() ? "conversation" : "cwd",
@@ -546,17 +659,17 @@ export class JobManager {
       acceptanceCriteria: input.acceptanceCriteria,
       verifyCommands: input.verifyCommands,
       onFailure: input.onFailure,
-      reasoningEffort: input.reasoningEffort,
+      reasoningEffort: effectiveEffort,
       allowedPaths: input.allowedPaths,
       images,
       onProgress: input.onProgress,
       worker: driver.name,
-      model: input.model ?? this.config.defaultModel,
+      role: roleRouting.role,
+      model: effectiveModel,
       permissionMode,
       networkAccess: input.networkAccess !== undefined ? input.networkAccess
         : permissionMode === "workspace-write" && this.config.defaultWorkspaceNetwork ? true : undefined,
-      extraArgs: input.extraArgs ?? (readOnly && driver.sanitizeReadOnlyArgs
-        ? driver.sanitizeReadOnlyArgs(this.config.extraArgs) : this.config.extraArgs),
+      extraArgs: effectiveExtraArgs,
 
       waitSeconds: input.async === true ? 0 : input.waitSeconds,
       timeoutSeconds: input.timeoutSeconds,
@@ -583,6 +696,7 @@ export class JobManager {
 
     const sessionMode = input.freshSession ? "fresh" : input.sessionMode ?? "paired";
     if (!["paired", "isolated", "fresh"].includes(sessionMode)) throw new Error("Invalid session_mode");
+    const reviewTarget: ReviewTarget = input.target ?? "code";
     let prompt = "";
     if (input.previousReviewJob !== undefined) {
       const id = input.previousReviewJob;
@@ -599,28 +713,33 @@ export class JobManager {
       prompt = formatReviewFollowup(id, previous.review_result ?? summary?.review_result, previous.review_scope ?? summary?.review_scope);
     }
 
-    const effectiveExtraArgs =
-      input.extraArgs ??
-      (driver.sanitizeReadOnlyArgs
-        ? driver.sanitizeReadOnlyArgs(this.config.extraArgs)
-        : this.config.extraArgs);
+    const roleRouting = resolveRoleRouting("review", input.role, this.config);
+    const rawExtraArgs = applyRoleProfileArgs(input.extraArgs ?? this.config.extraArgs, roleRouting.profile);
+    const effectiveExtraArgs = input.extraArgs
+      ? rawExtraArgs
+      : (driver.sanitizeReadOnlyArgs ? driver.sanitizeReadOnlyArgs(rawExtraArgs) : rawExtraArgs);
+    const effectiveModel = input.model ?? (hasModelArg(effectiveExtraArgs) ? undefined : roleRouting.model) ?? this.config.defaultModel;
+    const effectiveEffort = input.reasoningEffort ?? roleRouting.reasoningEffort;
 
     return this.launchAndWait({
       kind: "review",
       bindingOrigin: input.conversationId?.trim() ? "conversation" : "cwd",
       useExistingBinding: sessionMode === "paired",
+      seedPairingIfUnbound: sessionMode === "paired" && reviewTarget === "plan",
       reviewSessionMode: sessionMode,
+      reviewTarget,
       lane: input.lane,
       cwd,
       repoRoot,
       conversationId,
       prompt,
       reviewInput: input,
-      reasoningEffort: input.reasoningEffort,
+      reasoningEffort: effectiveEffort,
       images,
       onProgress: input.onProgress,
       worker: driver.name,
-      model: input.model ?? this.config.defaultModel,
+      role: roleRouting.role,
+      model: effectiveModel,
       permissionMode: "read-only",
       extraArgs: effectiveExtraArgs,
 
@@ -1850,7 +1969,9 @@ export class JobManager {
       review_session_id: prev?.review_session_id,
       review_worker: prev?.review_worker,
       latest_review_job_id: prev?.latest_review_job_id,
-      turn_count: active.resumedSession && prev?.session_id === active.meta.session_id ? prev.turn_count : 1,
+      turn_count: active.meta.kind === "review"
+        ? (prev?.session_id === active.meta.session_id ? prev.turn_count : 0)
+        : (active.resumedSession && prev?.session_id === active.meta.session_id ? prev.turn_count : 1),
       turn_high_water: active.meta.turn_number,
       latest_job_id: active.meta.job_id,
       active_job_id: active.meta.status === "running" ? active.meta.job_id : null,
@@ -1875,9 +1996,11 @@ export class JobManager {
     kind: JobKind;
     bindingOrigin: BindingOrigin;
     useExistingBinding: boolean;
+    seedPairingIfUnbound?: boolean;
     lane?: string;
     isolated?: boolean;
     reviewSessionMode?: ReviewSessionMode;
+    reviewTarget?: ReviewTarget;
     cwd: string;
     repoRoot?: string;
     conversationId: string;
@@ -1892,6 +2015,7 @@ export class JobManager {
     images?: string[];
     onProgress?: ProgressListener;
     worker: string;
+    role?: WorkerRole;
     model?: string;
     permissionMode: PermissionMode;
     networkAccess?: boolean;
@@ -1912,12 +2036,14 @@ export class JobManager {
     let existingBinding: SessionBinding | undefined;
     let previousReview: JobMeta | undefined;
     let turnNumber = 1;
+    let seedUnboundPairing = false;
     try {
       for (const key of [`cwd:${workspace}`, `conversation:${params.conversationId}`]) {
         locks.push(this.acquireSlotLock(key));
       }
       this.reserveLane(params.conversationId, params.lane, locks);
       const binding = params.isolated ? undefined : this.bindingStore.get(params.conversationId);
+      seedUnboundPairing = Boolean(params.seedPairingIfUnbound && !binding);
       if (params.reviewSessionMode === "isolated" && driver.capabilities?.resume !== false) {
         const prior = binding
           ? binding.latest_review_job_id && this.store.getMeta(binding.latest_review_job_id)
@@ -1978,8 +2104,10 @@ export class JobManager {
           ? "previous_turn_missing_usage" : "no_usage_baseline"
         : undefined,
     };
+    const persistBinding = params.persistBinding || seedUnboundPairing;
+    const isFirstSend = params.kind === "send" && (!resume || existingBinding?.turn_count === 0);
     const verifyCommands = (params.verifyCommands?.length ? params.verifyCommands
-      : !resume ? params.contextPacket?.verify_commands : undefined)?.filter((cmd) => cmd.trim().length > 0);
+      : isFirstSend ? params.contextPacket?.verify_commands : undefined)?.filter((cmd) => cmd.trim().length > 0);
     const defaultCapability = driver.name === "codex" || !driver.capabilities;
     const supportsModel = driver.capabilities?.model ?? defaultCapability;
     const supportsEffort = driver.capabilities?.reasoningEffort ?? defaultCapability;
@@ -1989,10 +2117,12 @@ export class JobManager {
     const meta: JobMeta = {
       job_id: jobId,
       worker: driver.name,
+      role: params.role,
       kind: params.kind,
       lane: params.lane,
       isolated: params.isolated || undefined,
       review_session_mode: params.reviewSessionMode,
+      review_target: params.reviewTarget,
       ...(params.kind === "review" ? { structured_review: params.reviewInput?.structured !== false } : {}),
       cwd: params.cwd,
       workspace_root: workspace,
@@ -2056,6 +2186,8 @@ export class JobManager {
         locks,
         existingBinding,
         resume,
+        isFirstSend,
+        persistBinding,
         sessionId,
         ...usageBaselines,
         verifyCommands,
@@ -2070,7 +2202,7 @@ export class JobManager {
       driver,
       locks,
       timeoutSec,
-      persistBinding: params.persistBinding,
+      persistBinding,
       resumedSession: resume,
       networkAccess: params.networkAccess,
       ...usageBaselines,
@@ -2090,6 +2222,7 @@ export class JobManager {
           driver,
           existingBinding,
           resume,
+          isFirstSend,
           params,
         });
         active.before = prepared.before;
@@ -2164,6 +2297,7 @@ export class JobManager {
     detached?: boolean;
     existingBinding?: SessionBinding;
     resume: boolean;
+    isFirstSend: boolean;
     params: {
       kind: JobKind;
       cwd: string;
@@ -2178,17 +2312,45 @@ export class JobManager {
       networkAccess?: boolean;
     };
   }): Promise<{ before: WorkspaceSnapshot; prompt: string }> {
-    const { jobId, meta, existingBinding, resume, params } = args;
+    const { jobId, meta, existingBinding, resume, isFirstSend, params } = args;
     const before = await collectWorkspaceSnapshot(params.cwd, {
       lightweight: meta.read_only && args.driver.capabilities?.readOnly === true,
     });
     meta.turn_baseline_ref = before.baseline;
     let prompt = params.prompt;
     if (params.reviewInput) {
-      meta.review_scope = await resolveReviewScope(params.cwd, params.reviewInput.baseRef);
-      prompt = buildReviewPrompt(params.reviewInput.mode ?? "adversarial", params.reviewInput.scopeHint,
-        params.reviewInput.focus, meta.review_scope, params.reviewInput.structured !== false);
-      if (params.prompt) prompt = `${params.prompt}\n\n${prompt}`;
+      const reviewTarget: ReviewTarget = params.reviewInput.target ?? "code";
+      const cleanPaths = params.reviewInput.paths?.map((item) => item.trim()).filter(Boolean);
+      if (reviewTarget === "plan") {
+        if (params.reviewInput.baseRef !== undefined) {
+          meta.review_scope = await resolveReviewScope(params.cwd, params.reviewInput.baseRef);
+        } else if (cleanPaths?.length) {
+          meta.review_scope = { scope_files: [...new Set(cleanPaths)].sort() };
+        }
+      } else {
+        const scope = await resolveReviewScope(params.cwd, params.reviewInput.baseRef);
+        if (cleanPaths?.length && scope.scope_files?.length) {
+          const repoRoot = before.root ?? params.cwd;
+          const cwdRelPrefix = path.relative(repoRoot, params.cwd).replaceAll(path.sep, "/");
+          scope.scope_files = scope.scope_files.filter(
+            (file) => !findUnexpectedChangedFiles([file], cleanPaths, cwdRelPrefix, repoRoot)?.length,
+          );
+        }
+        meta.review_scope = scope;
+      }
+      const reviewSection = buildReviewPrompt({
+        target: reviewTarget,
+        mode: params.reviewInput.mode ?? "pragmatic",
+        scopeHint: params.reviewInput.scopeHint,
+        focus: params.reviewInput.focus,
+        plan: params.reviewInput.plan,
+        nonGoals: params.reviewInput.nonGoals,
+        paths: cleanPaths,
+        reviewScope: meta.review_scope,
+        structured: params.reviewInput.structured !== false,
+        isFollowup: Boolean(params.prompt),
+      });
+      prompt = params.prompt ? `${params.prompt}\n\n${reviewSection}` : reviewSection;
     }
     if (params.kind === "send") {
       const turnContract = formatTurnContract({
@@ -2198,7 +2360,7 @@ export class JobManager {
       });
       if (turnContract) prompt = `${turnContract}\n\n${prompt}`;
     }
-    if (!resume && params.contextPacket) {
+    if (isFirstSend && params.contextPacket) {
       const required = new Set(params.verifyCommands);
       const verify_commands = params.contextPacket.verify_commands?.filter(command => !required.has(command));
       const handoff = formatContextPacket({ ...params.contextPacket, verify_commands });
@@ -2211,11 +2373,11 @@ export class JobManager {
           (params.permissionMode === "workspace-write" && existingBinding.last_network_access !== params.networkAccess)
         ),
       );
-      if (!resume || sandboxChanged) {
+      if (isFirstSend || sandboxChanged) {
         const sandboxNote = buildSandboxBoundaryNote(params.permissionMode, params.networkAccess, params.cwd, sandboxChanged);
         if (sandboxNote) prompt = `${sandboxNote}\n\n${prompt}`;
       }
-      if (!resume) {
+      if (isFirstSend) {
         prompt = `${this.config.executorCharter}\n\n${prompt}`;
       }
     }
@@ -2480,6 +2642,8 @@ export class JobManager {
     locks: FileLock[];
     existingBinding?: SessionBinding;
     resume: boolean;
+    isFirstSend: boolean;
+    persistBinding: boolean;
     sessionId?: string;
     verifyCommands?: string[];
     timeoutSec: number;
@@ -2498,6 +2662,7 @@ export class JobManager {
       allowedPaths?: string[];
       images?: string[];
       onProgress?: ProgressListener;
+      role?: WorkerRole;
       model?: string;
       permissionMode: PermissionMode;
       networkAccess?: boolean;
@@ -2506,7 +2671,7 @@ export class JobManager {
       persistBinding: boolean;
     };
   }): Promise<JobBrief> {
-    const { jobId, meta, driver, workspace, locks, existingBinding, resume, sessionId, timeoutSec, idleTimeoutSec, params } = args;
+    const { jobId, meta, driver, workspace, locks, existingBinding, resume, isFirstSend, persistBinding, sessionId, timeoutSec, idleTimeoutSec, params } = args;
     let resolveDone!: () => void;
     const done = new Promise<void>((resolve) => { resolveDone = resolve; });
     const prep = { cancelled: false, done, resolveDone };
@@ -2536,6 +2701,7 @@ export class JobManager {
         detached: true,
         existingBinding,
         resume,
+        isFirstSend,
         params,
       });
       if (prep.cancelled || this.closing) {
@@ -2560,6 +2726,7 @@ export class JobManager {
         ...process.env,
         COMMANDCODEX_RUNS_DIR: path.resolve(this.config.runsDir),
         COMMANDCODEX_BINDINGS_FILE: path.resolve(this.config.bindingsFile),
+        ...(this.config.rolesConfigFile ? { COMMANDCODEX_CONFIG_FILE: path.resolve(this.config.rolesConfigFile) } : {}),
         COMMANDCODEX_WAIT_DIR: path.resolve(this.config.waitDir ?? defaultWaitDir()),
         COMMANDCODEX_CODEX_BIN: codexBin.includes(path.sep) ? path.resolve(codexBin) : codexBin,
         COMMANDCODEX_MAX_LOG_BYTES: String(this.config.maxLogBytes),
@@ -2610,6 +2777,7 @@ export class JobManager {
         conversationId: params.conversationId,
         sessionId,
         worker: driver.name,
+        role: params.role,
         model: params.model,
         reasoningEffort: params.reasoningEffort,
         permissionMode: params.permissionMode,
@@ -2618,7 +2786,7 @@ export class JobManager {
         extraArgs: params.extraArgs,
         timeoutSeconds: timeoutSec,
         idleTimeoutSeconds: idleTimeoutSec,
-        persistBinding: params.persistBinding,
+        persistBinding,
         structuredReview: params.reviewInput?.structured !== false,
         existingCreatedAt: resume ? existingBinding?.created_at : undefined,
         sessionUsageBaseline: args.sessionUsageBaseline,

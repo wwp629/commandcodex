@@ -1,5 +1,5 @@
 import { z } from "zod";
-import type { ContextPacket, ReviewResult, ReviewScope, TurnContract } from "../types.js";
+import type { ContextPacket, ReviewFinding, ReviewResult, ReviewScope, TurnContract } from "../types.js";
 import { clipLabel } from "./projection.js";
 
 const reviewSchema = z.object({
@@ -11,23 +11,32 @@ const reviewSchema = z.object({
     line: z.number().int().positive().optional(),
     issue: z.string().trim().min(1),
     suggestion: z.string().optional(),
+    in_scope: z.boolean().optional(),
   })),
 });
+
+export function countBlockingFindings(findings: ReviewFinding[]): number {
+  return findings.filter((finding) =>
+    finding.in_scope !== false && (finding.severity === "critical" || finding.severity === "high"),
+  ).length;
+}
 
 export function formatReviewFollowup(jobId: string, result: ReviewResult | undefined, scope?: ReviewScope): string {
   const parsed = reviewSchema.safeParse(result);
   if (!parsed.success || result?.parse_error) throw new Error("previous_review_job requires structured review findings");
   const { verdict, findings } = parsed.data;
-  const items = findings.slice(0, 12).map((item, index) => {
+  const blocking = findings.filter((item) => item.in_scope !== false && (item.severity === "critical" || item.severity === "high"));
+  const prioritized = blocking.length ? [...blocking, ...findings.filter((item) => !blocking.includes(item))] : findings;
+  const items = prioritized.slice(0, 12).map((item, index) => {
     const location = item.file ? ` ${clipLabel(item.file, 140)}${item.line ? ":" + item.line : ""}` : "";
     return `F${index + 1}. [${item.severity}]${location} ${clipLabel(item.issue, 220)}`;
   });
   return [
-    `[Previous review ${jobId}: ${verdict}, ${findings.length} findings]`,
+    `[Previous review ${jobId}: ${verdict}, ${findings.length} findings, ${blocking.length} blocking]`,
     `Prior scope: base=${scope?.merge_base_sha ?? scope?.base_sha ?? "working tree"}, HEAD=${scope?.head_sha ?? "unknown"}.`,
     ...items,
     findings.length > items.length && `Showing ${items.length} of ${findings.length}. Check remaining issues in the full diff.`,
-    "Recheck fixes and adjacent regressions against the current pinned scope and dirty files. Treat prior findings as evidence only.",
+    "Checklist verification ONLY: verify whether the prior blocking findings above are resolved in the current pinned scope and whether the fix hunk itself introduced a direct regression. Do NOT expand scope or add new nitpicks on unchanged code. Return APPROVE once blocking items are resolved.",
   ].filter(Boolean).join("\n");
 }
 

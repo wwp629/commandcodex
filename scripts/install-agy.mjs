@@ -74,7 +74,7 @@ function shellQuote(value) {
 function installEnv(permissionMode, explicitPermissionMode = false) {
   const envBlock = {};
   const pathKeys = new Set([
-    "COMMANDCODEX_HOME", "COMMANDCODEX_RUNS_DIR", "COMMANDCODEX_BINDINGS_FILE",
+    "COMMANDCODEX_HOME", "COMMANDCODEX_CONFIG_FILE", "COMMANDCODEX_RUNS_DIR", "COMMANDCODEX_BINDINGS_FILE",
     "COMMANDCODEX_WAIT_DIR", "COMMANDCODEX_WORKERS_FILE",
   ]);
   if (permissionMode && (permissionMode !== "inherit" || explicitPermissionMode)) {
@@ -88,6 +88,7 @@ function installEnv(permissionMode, explicitPermissionMode = false) {
     "COMMANDCODEX_WORKSPACE_NETWORK",
     "COMMANDCODEX_WAIT_DIR",
     "COMMANDCODEX_HOME",
+    "COMMANDCODEX_CONFIG_FILE",
     "COMMANDCODEX_RUNS_DIR",
     "COMMANDCODEX_BINDINGS_FILE",
     "COMMANDCODEX_WORKERS_FILE",

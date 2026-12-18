@@ -3,7 +3,7 @@ import { parseArgs } from "node:util";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { loadConfig } from "./config.js";
-import { runDiff, runDoctor, runGc, runHistory, runList, runSessions, runTakeover, runWatch } from "./cli/watch.js";
+import { runConfigCli, runDiff, runDoctor, runGc, runHistory, runList, runSessions, runTakeover, runWatch } from "./cli/watch.js";
 import { createDriverRegistry } from "./drivers/registry.js";
 import { JobManager, type DetachedRunnerSpec } from "./jobs/manager.js";
 import { runMcpStdioServer } from "./mcp/server.js";
@@ -28,6 +28,8 @@ Usage:
   commandcodex list [limit]      List recent worker turns
   commandcodex sessions          List 1:1 Antigravity conversation <-> worker session bindings
   commandcodex doctor            Inspect Node, Codex CLI, agy CLI, and RunStore health
+  commandcodex config [show|set|unset]
+                                Show or update hot-reloaded role model routing in config.json
   commandcodex --help            Show this help message
 `);
 }
@@ -160,6 +162,11 @@ async function main(): Promise<void> {
   if (cmd === "doctor") {
     const code = await runDoctor(config, registry);
     process.exitCode = code;
+    return;
+  }
+
+  if (cmd === "config") {
+    process.exitCode = runConfigCli(config, args.slice(1));
     return;
   }
 

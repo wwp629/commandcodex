@@ -1,9 +1,10 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { z } from "zod";
 import type { GenericWorkerConfig } from "./drivers/generic.js";
-import type { AppConfig, PermissionMode } from "./types.js";
+import type { AppConfig, PermissionMode, ReasoningEffort, RoleModelSpec, WorkerRole } from "./types.js";
 
 const VALID_PERMISSION_MODES = new Set<PermissionMode>([
   "inherit",
@@ -27,10 +28,10 @@ export const DEFAULT_EXECUTOR_CHARTER =
   "During intermediate coding/debugging, run ONLY typecheck/build plus targeted --test-name-pattern or specific changed test files. NEVER run the full test suite (npm test) except at final release closeout or for explicitly requested final acceptance. " +
   "Canonicalize macOS temp paths with fs.realpathSync.native before asserting paths. Keep test temps workspace-local except for non-Git isolation fixtures, which must use a writable external temp directory outside all .git ancestors (e.g. os.tmpdir()). Run host-required probes directly without failing a sandboxed pass first. " +
   "Stop once requested edits and specified verification commands pass. " +
-  "Keep the implementation direct. Avoid paper-trail/explanatory comments, extra abstractions, redundant defensive code, and unrequested audit or hashing. " +
+  "Avoid paper-trail/explanatory comments, extra abstractions, redundant defensive code, and unrequested audit or hashing. " +
+  "If completing the goal requires changing interfaces outside allowed_paths or contradicts actual source signatures, STOP speculative workarounds immediately and report the exact file:line mismatch and minimal required scope adjustment. " +
   "No hedging or shallow 'undetermined'. For failures, inspect source and data, test a falsifiable cause with quantitative evidence, then verify a fix in scope or give the exact blocker. " +
-  "Sanity-check fitted parameters, thresholds, and scoring rules with a real or boundary case, including shadowed gates, normalization, empty inputs, and false positives. " +
-  "Probe and invoke local binaries and venv imports directly when package-manager checks fail. Use explicit timeouts, clean up subprocesses, and never copy node_modules or large directories into /tmp. " +
+  "Probe and invoke local binaries and venv imports directly when package-manager checks fail. Bound network fetches and background servers with explicit timeouts (run verify_commands directly without custom perl/python timeout wrappers), clean up subprocesses, and never copy node_modules or large directories into /tmp. " +
   "Never run git commit, git push, destructive git history rewrites, or stage/commit secrets (.env, credentials) unless explicitly instructed in this turn. " +
   "Report the verdict first, then changed files, exact verification output, and concrete blockers.]";
 
@@ -291,6 +292,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
       env.COMMANDCODEX_BINDINGS_FILE?.trim() || path.join(stateDir, "bindings.json"),
       homeDir,
     )),
+    rolesConfigFile: path.resolve(expandHome(
+      env.COMMANDCODEX_CONFIG_FILE?.trim() || path.join(stateDir, "config.json"),
+      homeDir,
+    )),
     maxLogBytes: parseIntBounded(
       env.COMMANDCODEX_MAX_LOG_BYTES,
       50 * 1024 * 1024,
@@ -364,4 +369,187 @@ export function loadGenericWorkerConfigs(config: AppConfig): GenericWorkerConfig
     );
     return [];
   }
+}
+
+export const WORKER_ROLES = ["review", "execute", "fast"] as const;
+const VALID_REASONING_EFFORTS = ["low", "medium", "high", "xhigh", "max"] as const;
+
+const roleModelSpecSchema = z.object({
+  model: z.string().trim().min(1).optional(),
+  reasoning_effort: z.enum(VALID_REASONING_EFFORTS).optional(),
+  profile: z.string().trim().min(1).optional(),
+}).strict();
+
+const rolesConfigSchema = z.object({
+  roles: z.object({
+    review: roleModelSpecSchema.optional(),
+    execute: roleModelSpecSchema.optional(),
+    fast: roleModelSpecSchema.optional(),
+  }).partial().optional(),
+});
+
+export interface LoadedRolesConfig {
+  path: string;
+  exists: boolean;
+  roles: Partial<Record<WorkerRole, RoleModelSpec>>;
+  error?: string;
+}
+
+export interface ResolvedRoleRouting {
+  role: WorkerRole;
+  model?: string;
+  reasoningEffort?: ReasoningEffort;
+  profile?: string;
+}
+
+interface RolesCacheEntry {
+  stamp: string;
+  value: LoadedRolesConfig;
+}
+
+const rolesConfigCache = new Map<string, RolesCacheEntry>();
+
+function defaultRolesConfigFile(): string {
+  const homeDir = os.homedir();
+  const stateDir = path.resolve(expandHome(process.env.COMMANDCODEX_HOME?.trim() || "~/.commandcodex", homeDir));
+  return path.resolve(expandHome(
+    process.env.COMMANDCODEX_CONFIG_FILE?.trim() || path.join(stateDir, "config.json"),
+    homeDir,
+  ));
+}
+
+function cloneRoles(roles: Partial<Record<WorkerRole, RoleModelSpec>>): Partial<Record<WorkerRole, RoleModelSpec>> {
+  const cloned: Partial<Record<WorkerRole, RoleModelSpec>> = {};
+  for (const role of WORKER_ROLES) {
+    const spec = roles[role];
+    if (spec) cloned[role] = { ...spec };
+  }
+  return cloned;
+}
+
+/**
+ * Hot-load role model routing configuration from ~/.commandcodex/config.json (cached by mtime + size).
+ */
+export function loadRolesConfig(configFile?: string): LoadedRolesConfig {
+  const resolvedPath = path.resolve(expandHome(configFile?.trim() || defaultRolesConfigFile()));
+  let stat: fs.Stats;
+  try {
+    stat = fs.statSync(resolvedPath);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+      rolesConfigCache.delete(resolvedPath);
+      return { path: resolvedPath, exists: false, roles: {} };
+    }
+    const message = err instanceof Error ? err.message : String(err);
+    return { path: resolvedPath, exists: false, roles: {}, error: message };
+  }
+
+  const stamp = `${stat.ino}:${stat.size}:${stat.mtimeMs}`;
+  const cached = rolesConfigCache.get(resolvedPath);
+  if (cached && cached.stamp === stamp) {
+    return {
+      path: cached.value.path,
+      exists: cached.value.exists,
+      roles: cloneRoles(cached.value.roles),
+      ...(cached.value.error ? { error: cached.value.error } : {}),
+    };
+  }
+
+  let value: LoadedRolesConfig;
+  try {
+    const raw = fs.readFileSync(resolvedPath, "utf8");
+    const parsed = rolesConfigSchema.parse(JSON.parse(raw));
+    value = {
+      path: resolvedPath,
+      exists: true,
+      roles: cloneRoles(parsed.roles ?? {}),
+    };
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    value = {
+      path: resolvedPath,
+      exists: true,
+      roles: {},
+      error: message,
+    };
+  }
+
+  rolesConfigCache.set(resolvedPath, { stamp, value });
+  return {
+    path: value.path,
+    exists: value.exists,
+    roles: cloneRoles(value.roles),
+    ...(value.error ? { error: value.error } : {}),
+  };
+}
+
+/**
+ * Atomically update a role slot in ~/.commandcodex/config.json while preserving other roles and keys.
+ */
+export function saveRoleConfig(configFile: string, role: WorkerRole, spec: RoleModelSpec): LoadedRolesConfig {
+  const resolvedPath = path.resolve(expandHome(configFile.trim() || defaultRolesConfigFile()));
+  const validated = roleModelSpecSchema.parse({
+    ...(spec.model !== undefined ? { model: spec.model } : {}),
+    ...(spec.reasoning_effort !== undefined ? { reasoning_effort: spec.reasoning_effort } : {}),
+    ...(spec.profile !== undefined ? { profile: spec.profile } : {}),
+  });
+
+  let root: Record<string, unknown> = {};
+  if (fs.existsSync(resolvedPath)) {
+    const parsed: unknown = JSON.parse(fs.readFileSync(resolvedPath, "utf8"));
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error(`Invalid roles config object in ${resolvedPath}`);
+    }
+    root = { ...(parsed as Record<string, unknown>) };
+  }
+
+  const existingRolesRaw = root.roles;
+  if (existingRolesRaw !== undefined && (!existingRolesRaw || typeof existingRolesRaw !== "object" || Array.isArray(existingRolesRaw))) {
+    throw new Error(`Invalid "roles" object in ${resolvedPath}`);
+  }
+  const nextRoles: Record<string, unknown> = existingRolesRaw ? { ...(existingRolesRaw as Record<string, unknown>) } : {};
+  const cleanSpec: RoleModelSpec = {};
+  if (validated.model !== undefined) cleanSpec.model = validated.model;
+  if (validated.reasoning_effort !== undefined) cleanSpec.reasoning_effort = validated.reasoning_effort;
+  if (validated.profile !== undefined) cleanSpec.profile = validated.profile;
+
+  if (Object.keys(cleanSpec).length > 0) {
+    nextRoles[role] = cleanSpec;
+  } else {
+    delete nextRoles[role];
+  }
+  root.roles = nextRoles;
+
+  const dir = path.dirname(resolvedPath);
+  fs.mkdirSync(dir, { recursive: true });
+  const tmpPath = path.join(dir, `.${path.basename(resolvedPath)}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`);
+  try {
+    fs.writeFileSync(tmpPath, `${JSON.stringify(root, null, 2)}\n`, "utf8");
+    fs.renameSync(tmpPath, resolvedPath);
+  } catch (err) {
+    try { fs.unlinkSync(tmpPath); } catch {}
+    throw err;
+  }
+
+  rolesConfigCache.delete(resolvedPath);
+  return loadRolesConfig(resolvedPath);
+}
+
+/**
+ * Resolve role-based model/effort/profile routing from config.json for a send or review job.
+ */
+export function resolveRoleRouting(
+  kind: "send" | "review",
+  explicitRole: WorkerRole | undefined,
+  config: Pick<AppConfig, "rolesConfigFile">,
+): ResolvedRoleRouting {
+  const role: WorkerRole = explicitRole ?? (kind === "review" ? "review" : "execute");
+  const loaded = loadRolesConfig(config.rolesConfigFile);
+  const spec = loaded.roles[role];
+  return {
+    role,
+    model: spec?.model,
+    reasoningEffort: spec?.reasoning_effort,
+    profile: spec?.profile,
+  };
 }

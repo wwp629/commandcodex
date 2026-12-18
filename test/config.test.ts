@@ -102,7 +102,7 @@ test("configured registries retain Codex and skip duplicate names with stderr wa
   const stderr = t.mock.method(process.stderr, "write", () => true);
   try {
     const registry = createDriverRegistry(config);
-    assert.deepEqual(registry.list(), ["codex", "custom"]);
+    assert.deepEqual(registry.list(), ["codex", "codebuddy", "custom"]);
     assert.ok(registry.get("codex") instanceof CodexExecDriver);
     assert.equal(registry.get("custom").takeoverCommand("sess"), "first sess");
   } finally {

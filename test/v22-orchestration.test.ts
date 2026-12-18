@@ -146,21 +146,23 @@ test("commandcodex config CLI supports show, set, and unset subcommands", async 
   assert.equal(initialJson.exists, false);
   assert.deepEqual(initialJson.roles, {});
 
-  await exec(process.execPath, [CLI_ENTRY, "config", "set", "review", "gpt-6.3-astra", "--effort", "high"], { env });
-  await exec(process.execPath, [CLI_ENTRY, "config", "set", "execute", "gpt-6.3-astra", "--effort", "medium"], { env });
-  await exec(process.execPath, [CLI_ENTRY, "config", "set", "fast", "gpt-6.2-sol", "--effort", "medium"], { env });
+  await exec(process.execPath, [CLI_ENTRY, "config", "set", "review", "gpt-6.3-astra", "--worker", "codex", "--effort", "medium"], { env });
+  await exec(process.execPath, [CLI_ENTRY, "config", "set", "execute", "deepseek-v4.1-flash", "--worker", "codebuddy", "--effort", "high"], { env });
+  await exec(process.execPath, [CLI_ENTRY, "config", "set", "fast", "deepseek-v4.1-flash", "--worker", "codebuddy", "--effort", "medium"], { env });
 
   const shown = JSON.parse((await exec(process.execPath, [CLI_ENTRY, "config"], { env })).stdout);
   assert.equal(shown.exists, true);
   assert.deepEqual(shown.roles, {
-    review: { model: "gpt-6.3-astra", reasoning_effort: "high" },
-    execute: { model: "gpt-6.3-astra", reasoning_effort: "medium" },
-    fast: { model: "gpt-6.2-sol", reasoning_effort: "medium" },
+    review: { worker: "codex", model: "gpt-6.3-astra", reasoning_effort: "medium" },
+    execute: { worker: "codebuddy", model: "deepseek-v4.1-flash", reasoning_effort: "high" },
+    fast: { worker: "codebuddy", model: "deepseek-v4.1-flash", reasoning_effort: "medium" },
   });
 
   await exec(process.execPath, [CLI_ENTRY, "config", "unset", "fast"], { env });
   const afterUnset = JSON.parse((await exec(process.execPath, [CLI_ENTRY, "config", "show"], { env })).stdout);
   assert.equal(afterUnset.roles.fast, undefined);
+  assert.equal(afterUnset.roles.review.worker, "codex");
+  assert.equal(afterUnset.roles.execute.worker, "codebuddy");
   assert.equal(afterUnset.roles.review.model, "gpt-6.3-astra");
 });
 

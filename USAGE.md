@@ -81,8 +81,11 @@ trust_level = "trusted"
 ### 场景 B：只读调研或复杂故障排查（不动任何文件、不覆盖主开发上下文）
 > 「用 `commandcodex` 让 Codex 开启 **`read-only` + `isolated=true`** 排查 XX 状态为什么没有正确更新，给出文件行号与可证伪根因（自动走轻量 Git 模式并保护原实施会话）。」
 
-### 场景 C：代码审查（完全替代独立 `/codex-review`）
-> 「使用 `worker_review`（推荐 **`session_mode="isolated"`** 开启独立可复用审查会话）对当前未提交改动（或 `base_ref="<commit>"`）做一次严格只读审查；第二轮修复后传 `previous_review_job` 做增量复核。」
+### 场景 C：方案与代码收敛审查（共享 1:1 会话缓存）
+> 审方案（跳过脏文件干扰，审完无缝衔接 `worker_send`）：
+> 「使用 `worker_review` 传入 `target="plan"`、`plan="..."` 与 `non_goals=[...]` 对本次实现方案做只读可行性核验。」
+> 审代码（默认 `mode="pragmatic"` + `session_mode="paired"`，仅在有 Critical/High 阻断项修复后传 `previous_review_job` 闭卷复核）：
+> 「使用 `worker_review` 传入 `paths=[...]` 锁定本次改动文件做只读收敛审查；若 `blocking_count === 0` 则直接由我裁决收口。」
 
 若只需一次完全隔离的冷盲审：
 > 「使用 `worker_review` 开启 **`fresh_session: true`** 对 `base_ref="<commit>"` 做一次冷盲审。」
@@ -117,7 +120,8 @@ trust_level = "trusted"
 | `images` | 否 | — | 传给 Codex `--image` 的本地图片/截图路径数组 |
 | `permission_mode` | 否 | `"inherit"` | 编码轮**强烈建议省略**以继承 `~/.codex/config.toml`；只读讨论可显式传 `"read-only"`；另有 `"workspace-write"`、`"bypass"` |
 | `network_access` | 否 | — | 仅当 `workspace-write` 时生效：`true` 同时允许外网与 `127.0.0.1` 回环，`false` 禁用网络 |
-| `model` / `reasoning_effort` | 否 | 继承配置 | 覆盖本次模型（如 `gpt-6.3-astra`）与思考强度（`low` / `medium` / `high` / `xhigh` / `max`）；常规建议省略继承本机配置 |
+| `model` / `reasoning_effort` | 否 | 继承角色配置 | 覆盖本次模型与思考强度（`low` / `medium` / `high` / `xhigh` / `max`）；常规建议省略，自动走 `~/.commandcodex/config.json` 角色热路由 |
+| `role` | 否 | `"execute"` | 显式选择角色槽位（`"execute"` / `"fast"` / `"review"`）；已有主会话建议保持默认 `"execute"` 以维护 Prompt Cache |
 | `async` | 否 | `false` | 中大型任务推荐传 **`true`**（立即返回 `running` + `await_command` 走后台零轮询唤醒） |
 | `wait_seconds` | 否 | `45` | 同步最多等待秒数（`0..300`，设 `0` 等同 `async: true`） |
 | `timeout_seconds` | 否 | `3600` | 墙钟硬超时秒数（`0` 关闭，或 `10..86400`） |
@@ -130,23 +134,27 @@ trust_level = "trusted"
 
 ---
 
-### 4.2 `worker_review` —— 只读结构化代码审查
+### 4.2 `worker_review` —— 只读结构化方案/代码审查
 
-强制以 `read-only` 沙箱执行审查，默认仅要求输出单份结构化 JSON 裁决（`APPROVE` / `REQUEST_CHANGES` / `INCOMPLETE`；仅 `status === "completed"` 且 `verdict === "APPROVE"` 视为自动通过；最新审查回复被截断会强制落入 `INCOMPLETE`）。在结构化审查已存在完整 `review_result` 时，`compact` 返回会自动省略重复的 raw `last_message`。
+强制以 `read-only` 沙箱执行审查，默认保持 `session_mode: "paired"` 共享 1:1 会话 Prompt Cache（先 `target: "plan"` 审方案，再 `worker_send` 实现时直接复用已缓存前缀），默认仅要求输出单份结构化 JSON 裁决（`APPROVE` / `REQUEST_CHANGES` / `INCOMPLETE`；当 `status === "completed"` 且 `verdict === "APPROVE"` 或 `blocking_count === 0` 时即可放行；最新审查回复被截断会强制落入 `INCOMPLETE`）。在结构化审查已存在完整 `review_result` 时，`compact` 返回会自动省略重复的 raw `last_message`，并展示前 8 条 findings 与 `blocking_count`。
 
 | 参数 | 必填 | 默认值 | 说明 |
 | --- | --- | --- | --- |
 | `cwd` | 是 | — | 目标仓库目录 |
+| `target` | 否 | `"code"` | `"plan"`（核查方案与源码一致性和核心不变量，默认跳过工作区脏文件扫描）或 `"code"`（代码变更审查） |
+| `plan` | 否 | — | `target="plan"` 时传入的待审实现方案文本 |
+| `non_goals` | 否 | — | 明确不做的边界列表，禁止审查员对非目标提需求或建议重构 |
+| `paths` | 否 | — | 限制审查聚焦的文件/目录路径列表（`code` 模式下同步过滤无关脏文件） |
 | `base_ref` | 否 | — | Git 基线引用（如 `"main"` 或某 commit SHA），审查该提交以来的分支更改及当前工作区脏文件（大范围自动仅传输基线 refs + 样本） |
-| `session_mode` | 否 | `"paired"` | `"paired"`（复用实施绑定）、`"isolated"`（复用独立的 `review_session_id`，不污染主实施会话）、`"fresh"`（单次隔离冷审） |
-| `previous_review_job` | 否 | — | 传入上轮已完成审查的 `job_id`，自动构造精简增量核查清单（最多 12 条 finding）供第 2 轮复核 |
+| `session_mode` | 否 | `"paired"` | `"paired"`（复用 1:1 绑定会话与缓存，默认）、`"isolated"`（复用独立的 `review_session_id`）、`"fresh"`（单次隔离冷审） |
+| `previous_review_job` | 否 | — | 传入上轮已完成审查的 `job_id`，构造闭卷核销清单（仅核查原阻断项修复及直接回归，不扩新范围） |
 | `fresh_session` | 否 | `false` | **`true`** 等价强制 `"fresh"`（不影响原绑定） |
 | `lane` | 否 | — | 对应并行通道 `lane` 下的审查，配合 `previous_review_job` 受同会话同 lane 校验保护 |
-| `mode` | 否 | `"adversarial"` | `"adversarial"`（默认对抗式严审，重点排查隐蔽边界与假阳性）或 `"standard"`（标准审查） |
+| `mode` | 否 | `"pragmatic"` | `"pragmatic"`（默认务实收敛，仅真 `critical/high` 阻断）、`"standard"`（标准审查）或 `"adversarial"`（对抗式深挖） |
 | `scope_hint` / `focus` | 否 | — | 审阅范围说明与重点关注的模块/不变量 |
 | `images` | 否 | — | 附带 UI 截图供多模态检查 |
 | `structured` | 否 | `true` | 是否要求与校验尾部结构化 JSON 裁决 |
-| `async` / `wait_seconds` / `timeout_seconds` / `idle_timeout_seconds` / `model` / `reasoning_effort` / `detail` | 否 | 同上 | 与 `worker_send` 行为一致 |
+| `role` / `async` / `wait_seconds` / `timeout_seconds` / `idle_timeout_seconds` / `model` / `reasoning_effort` / `detail` | 否 | `"review"` / 同上 | 默认路由到 `config.json` 的 `review` 槽位，其余与 `worker_send` 行为一致 |
 
 ---
 
@@ -175,9 +183,9 @@ trust_level = "trusted"
 3. **跨平台路径与沙箱一次性到位**
    - macOS 测试临时目录与路径断言统一经 `fs.realpathSync.native`（避免 `/var` ⇄ `/private/var` 差异），测试脚本定位仓库资源优先用 `import.meta.dirname`；显式测非 Git 隔离的夹具放到 `.git` 祖先之外的外部 `os.tmpdir()`；
    - 跨进程信号、进程探针或跨目录命令直接按所需权限执行，避免先在受限沙箱挂一遍再提权重跑。
-4. **审查 2 轮硬熔断与 AGY 裁决权**
-   - 同一阶段 `worker_review` 最多执行 **2 轮**（Round 1 可 `fresh_session: true` 冷盲审 → AGY 筛选采纳修复 → Round 2 原则上复用会话且仅按已采纳项复验收口，严禁扩新范围无限盲审）。
-   - Critical / High 真实缺陷必改；Low / Info 或缺乏实证的假设性微调由 AGY 行使裁决权豁免跳过并在交付中注明边界。
+4. **收敛审查 2 轮熔断与主控尾盘直收**
+   - 审方案用 `target: "plan"` + `plan` + `non_goals`，审代码用 `paths` 限定路径。当返回 `APPROVE` 或 `blocking_count === 0` 时即通过；仅在存在真实 Critical/High 阻断项修复后，才使用 `previous_review_job` 进行最多 1 次闭卷核销（同一任务链最多 2 轮）。
+   - Medium / Low / Info 或范围外建议由 AGY 裁决跳过或本地直接吸收；Codex 完成主体改动后仅剩 `≤30 行` 尾盘微调时，由 AGY 本地修改并验证交付，避免额外往返。
 
 ---
 
@@ -194,7 +202,8 @@ trust_level = "trusted"
 | `commandcodex gc [--keep N] [--days D] [--dry-run]` | 回收过期运行日志目录（默认保底保留最近 50 条或按天数；原子校验锁住所有 `running` 与被 `bindings.json` 引用的记录绝不误删）。 |
 | `commandcodex list [limit]` | 列出最近 N 次作业概况（默认 20）。 |
 | `commandcodex sessions` | 列出所有持久化 1:1 绑定记录。 |
-| `commandcodex doctor` | 诊断 Node、Codex CLI、`agy` CLI、权限及插件版本匹配状态。 |
+| `commandcodex config [show \| set <role> <model> [--effort <e>] \| unset <role>]` | 查看或热更新 `~/.commandcodex/config.json` 中的角色模型槽位（`review` / `execute` / `fast`），立即对后续任务生效，无需重启 MCP。 |
+| `commandcodex doctor` | 诊断 Node、Codex CLI、`agy` CLI、角色配置、权限及插件版本匹配状态。 |
 | `commandcodex install [...]` | 安装或更新本机 Antigravity 插件与 CLI 软链（详情见 `--help`）。 |
 
 ---
@@ -206,6 +215,7 @@ trust_level = "trusted"
 | 环境变量 | 默认值 | 说明 |
 | --- | --- | --- |
 | `COMMANDCODEX_HOME` | `~/.commandcodex` | 持久化状态根目录 |
+| `COMMANDCODEX_CONFIG_FILE` | `<HOME>/config.json` | 热加载角色模型配置（`roles.review` / `roles.execute` / `roles.fast`） |
 | `COMMANDCODEX_RUNS_DIR` | `<HOME>/runs` | 每次运行产物（`meta.json`、`events.jsonl`、`last-message.md`、patch 等）目录 |
 | `COMMANDCODEX_BINDINGS_FILE` | `<HOME>/bindings.json` | 1:1 会话绑定映射与高水位文件 |
 | `COMMANDCODEX_WAIT_DIR` | `/tmp/commandcodex-<uid>` (Windows 用 `os.tmpdir()`) | `wait.mjs` 跨重启心跳与状态桥目录 |

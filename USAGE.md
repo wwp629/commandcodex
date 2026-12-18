@@ -1,6 +1,6 @@
-# `commandcodex` 双模型协同使用详细指南
+# `commandcodex` 多引擎协同使用详细指南
 
-> **核心定位**：`commandcodex` 是用于 **Antigravity（AGY 主脑/架构师） ⇄ Codex CLI（执行/多文件工程/测试助手）** 1:1 长期结对协同的 MCP 插件与 CLI 编排器。支持独立进程后台执行、断线续传、严格工作区防撞锁、Git 审计与自动化双模型代码审查。
+> **核心定位**：`commandcodex` 是用于 **Antigravity（AGY 主脑/架构师） ⇄ 双 CLI 引擎（CodeBuddy 力工编码 + Codex 只读审查）** 持久化结对协同的 MCP 插件与 CLI 编排器。支持独立进程后台执行、断线续传、异构双槽位缓存复用、严格工作区防撞锁、Git 审计与自动化收敛代码审查。
 
 ---
 
@@ -23,10 +23,12 @@
 
 | 角色 | 职责范围 | 典型动作 |
 | --- | --- | --- |
-| **Antigravity (AGY)** | 架构设计、接口定义、波次拆分、UI 视觉约束、过程验收与封版测试 | 自己直接闭环 **`≤50 行、1～2 个文件`** 的精准小修；为 Codex 精准定位文件、符号与行号锚点；审阅 `turn_diff`；执行封版全量测试。 |
-| **Codex CLI (Worker)** | 多文件实现、跨模块迁移重构、单测编写、定向回归验证与只读对抗审查 | 通过 `worker_send` / `worker_review` 接单，在绑定会话里保持完整上下文与高缓存命中率，完成范围改动并回传结构化证据。 |
+| **Antigravity (AGY)** | 架构规划、方案设计、波次拆分、UI 视觉约束、过程裁决与收尾验收 | 自己直接闭环 **`≤50 行、1～2 个文件`** 的精准小修；为 Worker 精准定位文件、符号与行号锚点；裁决审查结果、吸收尾盘微调并完成收尾交付。 |
+| **CodeBuddy CLI (`execute`/`fast`)** | 多文件编码实现、跨模块迁移重构、单测编写与定向验证等力工执行 | 默认由 `roles.execute` 路由至 `codebuddy`（如 `deepseek-v4.1-flash / high`），经 `codebuddy-lowmem` 拉起并在主 `session_id` 上连续 `resume` 复用缓存。 |
+| **Codex CLI (`review`)** | 方案可行性预审（`target="plan"`）与代码收敛审查（`target="code"`） | 默认由 `roles.review` 路由至 `codex`（如 `gpt-6.3-astra / medium`），在独立 `review_session_id` 上跨方案预审与代码审查连续复用缓存。 |
 
 **核心机制特性**：
+- **默认分级自动流水线**：平时直接输入业务需求即可——轻量小修（`≤50 行`、`1～2 个文件`）由 AGY 本地直改闭环；中大型任务（`>50 行` 或 `≥3 个文件`）默认自动按「AGY 出方案 → Codex 预审方案 → CodeBuddy 编码测试 → Codex 收敛审代码 → AGY 裁决收尾」四步闭环执行。
 - **1:1 会话自动绑定**：PreToolUse Hook（`plugin/hooks/inject-conversation.mjs`）会自动把当前 AGY 的 `conversation_id` 注入工具调用。同一个 AGY 对话下连续多次调 `worker_send`，底层自动执行 `codex exec resume <session_id>` 延续上下文，无需重复传背景。
 - **跨重启断线恢复**：默认开启 `COMMANDCODEX_DETACH_JOBS=true`，每个任务在独立 runner 进程中运行。即使 AGY 客户端重启或切换窗口（如 `agy -c`），SessionStart Hook（`plugin/hooks/session-start.mjs`）也会自动检出仍运行中的 `await_command` 或已落盘摘要，不丢失进度与产物。
 - **内置互斥文件锁**：同一仓库根目录与同一会话同一时刻严格串行，即使后台子孙进程（如 `setsid` / 孤儿进程）未退出，持久化租约也会阻止后续任务抢占改写工作区。
@@ -56,7 +58,7 @@ commandcodex doctor
 - `mcp_entrypoint_exists: true`：MCP 入口 `dist/index.js` 构建存在；
 - `darwin_process_probe: "native_microsecond"`：macOS 微秒级原生进程身份探测正常（Linux 使用 `procfs` + `boot_id`）；
 - `codex_config`：当前从 `~/.codex/config.toml` 读取到的顶层生效配置（`model`、`model_reasoning_effort`、`approval_policy` 等）；
-- `drivers[].ok: true`：Codex CLI 二进制可用且版本正常。
+- `drivers[].ok: true`：`codex` 与 `codebuddy` 双引擎二进制均可用且版本正常。
 
 ### 2.3 `~/.codex/config.toml` 项目信任配置要点
 
@@ -130,7 +132,7 @@ trust_level = "trusted"
 | `isolated` | 否 | `false` | 与 `permission_mode: "read-only"` 配合使用，开展一次性不修改、不覆盖主绑定会话的只读调研 |
 | `lane` | 否 | — | 可选独立工作树并行通道名称（最多 4 路并发；同工作区仍严格互斥） |
 | `detail` | 否 | `"compact"` | 返回体详略；`"compact"` 按运行态白名单精简字段并保护列表总预算（保留越界、告警与 `await_command`） |
-| `worker` / `extra_args` | 否 | `"codex"` | 指定驱动名称或透传底层 CLI 参数 |
+| `worker` / `extra_args` | 否 | 按角色配置或 `"codex"` | 显式覆盖驱动名称（`"codex"` / `"codebuddy"` / 自定义名）或透传底层 CLI 参数 |
 
 ---
 
@@ -202,8 +204,8 @@ trust_level = "trusted"
 | `commandcodex gc [--keep N] [--days D] [--dry-run]` | 回收过期运行日志目录（默认保底保留最近 50 条或按天数；原子校验锁住所有 `running` 与被 `bindings.json` 引用的记录绝不误删）。 |
 | `commandcodex list [limit]` | 列出最近 N 次作业概况（默认 20）。 |
 | `commandcodex sessions` | 列出所有持久化 1:1 绑定记录。 |
-| `commandcodex config [show \| set <role> <model> [--effort <e>] \| unset <role>]` | 查看或热更新 `~/.commandcodex/config.json` 中的角色模型槽位（`review` / `execute` / `fast`），立即对后续任务生效，无需重启 MCP。 |
-| `commandcodex doctor` | 诊断 Node、Codex CLI、`agy` CLI、角色配置、权限及插件版本匹配状态。 |
+| `commandcodex config [show \| set <role> <model> [--worker <w>] [--effort <e>] \| unset <role>]` | 查看或热更新 `~/.commandcodex/config.json` 中的角色引擎与模型槽位（`review` / `execute` / `fast`），立即对后续任务生效，无需重启 MCP。 |
+| `commandcodex doctor` | 诊断 Node、Codex CLI、CodeBuddy CLI、`agy` CLI、角色配置、权限及插件版本匹配状态。 |
 | `commandcodex install [...]` | 安装或更新本机 Antigravity 插件与 CLI 软链（详情见 `--help`）。 |
 
 ---
@@ -220,6 +222,7 @@ trust_level = "trusted"
 | `COMMANDCODEX_BINDINGS_FILE` | `<HOME>/bindings.json` | 1:1 会话绑定映射与高水位文件 |
 | `COMMANDCODEX_WAIT_DIR` | `/tmp/commandcodex-<uid>` (Windows 用 `os.tmpdir()`) | `wait.mjs` 跨重启心跳与状态桥目录 |
 | `COMMANDCODEX_CODEX_BIN` | `"codex"` | Codex 可执行文件名或绝对路径 |
+| `COMMANDCODEX_CODEBUDDY_BIN` | `"codebuddy-lowmem"` | CodeBuddy 可执行文件名或绝对路径（默认找不到 `codebuddy-lowmem` 时自动回退 `codebuddy`） |
 | `COMMANDCODEX_DEFAULT_WORKER` | `"codex"` | 默认调用的 worker 驱动名 |
 | `COMMANDCODEX_PERMISSION_MODE` | `"inherit"` | 默认权限模式（`inherit` \| `read-only` \| `workspace-write` \| `bypass`） |
 | `COMMANDCODEX_DEFAULT_MODEL` | 未设置（由 CLI 配置决定） | 全局默认模型覆盖 |

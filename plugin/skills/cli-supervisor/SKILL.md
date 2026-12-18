@@ -1,17 +1,17 @@
 ---
 name: cli-supervisor
-description: Collaborate serially with a persistent paired Codex CLI session through commandcodex, keeping Antigravity responsible for architecture and final verification.
+description: Collaborate across dual CLI engines (CodeBuddy for heavy coding/testing and Codex for plan/code reviews) through commandcodex, keeping Antigravity responsible for planning, arbitration, and final verification.
 ---
 
-# Antigravity ⇄ Codex CLI SOP
+# Antigravity ⇄ 双引擎（CodeBuddy 执行 + Codex 审查）SOP
 
 ## 派工
 
-1. **1:1 会话绑定与缓存优先**：AGY 定架构、接口、UI 与验收；≤50 行、1–2 文件的小修直接本地闭环。大改走 `worker_send`，同一 conversation 默认全程绑定唯一 Codex `session_id`（`worker_send` 与 `worker_review` 默认均走 `paired` 共享上下文与 Prompt Cache）。先调用 `worker_review(target="plan")` 审方案后再调用 `worker_send`，会自动延续同一 `session_id`（`turn_count` 从 `0` 进阶为 `1` 并完整注入执行宪章），避免重复读代码。单轮控制在 1–2 个目标、2–6 个文件。
-2. **上下文裁剪与有界批读**：AGY 派工必须先通过 `grep`/`wc -l` 锁定精确改动文件路径、关键符号名与起止行号，连同 `allowed_paths`、`acceptance_criteria`、`verify_commands` 和 `on_failure` 一次性给足；`context_packet.constraints` 预埋环境避坑项与 `macOS realpathSync.native` 路径约定，避免 Codex 开局盲扫或撞沙箱。在 `read-only` 沙箱下严禁使用 `<<` heredoc 与写临时文件；跨多文件调研单条批读输出控制在 ≤40 KB / ≤1,000 行，超限时拆 2～3 批 `sed -n` 切片读完，禁止一次性 dump 多整份大文件。后续续用同一绑定，明确换新主题才传 `new_session:true`。
+1. **双引擎角色分工与双槽位 1:1 缓存（默认分级自动流水线）**：AGY（主控）定架构、出方案、裁决与收尾；`≤50 行`、`1–2 文件` 的小修直接本地闭环。`>50 行` 或 `≥3 文件` 的中大型编码任务无需用户口头指定步骤，默认自动走完 **「AGY 出方案 → `worker_review(target:"plan")` 预审 → `worker_send` 编码测试 → `worker_review(target:"code")` 收敛审查 → AGY 裁决收尾」** 四步闭环（用户明确要求直接修改或跳过审查除外）。`worker_send` 默认路由至 `execute` 引擎（CodeBuddy `deepseek-v4.1-flash/high`），`worker_review` 默认路由至 `review` 引擎（Codex `gpt-6.3-astra/medium`）。同构时共用主 `session_id`；异构时 `worker_send` 持久绑定主 `session_id` 复用执行缓存，`worker_review(plan/code)` 自动持久绑定独立 `review_session_id` 复用审查缓存，互不覆盖。单轮控制在 1–2 个目标、2–6 个文件。
+2. **上下文裁剪与有界批读**：AGY 派工必须先通过 `grep`/`wc -l` 锁定精确改动文件路径、关键符号名与起止行号，连同 `allowed_paths`、`acceptance_criteria`、`verify_commands` 和 `on_failure` 一次性给足；`context_packet.constraints` 预埋环境避坑项与 `macOS realpathSync.native` 路径约定，避免 Worker 开局盲扫或撞沙箱。在 `read-only` 沙箱下严禁使用 `<<` heredoc 与写临时文件；跨多文件调研单条批读输出控制在 ≤40 KB / ≤1,000 行，超限时拆 2～3 批 `sed -n` 切片读完，禁止一次性 dump 多整份大文件。后续续用同一绑定，明确换新主题才传 `new_session:true`。
 3. **测试分层**。编码和调试只跑编译检查与 `--test-name-pattern` 或受影响的测试文件，**过程中严禁运行全仓 `npm test`**。全仓回归仅在 AGY 封版收尾或明确要求最终验收时执行一次。测试默认使用工作区内的临时目录。显式验证非 Git 隔离的夹具必须使用外部可写临时目录（如 `os.tmpdir()`），确保所有祖先目录均无 `.git`。`diagnose_and_fix` 最多三次定向修复，`report` 需给源码、可证伪根因与量化证据。
-4. **角色热路由（Role Routing）**：编码与审查均省略 `permission_mode`、`model`、`reasoning_effort` 与 `role`，自动按 `~/.commandcodex/config.json` 热加载（默认 `review` / `execute` 同底座模型分层思考强度，`fast` 仅用于全新轻量单次任务或独立 `lane`）。切勿在主模型长会话中途随意切换到异构模型 `role:"fast"` 以免打碎 Prompt Cache。只读调研传 `permission_mode:"read-only"` 与 `isolated:true` 以享轻量 Git 快照且不覆盖主实施绑定（恢复编码时省略即可）。独立 git worktree 可选传 `lane` 并行（每会话最多 4 路，同工作区仍互斥）。`workspace-write` 下 `network_access:true` 同时放行一般网络和回环。
-5. **范围上报与尾盘主控直收**：用原生 `apply_patch` 手改源码，避免无关注释和防御性抽象。若 Codex 因接口签名冲突或需改 `allowed_paths` 外文件而停手上报，或 Codex 完成主体实现后仅剩 `≤30 行` 边角修正/单条验证补跑，**由主控 AGY 直接在本地完成微调并验证交付，禁止为小尾巴再次派单往返**。验证直跑真实工作区与本地二进制，禁止 bwrap 只读层、tmpfs 或临时副本。gitignored 构建产物不计越界，禁止复制 `node_modules`、擅自提交/推送/改写历史或暂存秘密。涉及跨进程信号、进程探针或跨目录读写的验证按所需权限直接执行，避免受限沙箱挂掉重跑；下载与常驻进程需自带超时与清理。
+4. **角色热路由（Role Routing）**：编码与审查均省略 `permission_mode`、`worker`、`model`、`reasoning_effort` 与 `role`，自动按 `~/.commandcodex/config.json` 热加载（模型或引擎升级直接用 `commandcodex config set` 热改，无需改代码）。切勿在主执行长会话中途随意切 `role:"fast"` 以免打碎缓存（仅全新轻量单次任务或独立 `lane` 按需使用）。只读调研传 `permission_mode:"read-only"` 与 `isolated:true` 以不覆盖主实施绑定（恢复编码时省略即可）。独立 git worktree 可选传 `lane` 并行（每会话最多 4 路，同工作区仍互斥）。`workspace-write` 下 `network_access:true` 同时放行一般网络和回环。
+5. **范围上报与尾盘主控直收**：用原生文件编辑工具（`Edit`/`Write` 或 `apply_patch`）手改源码，避免无关注释和防御性抽象。若 Worker 因接口签名冲突或需改 `allowed_paths` 外文件而停手上报，或完成主体实现后仅剩 `≤30 行` 边角修正/单条验证补跑，**由主控 AGY 直接在本地完成微调并验证交付，禁止为小尾巴再次派单往返**。验证直跑真实工作区与本地二进制，禁止 bwrap 只读层、tmpfs 或临时副本。gitignored 构建产物不计越界，禁止复制 `node_modules`、擅自提交/推送/改写历史或暂存秘密。涉及跨进程信号、进程探针或跨目录读写的验证按所需权限直接执行，避免受限沙箱挂掉重跑；下载与常驻进程需自带超时与清理。
 6. 中大型任务传 `async:true` 或 `wait_seconds:0`，小任务可等 45–55s。`timeout_seconds` 默认 3600，`idle_timeout_seconds` 默认 0（可按需设 600）。
 
 ### 前端几何自检
@@ -41,4 +41,4 @@ description: Collaborate serially with a persistent paired Codex CLI session thr
 
 ## 人工观察
 
-`commandcodex watch --bell` 显示状态、差量和缓存率。`commandcodex config [show|set|unset]` 管理角色热加载模型槽位。`commandcodex doctor` 检查路径、驱动、插件、hooks、角色配置与本机 Codex 默认配置。安装参数见 `commandcodex install --help`。
+`commandcodex watch --bell` 显示状态、差量和缓存率。`commandcodex config [show|set|unset]` 管理角色热加载引擎与模型槽位（支持 `--worker`）。`commandcodex doctor` 检查路径、双引擎驱动（`codex` / `codebuddy`）、插件、hooks、角色配置与本机默认配置。安装参数见 `commandcodex install --help`。

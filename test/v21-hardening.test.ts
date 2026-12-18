@@ -215,6 +215,7 @@ test("buildAugmentedEnv prioritizes and deduplicates managed PATH entries on mac
   }
 
   assert.match(DEFAULT_EXECUTOR_CHARTER, /Never run git commit, git push, destructive git history rewrites/);
+  assert.match(DEFAULT_EXECUTOR_CHARTER, /without custom perl\/python timeout wrappers/);
 });
 
 test("macOS process identity detects PID reuse, handles nonexistent PIDs, and reclaims stale locks", {
@@ -988,6 +989,15 @@ test("verify_commands checks shell execution flags and redirection boundaries", 
     ["exit2>/dev/null && npm test", true],
     ["env -i --unset=FOO -- npm test", true],
     ["timeout --foreground --signal=TERM 5 npm test", true],
+    ["gtimeout --foreground --signal=TERM 5 npm test", true],
+    ["gtimeout 5 exec npm test", false],
+    ["/usr/bin/perl -e 'alarm 120; exec @ARGV' npm test", true],
+    ["perl -e 'alarm(60); exec(@ARGV);' -- npm test", true],
+    ["/bin/zsh -lc \"/usr/bin/perl -e 'alarm 120; exec @ARGV' /bin/zsh -c 'npm test'\"", true],
+    ["perl -e 'alarm 120; exec @ARGV' -e 'exit 0' npm test", false],
+    ["perl -e 'alarm 120; exec @ARGV' exec npm test", false],
+    ["perl -e 'alarm 120; system @ARGV' npm test", false],
+    ['perl -e "alarm 120; $(exit 0); exec @ARGV" npm test', false],
     ["command -v npm test", false],
     ["ex\\\nit 0 && npm test", false],
     ["bash -c 'ex\\\nit 0 && npm test'", false],
@@ -1158,6 +1168,22 @@ test("verify_commands preserves shell argument boundaries and matches redirected
     { item: { command: "CI+=1 npm test" }, verifyCommands: ["npm test"], verified: true },
     { item: { command: "'CI+=1' npm test" }, verifyCommands: ["npm test"], verified: false },
     { item: { command: "CI+=1 npm test" }, verifyCommands: ["'CI+=1' npm test"], verified: false },
+    {
+      item: { command: "/bin/zsh -lc \"/usr/bin/perl -e 'alarm 120; exec @ARGV' /bin/zsh -c 'npm run build:test && node --test dist-test/test/shell-quote.test.js'\"" },
+      verifyCommands: ["npm run build:test && node --test dist-test/test/shell-quote.test.js"],
+      verified: true,
+    },
+    {
+      item: { command: "/bin/zsh -lc \"/usr/bin/perl -e 'alarm 120; exec @ARGV' /bin/zsh -c 'npm run build:test && node --test dist-test/test/shell-quote.test.js'\"" },
+      verifyCommands: ["npm run build:test", "node --test dist-test/test/shell-quote.test.js"],
+      verified: true,
+    },
+    {
+      item: { command: "/bin/zsh -lc \"/usr/bin/perl -e 'alarm 120; exec @ARGV' /bin/zsh -c 'setopt NO_EXEC && npm test'\"" },
+      verifyCommands: ["npm test"],
+      verified: false,
+    },
+    { item: { cmd: ["/usr/bin/perl", "-e", "alarm 120; exec @ARGV", "npm", "test"] }, verifyCommands: ["npm test"], verified: true },
   ];
   for (const [index, { item, verifyCommands, verified }] of cases.entries()) {
     const conversationId = "shell-arguments-" + index;
@@ -2255,7 +2281,8 @@ test("compact MCP review fits the byte budget and inspect retains every finding"
   assert.equal(incomplete.review_result?.parse_error, "invalid");
   assert.equal(projectBriefForMcp({ ...done, review_result: undefined, last_message: "plain" }).last_message, "plain");
   assert.deepEqual(compact.review_result?.finding_counts, { critical: 1, high: 5, medium: 0, low: 36, info: 0 });
-  assert.deepEqual(compact.review_result?.findings.map((item) => item.severity), ["critical", "high", "high", "high"]);
+  assert.equal(compact.review_result?.blocking_count, 6);
+  assert.deepEqual(compact.review_result?.findings.map((item) => item.severity), ["critical", "high", "high", "high", "high", "high", "low", "low"]);
   assert.equal(compact.review_result?.findings_truncated, true);
   assert.equal(compact.review_result?.summary_truncated, true);
   assert.match(compact.review_result?.detail_hint ?? "", /worker_inspect.*summary/);

@@ -375,7 +375,7 @@ test("all seven MCP input schemas retain their constraints while optional nulls 
   const prevReview = { type: "string", pattern: "^[a-zA-Z0-9_-]+$" };
   const control = { detail, job_id: string, conversation_id: string, lane };
   const launch = {
-    detail, cwd: nonempty, conversation_id: string, lane, worker: string, model: string, extra_args: strings, images: nonemptyStrings,
+    detail, cwd: nonempty, conversation_id: string, lane, worker: string, role: choices("review", "execute", "fast"), model: string, extra_args: strings, images: nonemptyStrings,
     reasoning_effort: choices("low", "medium", "high", "xhigh", "max"), wait_seconds: { type: "number", minimum: 0, maximum: 300 },
     timeout_seconds: timeout, idle_timeout_seconds: timeout, async: bool,
   };
@@ -384,8 +384,9 @@ test("all seven MCP input schemas retain their constraints while optional nulls 
     worker_send: { ...launch, message: nonempty, new_session: bool, isolated: bool, network_access: bool, allowed_paths: nonemptyStrings,
       permission_mode: choices("inherit", "read-only", "workspace-write", "bypass"), on_failure: choices("report", "diagnose_and_fix"),
       acceptance_criteria: nonemptyStrings, verify_commands: nonemptyStrings, context_packet: { type: "object", properties: packet, additionalProperties: false } },
-    worker_review: { ...launch, base_ref: nonempty, structured: bool, fresh_session: bool, session_mode: choices("paired", "isolated", "fresh"),
-      previous_review_job: prevReview, mode: choices("adversarial", "standard"), scope_hint: string, focus: string },
+    worker_review: { ...launch, base_ref: nonempty, target: choices("plan", "code"), plan: nonempty, non_goals: nonemptyStrings, paths: nonemptyStrings,
+      structured: bool, fresh_session: bool, session_mode: choices("paired", "isolated", "fresh"),
+      previous_review_job: prevReview, mode: choices("pragmatic", "adversarial", "standard"), scope_hint: string, focus: string },
     worker_session: { verbose: bool, action: choices("get", "reset", "bind", "list", "history"), conversation_id: string, lane,
       session_id: string, cwd: string, worker: string, limit: integer(1, 200), offset: { type: "integer", minimum: 0 } },
     worker_status: { ...control, limit: integer(1, 50) }, worker_cancel: control,

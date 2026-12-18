@@ -857,7 +857,12 @@ test("per-turn contract injects on fresh and resumed sends, validates via MCP, a
   const review = await f.manager.review({ cwd: f.cwd, conversationId: "contract-pair" });
   await f.finish(review);
   assert.doesNotMatch(f.requests[2].prompt, /\[Turn contract\]/);
-  assert.match(f.requests[2].prompt, /Degenerate parameters, mutually shadowing thresholds/);
+  assert.match(f.requests[2].prompt, /PRAGMATIC READ-ONLY CODE REVIEW/);
+
+  const adversarialReview = await f.manager.review({ cwd: f.cwd, conversationId: "contract-pair", mode: "adversarial" });
+  await f.finish(adversarialReview);
+  assert.doesNotMatch(f.requests[3].prompt, /\[Turn contract\]/);
+  assert.match(f.requests[3].prompt, /Degenerate parameters, mutually shadowing thresholds/);
 
   // MCP tool schema validation & forwarding.
   const calls: SendInput[] = [];

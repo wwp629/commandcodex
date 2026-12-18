@@ -130,7 +130,8 @@ test("v0.6 charter, maxBriefChars, and maxWaitSeconds (up to 300s) bounds", () =
   assert.match(defaults.executorCharter!, /No hedging or shallow 'undetermined'/);
   assert.match(defaults.executorCharter!, /Never stop halfway/);
   assert.match(defaults.executorCharter!, /paper-trail\/explanatory comments/);
-  assert.match(defaults.executorCharter!, /Sanity-check fitted parameters/);
+  assert.match(defaults.executorCharter!, /outside allowed_paths or contradicts actual source signatures/);
+  assert.doesNotMatch(defaults.executorCharter!, /Sanity-check fitted parameters/);
   assert.match(defaults.executorCharter!, /never copy node_modules/);
   assert.match(defaults.executorCharter!, /ONE batched command/);
   assert.match(defaults.executorCharter!, /avoid shell heredocs/);

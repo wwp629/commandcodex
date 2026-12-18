@@ -71,6 +71,8 @@ test("isIsolatedBwrapCommand detects isolated bwrap wrappers accurately across s
     `bash -lc 'out="$(bwrap --bind / / --tmpfs /tmp -- true)"'`,
     "env --unset FOO bwrap --tmpfs /tmp -- true",
     "timeout --kill-after 1s 2s bwrap --ro-bind / / -- true",
+    "gtimeout 120 bwrap --ro-bind / / -- true",
+    "/usr/bin/perl -e 'alarm 120; exec @ARGV' bwrap --ro-bind / / -- true",
     "exec -ca custom bwrap --ro-bind / / -- true",
     "bash -c -- 'bwrap --tmpfs /tmp -- true'",
     'bwrap --bind / / --setenv SEP -- --ro-bind / / -- true',

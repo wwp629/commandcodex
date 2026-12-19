@@ -28,7 +28,9 @@
 | **Codex CLI (`review`)** | 方案可行性预审（`target="plan"`）与代码收敛审查（`target="code"`） | 默认由 `roles.review` 路由至 `codex`（如 `gpt-6.3-astra / medium`），在独立 `review_session_id` 上跨方案预审与代码审查连续复用缓存。 |
 
 **核心机制特性**：
-- **默认分级自动流水线**：平时直接输入业务需求即可——轻量小修（`≤50 行`、`1～2 个文件`）由 AGY 本地直改闭环；中大型任务（`>50 行` 或 `≥3 个文件`）默认自动按「AGY 出方案 → Codex 预审方案 → CodeBuddy 编码测试 → Codex 收敛审代码 → AGY 裁决收尾」四步闭环执行。
+- **默认分级自动流水线与第 0 刀事前门禁**：平时直接输入业务需求即可——轻量小修（`≤50 行`、`1～2 个文件`）由 AGY 本地直改闭环；中大型任务（`>50 行` 或 `≥3 个文件`）默认自动按「AGY 出方案 → Codex 预审方案 → CodeBuddy 编码测试 → Codex 收敛审代码 → AGY 裁决收尾」四步闭环执行。`plugin/hooks/orchestration-guard.mjs` 会执行第 0 刀预检：`exit_plan_mode` 中小修须标注 `[DIRECT_PATCH: pathA, pathB]`（`≤2` 个源码文件、`≤50` 行），纯文档/分析方案标注 `[NO_SOURCE_EDIT]`，其余源码改动须包含 `worker_review` / `worker_send`；非规划轮直接改源码须先调用 `worker_session(action="direct_patch", paths=[...], cwd="...")` 申领白名单票据（设 `COMMANDCODEX_GUARD_MODE=off` 或用户明确豁免可关闭门禁）。
+- **`Stop` Hook 防漏审守卫**：`worker_send` 实际改动源码后，若尚未通过 `worker_review(target="code")` 覆盖全部修改文件（包括 `#lane:*` 通道及部分 `paths` 审查后遗留的未审文件），`Stop` Hook 会在 `NO_TOOL_CALL` 且会话完全空闲时按 `send_job_id` 拦截收尾并提醒 1 次（同任务防死循环只拦 1 次）。
+- **角色 `fallback` 备用路由与 `agy` 驱动**：除 `codex` 与 `codebuddy` 外内置无头 `agy` 驱动（`agy --print ... --output-format stream-json --no-server`，自动注入 `COMMANDCODEX_GUARD_MODE=off` 防递归拦截；仅 `permission_mode="bypass"` 附加 `--dangerously-skip-permissions`，`inherit` 保持原权限，`workspace-write` 会显式拒绝）。可通过 `commandcodex config set <role> <model> --fallback-worker <w> --fallback-model <m>` 为任意角色配置备用路由（`--clear-fallback` 清除）；同步等待终态下，主引擎遇 429 / 频率限制、未显式传入 `worker`/`model` 且具备完整零改动 Git 证据（含无忽略文件与仓库外改动）时自动回退执行 1 次并附加 `role_fallback_activated` 告警（`async:true` 或等待过期返回的 `running` 任务不会自动补发）。
 - **1:1 会话自动绑定**：PreToolUse Hook（`plugin/hooks/inject-conversation.mjs`）会自动把当前 AGY 的 `conversation_id` 注入工具调用。同一个 AGY 对话下连续多次调 `worker_send`，底层自动执行 `codex exec resume <session_id>` 延续上下文，无需重复传背景。
 - **跨重启断线恢复**：默认开启 `COMMANDCODEX_DETACH_JOBS=true`，每个任务在独立 runner 进程中运行。即使 AGY 客户端重启或切换窗口（如 `agy -c`），SessionStart Hook（`plugin/hooks/session-start.mjs`）也会自动检出仍运行中的 `await_command` 或已落盘摘要，不丢失进度与产物。
 - **内置互斥文件锁**：同一仓库根目录与同一会话同一时刻严格串行，即使后台子孙进程（如 `setsid` / 孤儿进程）未退出，持久化租约也会阻止后续任务抢占改写工作区。
@@ -152,7 +154,7 @@ trust_level = "trusted"
 | `previous_review_job` | 否 | — | 传入上轮已完成审查的 `job_id`，构造闭卷核销清单（仅核查原阻断项修复及直接回归，不扩新范围） |
 | `fresh_session` | 否 | `false` | **`true`** 等价强制 `"fresh"`（不影响原绑定） |
 | `lane` | 否 | — | 对应并行通道 `lane` 下的审查，配合 `previous_review_job` 受同会话同 lane 校验保护 |
-| `mode` | 否 | `"pragmatic"` | `"pragmatic"`（默认务实收敛，仅真 `critical/high` 阻断）、`"standard"`（标准审查）或 `"adversarial"`（对抗式深挖） |
+| `mode` | 否 | `"pragmatic"` | `"pragmatic"`（默认务实收敛，仅真 `critical/high` 阻断，且要求先结合调用点证伪并丢弃臆测）、`"standard"`（标准审查）或 `"adversarial"`（对抗式深挖） |
 | `scope_hint` / `focus` | 否 | — | 审阅范围说明与重点关注的模块/不变量 |
 | `images` | 否 | — | 附带 UI 截图供多模态检查 |
 | `structured` | 否 | `true` | 是否要求与校验尾部结构化 JSON 裁决 |
@@ -168,7 +170,7 @@ trust_level = "trusted"
 | `worker_status` | 非阻塞查询单次作业状态（传 `job_id`），或列出当前绑定会话与最近若干次运行摘要（传 `limit`，默认 10，`detail: "compact" \| "full"`）。 |
 | `worker_inspect` | 按需定点读取完整运行产物（避免大输出直接塞爆对话上下文）：<br>• `section`: `"summary"`（完整裁决与全部 findings）/ `"last_message"`（支持 `offset` 与 `max_chars` 上限 `200000` 无限分页续读）/ `"turn_diff"`（本轮补丁）/ `"diff"`（当前工作区实时 diff）/ `"failed_commands"`（失败命令详情）/ `"stderr"` / `"reasoning"` / `"commands"` / `"events"` / `"prompt"`。 |
 | `worker_cancel` | 向运行中的 worker 进程组发送安全终止请求（含严格进程身份校验；若仍有跨进程组 `setsid` 存活后代则会拒绝误放行锁并持久化 `surviving_workers` 租约）。 |
-| `worker_session` | 管理 `conversation_id ↔ worker session_id` 绑定关系：<br>• `action="get"`：查看当前绑定信息；<br>• `action="history"`：分页看历史轮次及耗时/缓存趋势（`limit`, `offset`, `verbose`）；<br>• `action="list"`：列出全部绑定；<br>• `action="reset"`：解除当前绑定以便下一轮重开会话；<br>• `action="bind"`：传入 `session_id` + `cwd` 接管已有外部 Codex 会话。 |
+| `worker_session` | 管理 `conversation_id ↔ worker session_id` 绑定关系与守卫票据：<br>• `action="get"`：查看当前绑定信息与 `guard_state`；<br>• `action="history"`：分页看历史轮次及耗时/缓存趋势（`limit`, `offset`, `verbose`）；<br>• `action="list"`：列出全部绑定；<br>• `action="direct_patch"`：传入 `cwd` + `paths`（1～2 个非豁免源码文件）申领 `≤50` 行本地直改白名单票据；<br>• `action="reset"`：解除当前绑定并清空守卫状态以便重开会话；<br>• `action="bind"`：传入 `session_id` + `cwd` 接管已有外部 Codex 会话。 |
 
 ---
 
@@ -204,7 +206,7 @@ trust_level = "trusted"
 | `commandcodex gc [--keep N] [--days D] [--dry-run]` | 回收过期运行日志目录（默认保底保留最近 50 条或按天数；原子校验锁住所有 `running` 与被 `bindings.json` 引用的记录绝不误删）。 |
 | `commandcodex list [limit]` | 列出最近 N 次作业概况（默认 20）。 |
 | `commandcodex sessions` | 列出所有持久化 1:1 绑定记录。 |
-| `commandcodex config [show \| set <role> <model> [--worker <w>] [--effort <e>] \| unset <role>]` | 查看或热更新 `~/.commandcodex/config.json` 中的角色引擎与模型槽位（`review` / `execute` / `fast`），立即对后续任务生效，无需重启 MCP。 |
+| `commandcodex config [show \| set <role> <model> [--worker <w>] [--effort <e>] [--fallback-worker <w>] [--fallback-model <m>] [--clear-fallback] \| unset <role>]` | 查看或热更新 `~/.commandcodex/config.json` 中的角色引擎、模型与 `fallback` 备用槽位（`review` / `execute` / `fast`），立即对后续任务生效，无需重启 MCP。 |
 | `commandcodex doctor` | 诊断 Node、Codex CLI、CodeBuddy CLI、`agy` CLI、角色配置、权限及插件版本匹配状态。 |
 | `commandcodex install [...]` | 安装或更新本机 Antigravity 插件与 CLI 软链（详情见 `--help`）。 |
 
@@ -261,6 +263,8 @@ trust_level = "trusted"
 
 ## 8. 典型告警字段与常见问题排查
 
+- **`warnings` 出现 `oversized_wave_scope`**：表示 `worker_send` 的 `allowed_paths` 超过 8 个非豁免源码文件，建议后续拆分为 2～6 个文件的小波次执行。
+- **`warnings` 出现 `role_fallback_activated`**：表示主引擎遇到 429 / 频率限制且未改动任何文件，已自动切换至 `roles.<role>.fallback` 指定的备用引擎/模型执行一次。
 - **`warnings` 出现 `isolated_bwrap_run_detected`**：说明 worker 执行过程中使用了只读 `bwrap` / `tmpfs` 覆盖层跑构建或测试（注意仅启动且以 `exit 127` 失败的命令不会误报）。此时宿主机真实 `dist/` 可能未更新，AGY 必须在真实工作区重新构建后验收。
 - **`warnings` 出现 `verify_commands_unverified`**：表示指定的 `verify_commands` 存在漏跑、返回非零退出码，或被 `||`/`|` 等壳语法绕过真实退出状态。禁止放行，可通过 `worker_inspect(section="failed_commands")` 排查并补跑。
 - **`warnings` 出现 `live_descendants_retained_lock`**：主进程退出时（例如触发 250ms 管道 drain 超时）仍留有经身份验证存活的子孙进程。此时工作区与会话锁会带着持久化 `surviving_workers` 自动保留直至子进程全部退出，防止下一轮误闯工作区。

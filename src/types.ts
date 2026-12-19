@@ -8,11 +8,15 @@ export type OnFailurePolicy = "report" | "diagnose_and_fix";
 export type ReviewSessionMode = "paired" | "isolated" | "fresh";
 export const LANE_PATTERN = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 
-export interface RoleModelSpec {
+export interface RoleFallbackSpec {
   worker?: string;
   model?: string;
   reasoning_effort?: ReasoningEffort;
   profile?: string;
+}
+
+export interface RoleModelSpec extends RoleFallbackSpec {
+  fallback?: RoleFallbackSpec;
 }
 
 export interface RolesConfig {
@@ -212,6 +216,7 @@ export interface JobMeta extends TurnEvidence {
   worker: string;
   kind: JobKind;
   structured_review?: boolean;
+  review_paths?: string[];
   review_session_mode?: ReviewSessionMode;
   isolated?: boolean;
   lane?: string;
@@ -397,6 +402,7 @@ export interface AppConfig {
   detachJobs: boolean;
   codexBin: string;
   codebuddyBin?: string;
+  agyBin?: string;
   runsDir: string;
   bindingsFile: string;
   rolesConfigFile?: string;
@@ -413,4 +419,43 @@ export interface AppConfig {
   defaultModel?: string;
   maxBriefChars?: number;
   executorCharter?: string;
+}
+
+export interface GuardDirectPatch {
+  turn_key?: string;
+  cwd?: string;
+  allowed_files: string[];
+  used_lines: number;
+  max_lines: number;
+  granted_by: "exit_plan_mode" | "worker_session";
+  updated_at: string;
+}
+
+export interface GuardCloseoutWindow {
+  send_job_id: string;
+  turn_key?: string;
+  cwd: string;
+  touched_files: string[];
+  used_lines: number;
+  max_lines: number;
+  opened_at: string;
+}
+
+export interface GuardCodeReviewGate {
+  needs_review: boolean;
+  send_job_id: string;
+  cwd: string;
+  repo_root?: string;
+  changed_source_files: string[];
+  stop_reminded_job_id?: string;
+  updated_at: string;
+}
+
+export interface ConversationGuardState {
+  conversation_id: string;
+  turn_key?: string;
+  direct_patch?: GuardDirectPatch;
+  closeout_window?: GuardCloseoutWindow;
+  code_review_gate?: GuardCodeReviewGate;
+  updated_at: string;
 }

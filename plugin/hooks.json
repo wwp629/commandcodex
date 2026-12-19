@@ -19,5 +19,26 @@
         "timeout": 5
       }
     ]
+  },
+  "commandcodex-orchestration-guard": {
+    "PreToolUse": [
+      {
+        "matcher": "exit_plan_mode|edit_file|write_file|write_to_file|replace_file_content|multi_replace_file_content|sed_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./hooks/orchestration-guard.mjs pre-tool",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "node ./hooks/orchestration-guard.mjs stop",
+        "timeout": 5
+      }
+    ]
   }
 }

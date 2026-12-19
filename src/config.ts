@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { z } from "zod";
 import type { GenericWorkerConfig } from "./drivers/generic.js";
-import type { AppConfig, PermissionMode, ReasoningEffort, RoleModelSpec, WorkerRole } from "./types.js";
+import type { AppConfig, PermissionMode, ReasoningEffort, RoleFallbackSpec, RoleModelSpec, WorkerRole } from "./types.js";
 
 const VALID_PERMISSION_MODES = new Set<PermissionMode>([
   "inherit",
@@ -267,6 +267,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   const stateDir = path.resolve(expandHome(env.COMMANDCODEX_HOME?.trim() || "~/.commandcodex", homeDir));
   const codexBin = expandHome(env.COMMANDCODEX_CODEX_BIN?.trim() || "codex", homeDir);
   const codebuddyBin = expandHome(env.COMMANDCODEX_CODEBUDDY_BIN?.trim() || "codebuddy-lowmem", homeDir);
+  const agyBin = expandHome(env.COMMANDCODEX_AGY_BIN?.trim() || "agy", homeDir);
   const maxWaitSeconds = parseIntBounded(
     env.COMMANDCODEX_MAX_WAIT_SECONDS,
     55,
@@ -286,6 +287,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     detachJobs: !/^(false|0|off)$/i.test(env.COMMANDCODEX_DETACH_JOBS?.trim() ?? ""),
     codexBin: codexBin.includes(path.sep) ? path.resolve(codexBin) : codexBin,
     codebuddyBin: codebuddyBin.includes(path.sep) ? path.resolve(codebuddyBin) : codebuddyBin,
+    agyBin: agyBin.includes(path.sep) ? path.resolve(agyBin) : agyBin,
     runsDir: path.resolve(expandHome(
       env.COMMANDCODEX_RUNS_DIR?.trim() || path.join(stateDir, "runs"),
       homeDir,
@@ -376,11 +378,15 @@ export function loadGenericWorkerConfigs(config: AppConfig): GenericWorkerConfig
 export const WORKER_ROLES = ["review", "execute", "fast"] as const;
 const VALID_REASONING_EFFORTS = ["low", "medium", "high", "xhigh", "max"] as const;
 
-const roleModelSpecSchema = z.object({
+const roleFallbackSpecSchema = z.object({
   worker: z.string().trim().min(1).optional(),
   model: z.string().trim().min(1).optional(),
   reasoning_effort: z.enum(VALID_REASONING_EFFORTS).optional(),
   profile: z.string().trim().min(1).optional(),
+}).strict();
+
+const roleModelSpecSchema = roleFallbackSpecSchema.extend({
+  fallback: roleFallbackSpecSchema.optional(),
 }).strict();
 
 const rolesConfigSchema = z.object({
@@ -404,6 +410,7 @@ export interface ResolvedRoleRouting {
   model?: string;
   reasoningEffort?: ReasoningEffort;
   profile?: string;
+  fallback?: RoleFallbackSpec;
 }
 
 interface RolesCacheEntry {
@@ -426,7 +433,12 @@ function cloneRoles(roles: Partial<Record<WorkerRole, RoleModelSpec>>): Partial<
   const cloned: Partial<Record<WorkerRole, RoleModelSpec>> = {};
   for (const role of WORKER_ROLES) {
     const spec = roles[role];
-    if (spec) cloned[role] = { ...spec };
+    if (spec) {
+      cloned[role] = {
+        ...spec,
+        ...(spec.fallback ? { fallback: { ...spec.fallback } } : {}),
+      };
+    }
   }
   return cloned;
 }
@@ -492,11 +504,20 @@ export function loadRolesConfig(configFile?: string): LoadedRolesConfig {
  */
 export function saveRoleConfig(configFile: string, role: WorkerRole, spec: RoleModelSpec): LoadedRolesConfig {
   const resolvedPath = path.resolve(expandHome(configFile.trim() || defaultRolesConfigFile()));
+  const rawFallback = spec.fallback
+    ? {
+        ...(spec.fallback.worker !== undefined ? { worker: spec.fallback.worker } : {}),
+        ...(spec.fallback.model !== undefined ? { model: spec.fallback.model } : {}),
+        ...(spec.fallback.reasoning_effort !== undefined ? { reasoning_effort: spec.fallback.reasoning_effort } : {}),
+        ...(spec.fallback.profile !== undefined ? { profile: spec.fallback.profile } : {}),
+      }
+    : undefined;
   const validated = roleModelSpecSchema.parse({
     ...(spec.worker !== undefined ? { worker: spec.worker } : {}),
     ...(spec.model !== undefined ? { model: spec.model } : {}),
     ...(spec.reasoning_effort !== undefined ? { reasoning_effort: spec.reasoning_effort } : {}),
     ...(spec.profile !== undefined ? { profile: spec.profile } : {}),
+    ...(rawFallback !== undefined ? { fallback: rawFallback } : {}),
   });
 
   let root: Record<string, unknown> = {};
@@ -518,6 +539,16 @@ export function saveRoleConfig(configFile: string, role: WorkerRole, spec: RoleM
   if (validated.model !== undefined) cleanSpec.model = validated.model;
   if (validated.reasoning_effort !== undefined) cleanSpec.reasoning_effort = validated.reasoning_effort;
   if (validated.profile !== undefined) cleanSpec.profile = validated.profile;
+  if (validated.fallback) {
+    const cleanFallback: RoleFallbackSpec = {};
+    if (validated.fallback.worker !== undefined) cleanFallback.worker = validated.fallback.worker;
+    if (validated.fallback.model !== undefined) cleanFallback.model = validated.fallback.model;
+    if (validated.fallback.reasoning_effort !== undefined) cleanFallback.reasoning_effort = validated.fallback.reasoning_effort;
+    if (validated.fallback.profile !== undefined) cleanFallback.profile = validated.fallback.profile;
+    if (Object.keys(cleanFallback).length > 0) {
+      cleanSpec.fallback = cleanFallback;
+    }
+  }
 
   if (Object.keys(cleanSpec).length > 0) {
     nextRoles[role] = cleanSpec;
@@ -561,5 +592,6 @@ export function resolveRoleRouting(
     model: spec?.model,
     reasoningEffort: spec?.reasoning_effort,
     profile: spec?.profile,
+    ...(spec?.fallback ? { fallback: { ...spec.fallback } } : {}),
   };
 }

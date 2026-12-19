@@ -708,11 +708,16 @@ export function runConfigCli(config: AppConfig, argv: string[]): number {
         worker: { type: "string" },
         effort: { type: "string" },
         profile: { type: "string" },
+        "fallback-model": { type: "string" },
+        "fallback-worker": { type: "string" },
+        "fallback-effort": { type: "string" },
+        "fallback-profile": { type: "string" },
+        "clear-fallback": { type: "boolean" },
       },
     });
     const [roleArg, modelArg, ...rest] = parsed.positionals;
     if (rest.length > 0 || !roleArg || !modelArg?.trim() || !WORKER_ROLES.includes(roleArg as WorkerRole)) {
-      console.error("Usage: commandcodex config set <review|execute|fast> <model> [--worker <name>] [--effort <low|medium|high|xhigh|max>] [--profile <name>]");
+      console.error("Usage: commandcodex config set <review|execute|fast> <model> [--worker <name>] [--effort <low|medium|high|xhigh|max>] [--profile <name>] [--fallback-model <m>] [--fallback-worker <w>] [--fallback-effort <e>] [--fallback-profile <p>] [--clear-fallback]");
       return 1;
     }
     const worker = parsed.values.worker?.trim();
@@ -730,11 +735,61 @@ export function runConfigCli(config: AppConfig, argv: string[]): number {
       console.error("Invalid --profile: must not be empty");
       return 1;
     }
+    const fallbackModel = parsed.values["fallback-model"]?.trim();
+    if (parsed.values["fallback-model"] !== undefined && !fallbackModel) {
+      console.error("Invalid --fallback-model: must not be empty");
+      return 1;
+    }
+    const fallbackWorker = parsed.values["fallback-worker"]?.trim();
+    if (parsed.values["fallback-worker"] !== undefined && !fallbackWorker) {
+      console.error("Invalid --fallback-worker: must not be empty");
+      return 1;
+    }
+    const fallbackEffort = parsed.values["fallback-effort"]?.trim();
+    if (parsed.values["fallback-effort"] !== undefined && !VALID_EFFORTS.has(fallbackEffort as ReasoningEffort)) {
+      console.error(`Invalid --fallback-effort "${fallbackEffort}". Expected one of: low, medium, high, xhigh, max`);
+      return 1;
+    }
+    const fallbackProfile = parsed.values["fallback-profile"]?.trim();
+    if (parsed.values["fallback-profile"] !== undefined && !fallbackProfile) {
+      console.error("Invalid --fallback-profile: must not be empty");
+      return 1;
+    }
+    const hasFallbackFlag =
+      parsed.values["fallback-model"] !== undefined ||
+      parsed.values["fallback-worker"] !== undefined ||
+      parsed.values["fallback-effort"] !== undefined ||
+      parsed.values["fallback-profile"] !== undefined;
+    if (parsed.values["clear-fallback"] && hasFallbackFlag) {
+      console.error("Cannot combine --clear-fallback with --fallback-* options");
+      return 1;
+    }
+    const existingRole = loadRolesConfig(configFile).roles[roleArg as WorkerRole];
+    let nextFallback: typeof existingRole extends undefined ? undefined : NonNullable<typeof existingRole>["fallback"];
+    if (parsed.values["clear-fallback"]) {
+      nextFallback = undefined;
+    } else if (hasFallbackFlag) {
+      const mergedFallback = {
+        ...(existingRole?.fallback ?? {}),
+        ...(fallbackWorker !== undefined ? { worker: fallbackWorker } : {}),
+        ...(fallbackModel !== undefined ? { model: fallbackModel } : {}),
+        ...(fallbackEffort !== undefined ? { reasoning_effort: fallbackEffort as ReasoningEffort } : {}),
+        ...(fallbackProfile !== undefined ? { profile: fallbackProfile } : {}),
+      };
+      if (!mergedFallback.worker && !mergedFallback.model) {
+        console.error("Fallback configuration must specify at least --fallback-worker or --fallback-model");
+        return 1;
+      }
+      nextFallback = mergedFallback;
+    } else {
+      nextFallback = existingRole?.fallback ? { ...existingRole.fallback } : undefined;
+    }
     const updated = saveRoleConfig(configFile, roleArg as WorkerRole, {
       ...(worker !== undefined ? { worker } : {}),
       model: modelArg.trim(),
       ...(effort !== undefined ? { reasoning_effort: effort as ReasoningEffort } : {}),
       ...(profile !== undefined ? { profile } : {}),
+      ...(nextFallback ? { fallback: nextFallback } : {}),
     });
     console.log(JSON.stringify({
       config_file: updated.path,
@@ -759,6 +814,6 @@ export function runConfigCli(config: AppConfig, argv: string[]): number {
     return 0;
   }
 
-  console.error("Usage: commandcodex config [show | set <review|execute|fast> <model> [--worker <name>] [--effort <effort>] [--profile <name>] | unset <review|execute|fast>]");
+  console.error("Usage: commandcodex config [show | set <review|execute|fast> <model> [--worker <name>] [--effort <effort>] [--profile <name>] [--fallback-model <m>] [--fallback-worker <w>] [--fallback-effort <e>] [--fallback-profile <p>] [--clear-fallback] | unset <review|execute|fast>]");
   return 1;
 }

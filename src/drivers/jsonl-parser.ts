@@ -115,7 +115,10 @@ function parseUsage(raw: unknown): TokenUsage | undefined {
   const rec = asRecord(raw);
   if (!rec) return undefined;
   const input = asNumber(rec.input_tokens);
-  const cached = asNumber(rec.cached_input_tokens) ?? asNumber(rec.cache_read_input_tokens);
+  const cached =
+    asNumber(rec.cached_input_tokens) ??
+    asNumber(rec.cache_read_input_tokens) ??
+    asNumber(rec.cache_read_tokens);
   const output = asNumber(rec.output_tokens);
   if (input === undefined && cached === undefined && output === undefined) {
     return undefined;
@@ -151,6 +154,7 @@ export class JsonlStreamParser {
   private readonly pendingBwrapCommands = new Map<string, "single" | "compound">();
   private readonly pendingToolCommands = new Map<string, string>();
   private readonly pendingToolFiles = new Map<string, string[]>();
+  private readonly agyResponseByStep = new Map<number, string>();
   private isolatedBwrapConfirmed = false;
   private turnFailed = false;
   private turnCompleted = false;
@@ -397,7 +401,12 @@ export class JsonlStreamParser {
     if (type === "result") {
       if (obj.is_error === true || asString(obj.subtype) === "error") {
         this.turnFailed = true;
-        const errMsg = asString(obj.result) ?? asString(asRecord(obj.error)?.message) ?? asString(obj.error) ?? "Worker result error";
+        const errMsg =
+          asString(obj.result)?.trim() ||
+          asString(asRecord(obj.error)?.message)?.trim() ||
+          asString(obj.error)?.trim() ||
+          this.lastAgentMessage?.trim() ||
+          "Worker result error";
         pushBounded(this.errors, errMsg, MAX_ERRORS);
         pushBounded(this.recentActivity, `error: ${errMsg}`, MAX_ACTIVITY);
         return { kind: "turn_failed", timestamp, sessionId, usage, text: errMsg, raw: obj };
@@ -411,6 +420,11 @@ export class JsonlStreamParser {
 
     if (type === "ai-title") {
       return { kind: "unknown", timestamp, sessionId, raw: obj };
+    }
+
+    const agyEvent = asString(obj.event);
+    if (agyEvent === "init" || agyEvent === "step_update" || agyEvent === "result") {
+      return this.parseAgyEvent(agyEvent, obj, timestamp);
     }
 
     if (type.startsWith("item.") || asRecord(obj.item) || type === "reasoning") {
@@ -603,6 +617,116 @@ export class JsonlStreamParser {
       timestamp,
       text: fallbackText,
       status,
+      raw: obj,
+    };
+  }
+
+  private parseAgyEvent(
+    agyEvent: "init" | "step_update" | "result",
+    obj: Record<string, unknown>,
+    timestamp: string,
+  ): ParsedEvent {
+    if (agyEvent === "init") {
+      const sid =
+        asString(obj.conversation_id) ??
+        asString(asRecord(obj.init)?.conversation_id);
+      if (sid) this.sessionId = sid;
+      pushBounded(
+        this.recentActivity,
+        `session started${sid ? `: ${sid}` : ""}`,
+        MAX_ACTIVITY,
+      );
+      return { kind: "thread_started", timestamp, sessionId: sid, raw: obj };
+    }
+
+    if (agyEvent === "step_update") {
+      const su = asRecord(obj.step_update);
+      const sid = asString(su?.conversation_id);
+      if (sid) this.sessionId = sid;
+      const stepUsage = parseUsage(su?.usage);
+      if (stepUsage) this.usage = stepUsage;
+      const stepType = asString(su?.step_type);
+      const state = asString(su?.state);
+      if (stepType === "agent_response") {
+        const delta = asString(su?.text_delta) ?? "";
+        const stepIdx = asNumber(su?.step_index) ?? 0;
+        const combined = (this.agyResponseByStep.get(stepIdx) ?? "") + delta;
+        if (delta || this.agyResponseByStep.has(stepIdx)) {
+          this.agyResponseByStep.set(stepIdx, combined);
+          this.lastAgentMessage = combined;
+          if (combined.trim()) this.latestAgentMessageTruncated = false;
+        }
+        if (state === "DONE") {
+          const snippet = combined.replace(/\s+/g, " ").trim().slice(0, 140);
+          if (snippet) pushBounded(this.recentActivity, `message: ${snippet}`, MAX_ACTIVITY);
+          return {
+            kind: "agent_message",
+            timestamp,
+            sessionId: sid,
+            usage: stepUsage,
+            text: combined || undefined,
+            status: "completed",
+            raw: obj,
+          };
+        }
+        return {
+          kind: "unknown",
+          timestamp,
+          sessionId: sid,
+          usage: stepUsage,
+          text: delta || undefined,
+          status: state,
+          raw: obj,
+        };
+      }
+      if (stepType && /tool/i.test(stepType)) {
+        const toolName = asString(su?.tool_name) ?? asString(su?.name);
+        const cmd = asString(su?.command);
+        if (toolName || cmd) {
+          pushBounded(this.recentActivity, `tool: ${(cmd ?? toolName!).slice(0, 140)}`, MAX_ACTIVITY);
+        }
+      }
+      return { kind: "unknown", timestamp, sessionId: sid, usage: stepUsage, status: state, raw: obj };
+    }
+
+    const res = asRecord(obj.result);
+    const sid = asString(res?.conversation_id);
+    if (sid) this.sessionId = sid;
+    const resUsage = parseUsage(res?.usage);
+    if (resUsage) this.usage = resUsage;
+    const status = asString(res?.status);
+    const response = asString(res?.response);
+    if (status === "SUCCESS") {
+      this.turnCompleted = true;
+      if (!this.lastAgentMessage?.trim() && response?.trim()) {
+        this.lastAgentMessage = response;
+        this.latestAgentMessageTruncated = false;
+      }
+      pushBounded(this.recentActivity, "turn completed", MAX_ACTIVITY);
+      return {
+        kind: "turn_completed",
+        timestamp,
+        sessionId: sid,
+        usage: resUsage,
+        text: response,
+        raw: obj,
+      };
+    }
+    this.turnFailed = true;
+    const errMsg =
+      asString(asRecord(res?.error)?.message)?.trim() ||
+      asString(res?.error)?.trim() ||
+      asString(res?.message)?.trim() ||
+      response?.trim() ||
+      "AGY worker failed";
+    pushBounded(this.errors, errMsg, MAX_ERRORS);
+    pushBounded(this.recentActivity, `error: ${errMsg}`, MAX_ACTIVITY);
+    return {
+      kind: "turn_failed",
+      timestamp,
+      sessionId: sid,
+      usage: resUsage,
+      text: errMsg,
       raw: obj,
     };
   }

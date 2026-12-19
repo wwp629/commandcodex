@@ -1,5 +1,6 @@
 import { loadGenericWorkerConfigs } from "../config.js";
 import type { AppConfig } from "../types.js";
+import { AgyExecDriver } from "./agy.js";
 import { CodeBuddyExecDriver } from "./codebuddy.js";
 import { CodexExecDriver } from "./codex.js";
 import { DriverRegistry } from "./driver.js";
@@ -10,6 +11,7 @@ export function createDriverRegistry(config: AppConfig): DriverRegistry {
   const registry = new DriverRegistry();
   registry.register(new CodexExecDriver(config.codexBin));
   registry.register(new CodeBuddyExecDriver(config.codebuddyBin ?? "codebuddy-lowmem"));
+  registry.register(new AgyExecDriver(config.agyBin ?? "agy"));
   const names = new Set(registry.list());
   for (const worker of loadGenericWorkerConfigs(config)) {
     if (names.has(worker.name)) {

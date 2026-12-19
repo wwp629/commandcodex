@@ -75,7 +75,7 @@ function installEnv(permissionMode, explicitPermissionMode = false) {
   const envBlock = {};
   const pathKeys = new Set([
     "COMMANDCODEX_HOME", "COMMANDCODEX_CONFIG_FILE", "COMMANDCODEX_RUNS_DIR", "COMMANDCODEX_BINDINGS_FILE",
-    "COMMANDCODEX_WAIT_DIR", "COMMANDCODEX_WORKERS_FILE",
+    "COMMANDCODEX_GUARD_DIR", "COMMANDCODEX_WAIT_DIR", "COMMANDCODEX_WORKERS_FILE",
   ]);
   if (permissionMode && (permissionMode !== "inherit" || explicitPermissionMode)) {
     envBlock.COMMANDCODEX_PERMISSION_MODE = permissionMode;
@@ -83,6 +83,7 @@ function installEnv(permissionMode, explicitPermissionMode = false) {
   for (const name of [
     "COMMANDCODEX_CODEX_BIN",
     "COMMANDCODEX_CODEBUDDY_BIN",
+    "COMMANDCODEX_AGY_BIN",
     "COMMANDCODEX_DEFAULT_MODEL",
     "COMMANDCODEX_DEFAULT_WORKER",
     "COMMANDCODEX_EXTRA_ARGS",
@@ -92,6 +93,8 @@ function installEnv(permissionMode, explicitPermissionMode = false) {
     "COMMANDCODEX_CONFIG_FILE",
     "COMMANDCODEX_RUNS_DIR",
     "COMMANDCODEX_BINDINGS_FILE",
+    "COMMANDCODEX_GUARD_DIR",
+    "COMMANDCODEX_GUARD_MODE",
     "COMMANDCODEX_WORKERS_FILE",
     "COMMANDCODEX_WORKERS_JSON",
     "COMMANDCODEX_MAX_LOG_BYTES",
@@ -106,7 +109,11 @@ function installEnv(permissionMode, explicitPermissionMode = false) {
     const value = process.env[name];
     if (value === undefined) continue;
     const trimmed = value.trim();
-    const binaryPath = (name === "COMMANDCODEX_CODEX_BIN" || name === "COMMANDCODEX_CODEBUDDY_BIN") && (trimmed === "~" || /[\\/]/.test(trimmed));
+    const binaryPath =
+      (name === "COMMANDCODEX_CODEX_BIN" ||
+        name === "COMMANDCODEX_CODEBUDDY_BIN" ||
+        name === "COMMANDCODEX_AGY_BIN") &&
+      (trimmed === "~" || /[\\/]/.test(trimmed));
     envBlock[name] = trimmed && (pathKeys.has(name) || binaryPath) ? path.resolve(expandHome(trimmed)) : value;
   }
   return envBlock;

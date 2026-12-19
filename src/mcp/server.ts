@@ -251,12 +251,13 @@ export function createMcpServer(jobManager: JobManager): McpServer {
     {
       verbose: opt(z.boolean()).describe("Full history briefs (default false)."),
       action: z
-        .enum(["get", "reset", "bind", "list", "history"])
-        .describe("Get current, reset for fresh start, bind session, list all, or page history across sessions and reviews."),
+        .enum(["get", "reset", "bind", "list", "history", "direct_patch"])
+        .describe("Get current, reset for fresh start, bind session, list all, page history, or grant a direct_patch ticket for 1-2 source files."),
       conversation_id: conversationIdSchema,
       lane: laneSchema,
       session_id: opt(z.string()).describe("Required for bind."),
-      cwd: opt(z.string()).describe("Required for bind, fallback for get/reset."),
+      cwd: opt(z.string()).describe("Required for bind/direct_patch, fallback for get/reset."),
+      paths: opt(z.array(z.string().trim().min(1))).describe("Exact source file paths (1-2) for action=direct_patch."),
       worker: workerSchema,
       limit: opt(z.number().int().min(1).max(200)).describe("History size (default 20)."),
       offset: opt(z.number().int().min(0)).describe("Newest first (default 0)."),
@@ -272,6 +273,7 @@ export function createMcpServer(jobManager: JobManager): McpServer {
           lane: args.lane,
           sessionId: args.session_id,
           cwd: args.cwd,
+          paths: args.paths,
           worker: args.worker,
         });
         return okResult(res);

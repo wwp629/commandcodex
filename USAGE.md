@@ -301,7 +301,7 @@ ccx takeover
 | `new_session` | 否 | `false` | 仅当抛弃旧会话上下文重新开始时设为 `true` |
 | `isolated` | 否 | `false` | 与 `permission_mode: "read-only"` 配合，做不覆盖主绑定会话的一次性只读调研 |
 | `lane` | 否 | — | 独立 Git worktree 并行通道名（最多 4 路；同工作区互斥） |
-| `detail` | 否 | `"compact"` | `"compact"` 精简字段并保护列表预算；`"full"` 返回完整字段 |
+| `detail` | 否 | `"compact"`（受 `COMMANDCODEX_DEFAULT_DETAIL` 控制） | `"compact"` 精简字段并保护列表预算；`"lean"` 在 `compact` 基础上进一步省略冗余元数据与重复 `usage`；`"full"` 返回完整字段 |
 | `worker` / `extra_args` | 否 | 角色配置 | 显式覆盖驱动（`"codex"` / `"codebuddy"` / `"agy"` / 自定义名）或透传底层 CLI 参数 |
 
 ---
@@ -338,7 +338,7 @@ ccx takeover
 | `worker_status` | 非阻塞查询单次作业状态（`job_id`），或列出当前绑定会话与最近作业摘要（`limit`、`detail`）。 |
 | `worker_inspect` | 按需定点读取完整产物：`summary` / `last_message`（支持 `offset` 与 `max_chars` 上限 `200000` 分页）/ `turn_diff` / `diff` / `failed_commands`（现已同时支持 Codex 与 **AGY `step_update` 失败命令与截断恢复**）/ `stderr` / `reasoning` / `events` / `prompt`。 |
 | `worker_cancel` | 安全终止运行中的 worker 进程组（含严格进程身份校验；若仍有跨进程组存活后代会拒绝误放行锁并保留 `surviving_workers` 租约）。 |
-| `worker_session` | 管理会话绑定、守卫票据与**动态路由切换**：<br>• `action="get"`：返回绑定信息、`guard_state`、`session_routing`、`active_preset` 与当前 `effective_roles`；<br>• `action="route"`：动态切换路由——<br>&nbsp;&nbsp;- `scope`: `"session"`（默认，仅当前对话并向子 `#lane` 继承）\| `"global"`（原子更新 `config.json`，免 `conversation_id`）；<br>&nbsp;&nbsp;- `preset`: 预设名或中英文别名（切换新预设时重置旧单槽位覆盖，可同次叠加 `target_role`）；<br>&nbsp;&nbsp;- `target_role`: `"review" \| "execute" \| "fast"`，配合 `worker` / `model` / `reasoning_effort` / `permission_mode` / `profile` / `fallback_worker` / `fallback_model` / `fallback_reasoning_effort` / `fallback_permission_mode` / `clear_fallback` 合并覆盖（自动继承现有有效配置）；<br>&nbsp;&nbsp;- `clear`: `true` 清空当前会话/lane 覆盖（子 `#lane` 会返回继承自宿主的路由）。<br>• `action="direct_patch"`：传入 `cwd` + `paths`（1～2 个源码文件）申领 `≤50` 行本地直改白名单票据；<br>• `action="history"`：分页看历史轮次及耗时/缓存趋势（`limit`、`offset`、`verbose`）；<br>• `action="list"`：列出全部绑定；<br>• `action="reset"`：解除当前绑定并清空守卫状态；<br>• `action="bind"`：传入 `session_id` + `cwd` 接管已有外部会话。 |
+| `worker_session` | 管理会话绑定、守卫票据、**跨会话无损接力**与**动态路由切换**：<br>• `action="get"`：返回绑定信息、`guard_state`、`session_routing`、`active_preset` 与当前 `effective_roles`；<br>• `action="handoff"`：校验无运行中任务（含 `#lane` 与 `isolated`）后，聚合近 2–3 个 job 与 Git 状态生成 `≤4500 chars` 紧凑交接包落盘至 `handoffs/`，返回 `handoff_id` 与 `ccx handoff --open <id>` 命令（支持可选 `goal` / `next_steps` / `decisions` / `constraints`）；<br>• `action="adopt"`：在新会话按 `handoff_id` → `from_conversation_id` → 同 `cwd`/`repo_root` 待接力快照 → 空闲绑定兜底的顺序，原子过户执行/审查 Worker 绑定、`session_routing`、`code_review_gate` 与有效冷却，同时记录 `adopted_lineage` 历史边界权限（支持 `force: true` 覆盖空闲目标绑定与崩溃后幂等重试）；<br>• `action="route"`：动态切换路由——<br>&nbsp;&nbsp;- `scope`: `"session"`（默认，仅当前对话并向子 `#lane` 继承）\| `"global"`（原子更新 `config.json`，免 `conversation_id`）；<br>&nbsp;&nbsp;- `preset`: 预设名或中英文别名（切换新预设时重置旧单槽位覆盖，可同次叠加 `target_role`）；<br>&nbsp;&nbsp;- `target_role`: `"review" \| "execute" \| "fast"`，配合 `worker` / `model` / `reasoning_effort` / `permission_mode` / `profile` / `fallback_worker` / `fallback_model` / `fallback_reasoning_effort` / `fallback_permission_mode` / `clear_fallback` 合并覆盖（自动继承现有有效配置）；<br>&nbsp;&nbsp;- `clear`: `true` 清空当前会话/lane 覆盖（子 `#lane` 会返回继承自宿主的路由）。<br>• `action="direct_patch"`：传入 `cwd` + `paths`（1～2 个源码文件）申领 `≤50` 行本地直改白名单票据；<br>• `action="history"`：分页看历史轮次及耗时/缓存趋势（`limit`、`offset`、`verbose`）；<br>• `action="list"`：列出全部绑定；<br>• `action="reset"`：解除当前绑定并清空守卫状态；<br>• `action="bind"`：传入 `session_id` + `cwd` 接管已有外部会话。 |
 
 ---
 
@@ -374,6 +374,7 @@ ccx takeover
 | `ccx config save-preset <name> [--description <text>]` | 将当前 `roles` 配置保存为命名预设存入 `config.json`。 |
 | `ccx config set <role> <model> [--worker <w>] [--effort <e>] [--permission-mode <m>] [--profile <p>] [--fallback-worker <w>] [--fallback-model <m>] [--fallback-effort <e>] [--fallback-permission-mode <m>] [--fallback-profile <p>] [--clear-fallback]` | 热更新单个角色（`review` / `execute` / `fast`）的主引擎、权限模式或 `fallback` 备用槽位（自动清除 `active_preset` 标记并保留自定义 `presets`）。 |
 | `ccx config unset <role>` | 移除指定角色配置。 |
+| `ccx handoff --open <id> [--title <t>] [--model <m>]` / `--list` / `--show <id>` | 跨会话无损接力 CLI：优先调用本机 `ConversationService` API 创建同组新会话并写入 `adopt` 首句；宿主返回 404/未启用 API 时以退出码 0 优雅降级为待接力快照，由新会话 `SessionStart` 自动感应接管。 |
 | `ccx watch [job_id] [--conversation <id>] [--once] [--bell]` | 另开终端实时紧盯作业状态、修改文件数、本轮 Token 增量及缓存命中率；`--bell` 完成响铃；`--once` 跑完一轮即退。 |
 | `ccx takeover [job_id] [--conversation <id>]` | 任务结束需人工微调时，生成安全的 `cd ... && <worker> ...` 接管命令（仍有运行中作业会拒绝抢接）。 |
 | `ccx history [--conversation <id>] [--limit N] [--offset N] [--json]` | 按会话分页查看历史轮次、用时及累计用量统计（`--limit 1..200`）。 |
@@ -395,6 +396,10 @@ ccx takeover
 | `COMMANDCODEX_RUNS_DIR` | `<HOME>/runs` | 每次运行产物（`meta.json`、`events.jsonl`、`last-message.md`、patch 等）目录 |
 | `COMMANDCODEX_BINDINGS_FILE` | `<HOME>/bindings.json` | 1:1 会话绑定映射与高水位文件 |
 | `COMMANDCODEX_GUARD_DIR` | `<bindings 同级>/guards` | 会话门禁状态、`closeout_window` 与 `session_routing` 存储目录 |
+| `COMMANDCODEX_HANDOFFS_DIR` | `<HOME>/handoffs` | 跨会话接力紧凑快照（默认 TTL 24h）存储目录 |
+| `COMMANDCODEX_CONTEXT_WARN_TOKENS` | `180000` | 主控上下文高水位提醒阈值（设 `0`/`off`/`false` 关闭；同会话按每涨 60k 冷却去重） |
+| `COMMANDCODEX_DEFAULT_DETAIL` | `"compact"` | MCP 工具默认投影详细度（`compact` \| `lean` \| `full`；显式 `detail` 参数优先） |
+| `COMMANDCODEX_WAIT_QUIET_HB` | `false` | 设为 `true`/`1`/`on` 时自动给 `wait.mjs` 附加 `--quiet-hb`，隐藏无状态变化的纯 `[hb]` 心跳行 |
 | `COMMANDCODEX_GUARD_MODE` | 开启 | 设为 `"off"` 可全局关闭事前门禁与 `Stop` 防漏审守卫（`agy` 子进程会自动注入 `"off"`） |
 | `COMMANDCODEX_WAIT_DIR` | `/tmp/commandcodex-<uid>`（Windows 用 `os.tmpdir()`） | `wait.mjs` 跨重启心跳与状态桥目录 |
 | `COMMANDCODEX_CODEX_BIN` | `"codex"` | Codex 可执行文件名或绝对路径 |
@@ -410,7 +415,7 @@ ccx takeover
 | `COMMANDCODEX_MAX_WAIT_SECONDS` | `55` | 允许设置的最大同步等待上限（`5..300`） |
 | `COMMANDCODEX_DEFAULT_TIMEOUT_SECONDS` | `3600` | 默认硬执行超时秒数（`0` 关闭，或 `10..86400`） |
 | `COMMANDCODEX_DEFAULT_IDLE_TIMEOUT_SECONDS` | `0` | 默认无输出静默超时秒数（`0` 关闭，或 `10..86400`） |
-| `COMMANDCODEX_MAX_BRIEF_CHARS` | `6000` | 工具返回摘要截断字符上限（`500..50000`） |
+| `COMMANDCODEX_MAX_BRIEF_CHARS` | `3000` | 工具返回摘要截断字符上限（`500..50000`，设 `6000` 可恢复旧默认） |
 | `COMMANDCODEX_MAX_LOG_BYTES` | `52428800`（50 MiB） | 单次作业事件/标准错误落盘字节上限（`4 KiB..500 MiB`） |
 | `COMMANDCODEX_EXECUTOR_CHARTER` | 内置工程宪章 | 首次创建执行会话时注入的宪章；设为 `off`/`false`/`none`/`0` 可关闭 |
 | `COMMANDCODEX_WORKERS_FILE` | `<HOME>/workers.json` | 自定义通用驱动（`GenericExecDriver`）配置文件路径 |

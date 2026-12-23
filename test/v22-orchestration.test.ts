@@ -1,13 +1,18 @@
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
+import { execFile, spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import test, { type TestContext } from "node:test";
-import { DEFAULT_EXECUTOR_CHARTER, loadConfig, loadRolesConfig, saveRoleConfig } from "../src/config.js";
-import { DriverRegistry } from "../src/drivers/driver.js";
+import { BUILTIN_ROLE_PRESETS, DEFAULT_EXECUTOR_CHARTER, loadConfig, loadRolesConfig, resolvePresetSpec, saveRoleConfig } from "../src/config.js";
 import { JobManager, projectBriefForMcp } from "../src/jobs/manager.js";
+import { COMPACT_BRIEF_MAX_BYTES } from "../src/jobs/projection.js";
+import { DriverRegistry } from "../src/drivers/driver.js";
+import { collectReviewDiffDigest, resolveReviewScope } from "../src/git/inspector.js";
+import { describeUnverifiedCommands, trackCommandActivity } from "../src/jobs/verify-commands.js";
+import { isKnownToolchainDaemonCommand, readProcessIdentity, setToolchainDaemonClassifierForTests } from "../src/store/process-identity.js";
+import { GuardStore } from "../src/store/guard-store.js";
 import { countBlockingFindings, formatReviewFollowup } from "../src/jobs/review.js";
 import { BindingStore } from "../src/store/binding-store.js";
 import { RunStore } from "../src/store/run-store.js";
@@ -87,7 +92,7 @@ test("roles config hot-reloads by mtime, falls back safely when missing/invalid,
   const rolesPath = f.config.rolesConfigFile!;
 
   // Missing config file stays silent and injects no model/effort override into driver requests.
-  assert.deepEqual(loadRolesConfig(rolesPath), { path: rolesPath, exists: false, roles: {} });
+  assert.deepEqual(loadRolesConfig(rolesPath), { path: rolesPath, exists: false, roles: {}, presets: BUILTIN_ROLE_PRESETS });
   const initial = await f.manager.send({ cwd: f.cwd, conversationId: "role-pair", message: "no config" });
   assert.equal(initial.role, "execute");
   assert.equal(f.requests.at(-1)!.model, undefined);
@@ -139,7 +144,7 @@ test("roles config hot-reloads by mtime, falls back safely when missing/invalid,
 test("commandcodex config CLI supports show, set, and unset subcommands", async (t) => {
   const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "cc-v22-cli-")));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  const env = { ...process.env, COMMANDCODEX_HOME: dir };
+  const env = { ...process.env, COMMANDCODEX_HOME: dir, COMMANDCODEX_CONFIG_FILE: path.join(dir, "config.json") };
 
   const initial = await exec(process.execPath, [CLI_ENTRY, "config", "show"], { env });
   const initialJson = JSON.parse(initial.stdout);
@@ -319,4 +324,909 @@ test("code review paths filter, pragmatic default, blocking_count, and closed ch
   assert.match(prompt2, /Checklist verification ONLY/);
   assert.doesNotMatch(prompt2, /PRAGMATIC READ-ONLY CODE REVIEW/);
   assert.equal(projectBriefForMcp(rev2, "compact").review_result?.blocking_count, 0);
+});
+
+test("presets aliases, custom merge, CLI presets/use/save-preset, session/global routing, lane inheritance, and ccx guard exemption", async (t) => {
+  // (a) Chinese/English aliases and custom preset merging
+  assert.equal(resolvePresetSpec("日常档", BUILTIN_ROLE_PRESETS)?.name, "daily");
+  assert.equal(resolvePresetSpec("攻坚档", BUILTIN_ROLE_PRESETS)?.name, "deep");
+  assert.equal(resolvePresetSpec("深度档", BUILTIN_ROLE_PRESETS)?.name, "deep");
+  assert.equal(resolvePresetSpec("重载档", BUILTIN_ROLE_PRESETS)?.name, "deep");
+  assert.equal(resolvePresetSpec("heavy", BUILTIN_ROLE_PRESETS)?.name, "deep");
+  assert.equal(resolvePresetSpec("全codex", BUILTIN_ROLE_PRESETS)?.name, "codex");
+
+  const f = setupFixture(t, { gitRepo: true });
+  await f.initGit();
+  const rolesPath = f.config.rolesConfigFile!;
+  fs.writeFileSync(
+    rolesPath,
+    JSON.stringify({
+      roles: { execute: { worker: "codex", model: "custom-exec-model" } },
+      presets: {
+        daily: {
+          description: "我的日常档",
+          aliases: ["my-daily"],
+          roles: { execute: { worker: "codex", model: "custom-daily-model", reasoning_effort: "low" } },
+        },
+      },
+    }, null, 2),
+    "utf8",
+  );
+  const loadedMerged = loadRolesConfig(rolesPath);
+  assert.equal(loadedMerged.presets.daily.description, "我的日常档");
+  assert.equal(loadedMerged.presets.daily.roles.execute?.model, "custom-daily-model");
+  assert.ok(loadedMerged.presets.daily.aliases?.includes("日常"));
+  assert.ok(loadedMerged.presets.daily.aliases?.includes("my-daily"));
+  assert.equal(resolvePresetSpec("my-daily", loadedMerged.presets)?.name, "daily");
+
+  // (b) CLI use / presets / save-preset
+  const cliEnv = { ...process.env, COMMANDCODEX_HOME: f.dir, COMMANDCODEX_CONFIG_FILE: rolesPath };
+  const useRes = spawnSync(process.execPath, [CLI_ENTRY, "use", "攻坚档"], { env: cliEnv, encoding: "utf8" });
+  assert.equal(useRes.status, 0, useRes.stderr);
+  assert.equal(JSON.parse(useRes.stdout).active_preset, "deep");
+
+  const presetsRes = spawnSync(process.execPath, [CLI_ENTRY, "presets"], { env: cliEnv, encoding: "utf8" });
+  assert.equal(presetsRes.status, 0, presetsRes.stderr);
+  assert.equal(JSON.parse(presetsRes.stdout).active_preset, "deep");
+  assert.ok(JSON.parse(presetsRes.stdout).presets.daily);
+
+  const saveRes = spawnSync(process.execPath, [CLI_ENTRY, "config", "save-preset", "my-custom", "--description", "自定义"], { env: cliEnv, encoding: "utf8" });
+  assert.equal(saveRes.status, 0, saveRes.stderr);
+  assert.equal(JSON.parse(saveRes.stdout).presets["my-custom"].description, "自定义");
+
+  // (d) worker_session action=route scope=global without conversationId
+  const globalRoute = f.manager.session({ action: "route", scope: "global", preset: "日常档" });
+  assert.equal(globalRoute.scope, "global");
+  assert.equal(globalRoute.active_preset, "daily");
+  assert.equal((globalRoute.effective_roles as { execute: { model?: string } }).execute.model, "custom-daily-model");
+
+  // (c) session route affects only target conversation + child #lane, survives direct_patch and send, and clears cleanly
+  const registerMock = (name: string) => {
+    const drv: WorkerDriver = {
+      name,
+      capabilities: { resume: true, readOnly: true, images: true, model: true, reasoningEffort: true },
+      checkHealth: async () => ({ ok: true, worker: name }),
+      takeoverCommand: (id) => `${name} resume ${id}`,
+      start(req, cb) {
+        f.requests.push(req);
+        const sid = req.sessionId ?? `${name}-s-${f.requests.length}`;
+        queueMicrotask(() => {
+          if (req.prompt.includes("run deep")) {
+            fs.writeFileSync(path.join(req.cwd, "src", "keep.ts"), "export const keep = 2;\n");
+          }
+          cb.onStdoutLine(JSON.stringify({ type: "thread.started", thread_id: sid }));
+          cb.onStdoutLine(JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: "ok" } }));
+          cb.onStdoutLine(JSON.stringify({ type: "turn.completed", usage: { input_tokens: 10, cached_input_tokens: 0, output_tokens: 5 } }));
+          cb.onExit({ exitCode: 0, signal: null });
+        });
+        return { pid: undefined, cancel() {} };
+      },
+    };
+    f.registry.register(drv);
+  };
+  registerMock("agy");
+  registerMock("codebuddy");
+
+  const sessRoute = f.manager.session({
+    action: "route",
+    scope: "session",
+    conversationId: "conv-deep",
+    preset: "攻坚档",
+  });
+  assert.equal(sessRoute.scope, "session");
+  assert.equal((sessRoute.session_routing as { preset?: string }).preset, "deep");
+  assert.equal((sessRoute.effective_roles as { execute: { worker?: string; model?: string } }).execute.worker, "agy");
+
+  const laneGet = f.manager.session({ action: "get", conversationId: "conv-deep", lane: "w1", cwd: f.cwd });
+  assert.equal((laneGet.session_routing as { preset?: string }).preset, "deep");
+  assert.equal((laneGet.effective_roles as { execute: { worker?: string } }).execute.worker, "agy");
+
+  const otherGet = f.manager.session({ action: "get", conversationId: "conv-daily", cwd: f.cwd });
+  assert.equal(otherGet.session_routing, null);
+  assert.equal((otherGet.effective_roles as { execute: { model?: string } }).execute.model, "custom-daily-model");
+
+  const distTestDir = path.resolve(import.meta.dirname, "..");
+  fs.mkdirSync(distTestDir, { recursive: true });
+  const managedRepo = fs.realpathSync.native(fs.mkdtempSync(path.join(distTestDir, "cc-v22-route-repo-")));
+  t.after(() => fs.rmSync(managedRepo, { recursive: true, force: true }));
+  await git(managedRepo, ["init", "-q"]);
+  fs.mkdirSync(path.join(managedRepo, "src"), { recursive: true });
+  const deepDir = path.join(managedRepo, "src", "keep.ts");
+  fs.writeFileSync(deepDir, "export const keep = 1;\n");
+  await git(managedRepo, ["add", "."]);
+  await git(managedRepo, ["-c", "user.name=test", "-c", "user.email=test@local", "commit", "-qm", "init"]);
+
+  f.manager.session({ action: "direct_patch", conversationId: "conv-deep", cwd: managedRepo, paths: [deepDir] });
+  const deepSend = await f.manager.send({ conversationId: "conv-deep", cwd: managedRepo, message: "run deep" });
+  assert.equal(deepSend.status, "completed");
+  assert.equal(deepSend.worker, "agy");
+  assert.equal(deepSend.model, "gemini-helium-high");
+
+  const afterSendGet = f.manager.session({ action: "get", conversationId: "conv-deep", cwd: managedRepo });
+  assert.equal((afterSendGet.session_routing as { preset?: string }).preset, "deep");
+
+  const parallelSend = await f.manager.send({ conversationId: "conv-daily", cwd: managedRepo, message: "run daily" });
+  assert.equal(parallelSend.status, "completed");
+  assert.equal(parallelSend.worker, "codex");
+  assert.equal(parallelSend.model, "custom-daily-model");
+
+  const cleared = f.manager.session({ action: "route", scope: "session", conversationId: "conv-deep", clear: true });
+  assert.equal(cleared.cleared, true);
+  assert.equal(cleared.session_routing, null);
+  assert.equal((cleared.effective_roles as { execute: { model?: string } }).execute.model, "custom-daily-model");
+
+  // (e) orchestration-guard exempts "这次不走 ccx" but NOT "不用 ccxt，改用原生 API"
+  const hookScript = path.resolve(import.meta.dirname, "../..", "plugin/hooks/orchestration-guard.mjs");
+  const guardEnv = {
+    ...process.env,
+    COMMANDCODEX_HOME: f.dir,
+    COMMANDCODEX_BINDINGS_FILE: f.config.bindingsFile,
+    COMMANDCODEX_GUARD_DIR: path.join(f.dir, "guards"),
+    COMMANDCODEX_GUARD_MODE: "",
+  };
+  const exemptRes = spawnSync(process.execPath, [hookScript, "pre-tool"], {
+    input: JSON.stringify({
+      conversationId: "conv-exempt-ccx",
+      cwd: "/synthetic/repo",
+      lastUserInput: "这次不走 ccx",
+      toolName: "edit_file",
+      args: { Path: "/synthetic/repo/src/a.ts", Target: "a", Replacement: "b" },
+    }),
+    encoding: "utf8",
+    env: guardEnv,
+  });
+  assert.equal(exemptRes.status, 0, exemptRes.stderr);
+  assert.equal(JSON.parse(exemptRes.stdout).decision, "allow");
+
+  const nonExemptRes = spawnSync(process.execPath, [hookScript, "pre-tool"], {
+    input: JSON.stringify({
+      conversationId: "conv-no-exempt-ccxt",
+      cwd: "/synthetic/repo",
+      lastUserInput: "不用 ccxt，改用原生 API",
+      toolName: "edit_file",
+      args: { Path: "/synthetic/repo/src/a.ts", Target: "a", Replacement: "b" },
+    }),
+    encoding: "utf8",
+    env: guardEnv,
+  });
+  assert.equal(nonExemptRes.status, 0, nonExemptRes.stderr);
+  assert.equal(JSON.parse(nonExemptRes.stdout).decision, "deny");
+});
+
+test("route review regressions: spaced aliases, session override inheritance, atomic global validation, and lane clear inheritance", (t) => {
+  // (a) Spaced Chinese/English aliases match codex
+  assert.equal(resolvePresetSpec("全 Codex 档", BUILTIN_ROLE_PRESETS)?.name, "codex");
+  assert.equal(resolvePresetSpec(" 全  codex ", BUILTIN_ROLE_PRESETS)?.name, "codex");
+
+  const f = setupFixture(t);
+  const rolesPath = f.config.rolesConfigFile!;
+  saveRoleConfig(rolesPath, "execute", {
+    worker: "codex",
+    model: "global-exec-model",
+    permission_mode: "read-only",
+    fallback: { worker: "agy", model: "fallback-exec-model" },
+  });
+
+  // (b) Session-level single-slot override inherits effective worker/permission_mode/fallback
+  const modelOnly = f.manager.session({
+    action: "route",
+    scope: "session",
+    conversationId: "conv-inherit-ro",
+    targetRole: "execute",
+    model: "session-exec-model",
+  });
+  const modelOnlyExec = (modelOnly.effective_roles as {
+    execute: { worker?: string; model?: string; permissionMode?: string; fallback?: { worker?: string; model?: string } };
+  }).execute;
+  assert.equal(modelOnlyExec.worker, "codex");
+  assert.equal(modelOnlyExec.model, "session-exec-model");
+  assert.equal(modelOnlyExec.permissionMode, "read-only");
+  assert.deepEqual(modelOnlyExec.fallback, { worker: "agy", model: "fallback-exec-model" });
+
+  const clearedFb = f.manager.session({
+    action: "route",
+    scope: "session",
+    conversationId: "conv-inherit-ro",
+    targetRole: "execute",
+    clearFallback: true,
+  });
+  const clearedFbExec = (clearedFb.effective_roles as {
+    execute: { worker?: string; model?: string; permissionMode?: string; fallback?: unknown };
+  }).execute;
+  assert.equal(clearedFbExec.worker, "codex");
+  assert.equal(clearedFbExec.model, "session-exec-model");
+  assert.equal(clearedFbExec.permissionMode, "read-only");
+  assert.equal(clearedFbExec.fallback, undefined);
+
+  // Incomplete preset + single-slot model override falls back to global read-only role.
+  const partialCfg = JSON.parse(fs.readFileSync(rolesPath, "utf8")) as Record<string, unknown>;
+  partialCfg.presets = {
+    reviewOnly: {
+      roles: { review: { worker: "codex", model: "rev-only-model" } },
+    },
+  };
+  fs.writeFileSync(rolesPath, JSON.stringify(partialCfg, null, 2));
+  const partialOverride = f.manager.session({
+    action: "route",
+    scope: "session",
+    conversationId: "conv-inherit-partial-preset",
+    preset: "reviewOnly",
+    targetRole: "execute",
+    model: "partial-exec-model",
+  });
+  const partialExec = (partialOverride.effective_roles as {
+    execute: { worker?: string; model?: string; permissionMode?: string };
+  }).execute;
+  assert.equal(partialExec.worker, "codex");
+  assert.equal(partialExec.model, "partial-exec-model");
+  assert.equal(partialExec.permissionMode, "read-only");
+
+  // (c) Global route validates preset + targetRole before writing config.json
+  const beforeConfigRaw = fs.readFileSync(rolesPath, "utf8");
+  assert.throws(
+    () =>
+      f.manager.session({
+        action: "route",
+        scope: "global",
+        preset: "custom-no-fb",
+      }),
+    /Unknown preset/,
+  );
+  saveRoleConfig(rolesPath, "review", { model: "rev-m" });
+  fs.writeFileSync(
+    rolesPath,
+    JSON.stringify({
+      roles: {
+        execute: { worker: "codex", model: "keep-model", permission_mode: "read-only" },
+      },
+      presets: {
+        "no-fb-preset": {
+          description: "无回退预设",
+          roles: {
+            execute: { worker: "codex", model: "preset-model" },
+          },
+        },
+      },
+    }, null, 2),
+    "utf8",
+  );
+  const snapshotBeforeBadGlobal = fs.readFileSync(rolesPath, "utf8");
+  assert.throws(
+    () =>
+      f.manager.session({
+        action: "route",
+        scope: "global",
+        preset: "no-fb-preset",
+        targetRole: "execute",
+        fallbackPermissionMode: "bypass",
+      }),
+    /at least fallback_worker or fallback_model/,
+  );
+  assert.equal(fs.readFileSync(rolesPath, "utf8"), snapshotBeforeBadGlobal);
+  assert.ok(beforeConfigRaw.includes("global-exec-model"));
+
+  // (d) Clearing a child #lane override returns the routing inherited from host conversation
+  f.manager.session({ action: "route", scope: "session", conversationId: "conv-host", preset: "deep" });
+  f.manager.session({
+    action: "route",
+    scope: "session",
+    conversationId: "conv-host",
+    lane: "w1",
+    targetRole: "execute",
+    model: "lane-custom-model",
+  });
+  const afterLaneClear = f.manager.session({
+    action: "route",
+    scope: "session",
+    conversationId: "conv-host",
+    lane: "w1",
+    clear: true,
+  });
+  assert.equal(afterLaneClear.cleared, true);
+  assert.equal((afterLaneClear.session_routing as { preset?: string }).preset, "deep");
+  assert.equal(
+    (afterLaneClear.effective_roles as { execute: { worker?: string; model?: string } }).execute.worker,
+    "agy",
+  );
+  assert.equal(
+    (afterLaneClear.effective_roles as { execute: { worker?: string; model?: string } }).execute.model,
+    "gemini-helium-high",
+  );
+});
+
+test("review diff digest handles subdir cwd, staged/branch/untracked changes, and omits plan/followup prompts", async (t) => {
+  const f = setupFixture(t, { gitRepo: true });
+  await f.initGit();
+  const subDir = path.join(f.cwd, "src");
+
+  // Commit a branch change on top of main/base
+  await git(f.cwd, ["branch", "-M", "main"]);
+  await git(f.cwd, ["checkout", "-qb", "feat"]);
+  fs.writeFileSync(path.join(subDir, "keep.ts"), "export const keep = 1;\nexport const committed = 2;\n");
+  await git(f.cwd, ["add", "src/keep.ts"]);
+  await git(f.cwd, ["-c", "user.name=test", "-c", "user.email=test@local", "commit", "-qm", "feat commit"]);
+
+  // Add a staged-only change and an untracked file
+  fs.writeFileSync(path.join(subDir, "other.ts"), "export const other = 1;\nexport const staged = 2;\n");
+  await git(f.cwd, ["add", "src/other.ts"]);
+  fs.writeFileSync(path.join(subDir, "newfile.ts"), "export const added = 1;\n");
+
+  const scope = await resolveReviewScope(subDir, "main");
+  const digest = await collectReviewDiffDigest(subDir, scope);
+  assert.ok(digest);
+  assert.match(digest, /- src\/keep\.ts: lines 2/);
+  assert.match(digest, /- src\/other\.ts: lines 2/);
+  assert.match(digest, /- src\/newfile\.ts: \(untracked file\)/);
+
+  const codeRev = await f.manager.review({ cwd: subDir, conversationId: "digest-conv", target: "code", baseRef: "main" });
+  const codePrompt = fs.readFileSync(f.store.artifactPath(codeRev.job_id, "prompt.md"), "utf8");
+  assert.match(codePrompt, /Changed hunks map/);
+  assert.match(codePrompt, /src\/keep\.ts: lines 2/);
+  assert.match(codePrompt, /src\/other\.ts: lines 2/);
+  assert.match(codePrompt, /src\/newfile\.ts: \(untracked file\)/);
+
+  const planRev = await f.manager.review({ cwd: subDir, conversationId: "digest-conv", target: "plan", plan: "Do X" });
+  const planPrompt = fs.readFileSync(f.store.artifactPath(planRev.job_id, "prompt.md"), "utf8");
+  assert.doesNotMatch(planPrompt, /Changed hunks map/);
+
+  f.setReply(() => JSON.stringify({
+    verdict: "REQUEST_CHANGES",
+    summary: "one blocking",
+    findings: [{ severity: "high", file: "src/keep.ts", line: 2, issue: "fix me", in_scope: true }],
+  }));
+  const reqRev = await f.manager.review({ cwd: subDir, conversationId: "digest-conv-2", target: "code", baseRef: "main" });
+  f.setReply(() => JSON.stringify({ verdict: "APPROVE", summary: "ok", findings: [] }));
+  const followupRev = await f.manager.review({
+    cwd: subDir,
+    conversationId: "digest-conv-2",
+    target: "code",
+    previousReviewJob: reqRev.job_id,
+  });
+  const followupPrompt = fs.readFileSync(f.store.artifactPath(followupRev.job_id, "prompt.md"), "utf8");
+  assert.doesNotMatch(followupPrompt, /Changed hunks map/);
+});
+
+test("closeout_window separates test quota (<=4 files, <=80 lines) and enforces require_review on repeated stop hooks", (t) => {
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "cc-v22-cw-")));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const guardDir = path.join(dir, "guards");
+  const bindingsFile = path.join(dir, "bindings.json");
+  const hookScript = path.resolve(import.meta.dirname, "../..", "plugin/hooks/orchestration-guard.mjs");
+  const repoCwd = "/synthetic/cw-repo";
+  const guardEnv = {
+    ...process.env,
+    COMMANDCODEX_HOME: dir,
+    COMMANDCODEX_BINDINGS_FILE: bindingsFile,
+    COMMANDCODEX_GUARD_DIR: guardDir,
+    COMMANDCODEX_RUNS_DIR: path.join(dir, "runs"),
+    COMMANDCODEX_WAIT_DIR: path.join(dir, "wait"),
+    COMMANDCODEX_GUARD_MODE: "",
+  };
+  const guardStore = new GuardStore(guardDir);
+  const convId = "conv-cw-test-quota";
+  guardStore.recordSendCompleted(convId, {
+    sendJobId: "job-send-1",
+    cwd: repoCwd,
+    changedSourceFiles: [`${repoCwd}/src/base.ts`],
+  });
+
+  const runHook = (mode: "pre-tool" | "stop", payload: Record<string, unknown>) => {
+    const res = spawnSync(process.execPath, [hookScript, mode], {
+      input: JSON.stringify(payload),
+      encoding: "utf8",
+      env: guardEnv,
+    });
+    assert.equal(res.status, 0, res.stderr);
+    return JSON.parse(res.stdout) as { decision: string; reason?: string };
+  };
+
+  // 4 test files allowed without consuming non-test source quota
+  for (let i = 1; i <= 4; i++) {
+    const out = runHook("pre-tool", {
+      conversationId: convId,
+      cwd: repoCwd,
+      toolName: "edit_file",
+      args: { Path: `${repoCwd}/test/t${i}.test.ts`, Target: "old", Replacement: "new" },
+    });
+    assert.equal(out.decision, "allow", `test file ${i} should be allowed`);
+  }
+  // 5th test file denied
+  const fifthTest = runHook("pre-tool", {
+    conversationId: convId,
+    cwd: repoCwd,
+    toolName: "edit_file",
+    args: { Path: `${repoCwd}/test/t5.test.ts`, Target: "old", Replacement: "new" },
+  });
+  assert.equal(fifthTest.decision, "deny");
+
+  // Still has full 2 non-test source file quota
+  for (let i = 1; i <= 2; i++) {
+    const out = runHook("pre-tool", {
+      conversationId: convId,
+      cwd: repoCwd,
+      toolName: "edit_file",
+      args: { Path: `${repoCwd}/src/s${i}.ts`, Target: "old", Replacement: "new" },
+    });
+    assert.equal(out.decision, "allow", `source file ${i} should be allowed`);
+  }
+  // 3rd source file denied
+  const thirdSrc = runHook("pre-tool", {
+    conversationId: convId,
+    cwd: repoCwd,
+    toolName: "edit_file",
+    args: { Path: `${repoCwd}/src/s3.ts`, Target: "old", Replacement: "new" },
+  });
+  assert.equal(thirdSrc.decision, "deny");
+
+  // Repeated Stop hooks MUST continue blocking until code_review_gate is cleared
+  const stop1 = runHook("stop", { conversationId: convId, terminationReason: "NO_TOOL_CALL", fullyIdle: true });
+  const stop2 = runHook("stop", { conversationId: convId, terminationReason: "NO_TOOL_CALL", fullyIdle: true });
+  assert.equal(stop1.decision, "continue");
+  assert.equal(stop2.decision, "continue");
+
+  // Once cleared by completed code review, Stop allows ending
+  guardStore.clearCodeReviewGate(convId, { cwd: repoCwd, coversAll: true });
+  const stopAfterClear = runHook("stop", { conversationId: convId, terminationReason: "NO_TOOL_CALL", fullyIdle: true });
+  assert.equal(stopAfterClear.decision, "allow");
+});
+
+test("review diff digest ignores +++ content lines inside hunks, preserves Chinese paths, and closeout denies during active jobs", async (t) => {
+  // (a) collectReviewDiffDigest ignores "+++ x;" inside a hunk and preserves Chinese filenames
+  const f = setupFixture(t, { gitRepo: true });
+  await f.initGit();
+  const chineseRel = "src/中文模块.ts";
+  fs.writeFileSync(path.join(f.cwd, chineseRel), "export const v = 1;\n");
+  fs.writeFileSync(path.join(f.cwd, "src", "inc.ts"), "let x = 0;\nconst a = 1;\nconst b = 2;\nconst c = 3;\n");
+  await git(f.cwd, ["add", "."]);
+  await git(f.cwd, ["-c", "user.name=test", "-c", "user.email=test@local", "commit", "-qm", "add files"]);
+
+  fs.writeFileSync(path.join(f.cwd, chineseRel), "export const v = 1;\nexport const w = 2;\n");
+  fs.writeFileSync(
+    path.join(f.cwd, "src", "inc.ts"),
+    "let x = 0;\n++ x;\nconst a = 1;\nconst b = 2;\nconst c = 3;\nconst d = 4;\n",
+  );
+  const scope = await resolveReviewScope(f.cwd);
+  const digest = await collectReviewDiffDigest(f.cwd, scope);
+  assert.ok(digest);
+  assert.match(digest, /- src\/中文模块\.ts: lines 2/);
+  assert.match(digest, /- src\/inc\.ts: lines 2, 6/);
+  assert.doesNotMatch(digest, /^- x;:/m);
+
+  // (b) closeout_window denies edits while a live job exists for the host conversation
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "cc-v22-cw-live-")));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const guardDir = path.join(dir, "guards");
+  const runsDir = path.join(dir, "runs");
+  const bindingsFile = path.join(dir, "bindings.json");
+  const hookScript = path.resolve(import.meta.dirname, "../..", "plugin/hooks/orchestration-guard.mjs");
+  const repoCwd = "/synthetic/cw-live-repo";
+  const convId = "conv-cw-live";
+  const guardStore = new GuardStore(guardDir);
+  guardStore.recordSendCompleted(convId, {
+    sendJobId: "job-send-old",
+    cwd: repoCwd,
+    changedSourceFiles: [`${repoCwd}/src/a.ts`],
+  });
+  const liveRunDir = path.join(runsDir, "job-rev-running");
+  fs.mkdirSync(liveRunDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(liveRunDir, "meta.json"),
+    JSON.stringify({
+      job_id: "job-rev-running",
+      conversation_id: convId,
+      status: "running",
+      owner_pid: process.pid,
+      created_at: new Date().toISOString(),
+    }),
+    "utf8",
+  );
+  const stateBefore = guardStore.get(convId);
+
+  const res = spawnSync(process.execPath, [hookScript, "pre-tool"], {
+    input: JSON.stringify({
+      conversationId: convId,
+      cwd: repoCwd,
+      toolName: "edit_file",
+      args: { Path: `${repoCwd}/src/b.ts`, Target: "old", Replacement: "new" },
+    }),
+    encoding: "utf8",
+    env: {
+      ...process.env,
+      COMMANDCODEX_HOME: dir,
+      COMMANDCODEX_BINDINGS_FILE: bindingsFile,
+      COMMANDCODEX_GUARD_DIR: guardDir,
+      COMMANDCODEX_RUNS_DIR: runsDir,
+      COMMANDCODEX_WAIT_DIR: path.join(dir, "wait"),
+      COMMANDCODEX_GUARD_MODE: "",
+    },
+  });
+  assert.equal(res.status, 0, res.stderr);
+  const parsed = JSON.parse(res.stdout) as { decision: string; reason?: string };
+  assert.equal(parsed.decision, "deny");
+  assert.match(parsed.reason ?? "", /actively running/);
+  assert.deepEqual(guardStore.get(convId)?.closeout_window, stateBefore?.closeout_window);
+  assert.deepEqual(guardStore.get(convId)?.code_review_gate, stateBefore?.code_review_gate);
+});
+
+test("#lane single-role override inherits host preset and read-only instead of global bypass", (t) => {
+  const f = setupFixture(t);
+  saveRoleConfig(f.config.rolesConfigFile!, "execute", {
+    worker: "codex",
+    model: "global-model",
+    permission_mode: "bypass",
+  });
+  f.manager.session({
+    action: "route",
+    scope: "session",
+    conversationId: "conv-host-ro",
+    preset: "daily",
+  });
+  f.manager.session({
+    action: "route",
+    scope: "session",
+    conversationId: "conv-host-ro",
+    targetRole: "execute",
+    worker: "codex",
+    model: "host-ro-model",
+    permissionMode: "read-only",
+  });
+  const laneRes = f.manager.session({
+    action: "route",
+    scope: "session",
+    conversationId: "conv-host-ro",
+    lane: "ios",
+    targetRole: "execute",
+    model: "lane-model",
+  });
+  const laneRouting = laneRes.session_routing as { preset?: string; roles?: { execute?: { permission_mode?: string; model?: string } } };
+  const laneExec = (laneRes.effective_roles as { execute: { permissionMode?: string; model?: string; worker?: string } }).execute;
+  assert.equal(laneRouting.preset, "daily");
+  assert.equal(laneExec.worker, "codex");
+  assert.equal(laneExec.model, "lane-model");
+  assert.equal(laneExec.permissionMode, "read-only");
+});
+
+test("verify_commands compound AND matching enforces order, single-consumption, and safe chaining", () => {
+  const runCheck = (verifyCommands: string[], actualCmd: string) => {
+    const state = {
+      anonCommandSeq: 0,
+      activeCommands: new Map(),
+      verifyCommands,
+      verifyOutcomes: new Map(),
+      commandRepeatCount: 0,
+    };
+    trackCommandActivity(
+      state,
+      { kind: "command", timestamp: new Date().toISOString(), command: actualCmd, exitCode: 0, status: "completed" },
+      actualCmd,
+      Date.now(),
+    );
+    return describeUnverifiedCommands(state);
+  };
+
+  assert.equal(runCheck(["node a.mjs && node b.mjs"], "cd /repo && node a.mjs && node b.mjs"), undefined);
+  assert.match(runCheck(["node a.mjs && node b.mjs"], "cd /repo && node b.mjs && node a.mjs") ?? "", /missing/i);
+  assert.match(runCheck(["node a.mjs && node a.mjs"], "node a.mjs") ?? "", /missing/i);
+  assert.match(runCheck(["node a.mjs && node b.mjs"], "cd /repo && node a.mjs || node b.mjs") ?? "", /unverified chaining/i);
+});
+
+test("plan review follow-up requires revised content and injects Revised plan and scopeHint", async (t) => {
+  const f = setupFixture(t);
+  f.setReply(() => JSON.stringify({
+    verdict: "REQUEST_CHANGES",
+    summary: "clarify step 2",
+    findings: [{ severity: "high", file: "src/a.ts", line: 1, issue: "missing check", in_scope: true }],
+  }));
+  const rev1 = await f.manager.review({
+    cwd: f.cwd,
+    conversationId: "plan-fu",
+    target: "plan",
+    plan: "Initial plan",
+  });
+
+  await assert.rejects(
+    () => f.manager.review({ cwd: f.cwd, conversationId: "plan-fu", target: "plan", previousReviewJob: rev1.job_id }),
+    /requires revised "plan" text/,
+  );
+
+  f.setReply(() => JSON.stringify({ verdict: "APPROVE", summary: "ok", findings: [] }));
+  const rev2 = await f.manager.review({
+    cwd: f.cwd,
+    conversationId: "plan-fu",
+    target: "plan",
+    previousReviewJob: rev1.job_id,
+    plan: "Updated plan with check",
+    scopeHint: "Focus on step 2",
+  });
+  const p2 = fs.readFileSync(f.store.artifactPath(rev2.job_id, "prompt.md"), "utf8");
+  assert.match(p2, /Revised plan to verify:\nUpdated plan with check/);
+  assert.match(p2, /Review scope: Focus on step 2\./);
+
+  const rev3 = await f.manager.review({
+    cwd: f.cwd,
+    conversationId: "plan-fu",
+    target: "plan",
+    previousReviewJob: rev1.job_id,
+    scopeHint: "Verify revised section only",
+  });
+  const p3 = fs.readFileSync(f.store.artifactPath(rev3.job_id, "prompt.md"), "utf8");
+  assert.match(p3, /Review scope: Verify revised section only\./);
+});
+
+test("isKnownToolchainDaemonCommand classifies JVM/Xcode/Hvigor daemons strictly", () => {
+  assert.equal(isKnownToolchainDaemonCommand("/usr/bin/java -Xmx2g -cp gradle.jar org.gradle.launcher.daemon.bootstrap.GradleDaemon 8.7"), true);
+  assert.equal(isKnownToolchainDaemonCommand("/Library/Java/JavaVirtualMachines/jdk/bin/java -cp kotlin.jar org.jetbrains.kotlin.daemon.KotlinCompileDaemon"), true);
+  assert.equal(isKnownToolchainDaemonCommand("/Applications/Xcode.app/Contents/Developer/usr/bin/ibtoold --agent"), true);
+  assert.equal(isKnownToolchainDaemonCommand("/Applications/Xcode-16.app/Contents/SharedFrameworks/SwiftBuild.framework/Versions/A/PlugIns/SWBBuildService.bundle/Contents/MacOS/SWBBuildService"), true);
+  assert.equal(isKnownToolchainDaemonCommand("/Library/Developer/PrivateFrameworks/CoreSimulator.framework/XPCServices/CoreSimulatorService"), true);
+  assert.equal(isKnownToolchainDaemonCommand("/opt/hvigor/node_modules/@ohos/hvigor/bin/hvigor-daemon.js --daemon"), true);
+  assert.equal(isKnownToolchainDaemonCommand("node --max-old-space-size=4096 /opt/hvigor/node_modules/@ohos/hvigor/bin/hvigor-daemon.js"), true);
+  assert.equal(isKnownToolchainDaemonCommand("node /opt/hvigor/node_modules/@ohos/hvigor/src/daemon/server.js"), true);
+
+  assert.equal(isKnownToolchainDaemonCommand("node server.js"), false);
+  assert.equal(isKnownToolchainDaemonCommand("node /tmp/hvigor-daemon.js"), false);
+  assert.equal(isKnownToolchainDaemonCommand("node server.js --log-dir=/tmp/@ohos/hvigor/daemon"), false);
+  assert.equal(isKnownToolchainDaemonCommand("python3 -m http.server"), false);
+  assert.equal(isKnownToolchainDaemonCommand("python3 app.py @ohos/hvigor daemon"), false);
+  assert.equal(isKnownToolchainDaemonCommand("/bin/sh -c sleep 10"), false);
+  assert.equal(isKnownToolchainDaemonCommand('/bin/sh -c "echo @ohos/hvigor daemon"'), false);
+  assert.equal(isKnownToolchainDaemonCommand("node -r ./evil.js /opt/hvigor/node_modules/@ohos/hvigor/bin/hvigor-daemon.js"), false);
+  assert.equal(isKnownToolchainDaemonCommand("/tmp/fake/ibtoold --agent"), false);
+  assert.equal(isKnownToolchainDaemonCommand("/usr/bin/java -jar app.jar"), false);
+});
+
+test("benign detached toolchain daemon exempts lock on clean completion but retains lock on cancel", async (t) => {
+  setToolchainDaemonClassifierForTests((cmd) => cmd.includes("cc-benign-daemon-marker"));
+  t.after(() => setToolchainDaemonClassifierForTests(undefined));
+
+  const spawnDetachedDaemonWorker = (tCtx: TestContext, markerFile: string, delayBeforeExitMs = 150) => {
+    const childPids: number[] = [];
+    tCtx.after(() => {
+      for (const pid of childPids) {
+        try { process.kill(pid, "SIGKILL"); } catch {}
+      }
+    });
+    const drv: WorkerDriver = {
+      name: "codex",
+      capabilities: { resume: true, readOnly: true, images: false, model: true, reasoningEffort: true, requireTurnCompleted: true },
+      checkHealth: async () => ({ ok: true, worker: "codex" }),
+      takeoverCommand: (id) => `codex resume ${id}`,
+      start(_req, cb) {
+        const daemon = spawn(process.execPath, ["-e", "setTimeout(() => {}, 10000)", "cc-benign-daemon-marker"], {
+          detached: true,
+          stdio: "ignore",
+        });
+        const daemonPid = daemon.pid!;
+        childPids.push(daemonPid);
+        daemon.unref();
+        const leader = spawn(process.execPath, [
+          "-e",
+          `const fs = require("node:fs"); fs.writeFileSync(${JSON.stringify(markerFile)}, String(${daemonPid})); setTimeout(() => process.exit(0), ${delayBeforeExitMs});`,
+        ], { detached: true, stdio: "ignore" });
+        const leaderPid = leader.pid!;
+        childPids.push(leaderPid);
+        queueMicrotask(() => {
+          const identity = readProcessIdentity(leaderPid);
+          cb.onSpawned?.(leaderPid, identity);
+          cb.onStdoutLine(JSON.stringify({ type: "thread.started", thread_id: `daemon-s-${leaderPid}` }));
+          cb.onStdoutLine(JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: "ok" } }));
+          cb.onStdoutLine(JSON.stringify({ type: "turn.completed" }));
+          leader.once("exit", (code, signal) => {
+            cb.onExit({ exitCode: code, signal });
+          });
+        });
+        return {
+          pid: leaderPid,
+          cancel() {
+            try { process.kill(-leaderPid, "SIGKILL"); } catch {}
+            return true;
+          },
+        };
+      },
+    };
+    return { drv, childPids };
+  };
+
+  // (1) Clean exit 0 with detached benign daemon releases lock without live_descendants_retained_lock
+  {
+    const f = setupFixture(t, { gitRepo: true });
+    await f.initGit();
+    const markerFile = path.join(f.dir, "daemon-pid-1.txt");
+    const { drv, childPids } = spawnDetachedDaemonWorker(t, markerFile, 120);
+    f.registry.register(drv);
+    const mgr = new JobManager(f.config, f.store, f.bindings, f.registry);
+    const origRead = readProcessIdentity;
+    // Use real manager send, inject daemon member into activeJobs right after launch
+    const sendPromise = mgr.send({ cwd: f.cwd, conversationId: "conv-daemon-ok", message: "build" });
+    await new Promise((r) => setTimeout(r, 40));
+    const activeMap = (mgr as unknown as { activeJobs: Map<string, { knownGroupMembers?: Array<{ pid: number; identity: string }> }> }).activeJobs;
+    const daemonPid = Number(fs.readFileSync(markerFile, "utf8"));
+    const daemonIdentity = origRead(daemonPid)!;
+    assert.ok(daemonIdentity);
+    for (const active of activeMap.values()) {
+      active.knownGroupMembers = [...(active.knownGroupMembers ?? []), { pid: daemonPid, identity: daemonIdentity }];
+    }
+    const brief = await sendPromise;
+    assert.equal(brief.status, "completed");
+    assert.ok(!brief.warnings?.includes("live_descendants_retained_lock"));
+    // Workspace lock must be released immediately so a follow-up job can start
+    const locksDir = path.join(f.config.runsDir, ".locks");
+    const lockFiles = fs.existsSync(locksDir) ? fs.readdirSync(locksDir) : [];
+    assert.equal(lockFiles.filter((name) => name.endsWith(".lock")).length, 0);
+    for (const pid of childPids) {
+      try { process.kill(pid, "SIGKILL"); } catch {}
+    }
+  }
+
+  // (2) Cancelled during finalizeJob async git collection retains lock and emits live_descendants_retained_lock even for benign daemon
+  {
+    const f = setupFixture(t, { gitRepo: true });
+    await f.initGit();
+    const markerFile = path.join(f.dir, "daemon-pid-2.txt");
+    const { drv, childPids } = spawnDetachedDaemonWorker(t, markerFile, 120);
+    f.registry.register(drv);
+    const mgr = new JobManager(f.config, f.store, f.bindings, f.registry);
+    const sendPromise = mgr.send({ cwd: f.cwd, conversationId: "conv-daemon-cancel", message: "build", async: true });
+    const started = await sendPromise;
+    await new Promise((r) => setTimeout(r, 40));
+    const activeMap = (mgr as unknown as {
+      activeJobs: Map<string, {
+        knownGroupMembers?: Array<{ pid: number; identity: string }>;
+        finalizing?: boolean;
+        pendingTerminalStatus?: string;
+        pendingTerminalError?: string;
+      }>;
+    }).activeJobs;
+    const daemonPid = Number(fs.readFileSync(markerFile, "utf8"));
+    const daemonIdentity = readProcessIdentity(daemonPid)!;
+    const active = activeMap.get(started.job_id)!;
+    active.knownGroupMembers = [...(active.knownGroupMembers ?? []), { pid: daemonPid, identity: daemonIdentity }];
+    // Wait until finalizeJob enters async git evidence collection (after initial exit=0 check), then inject cancel
+    const waitFinalizingDeadline = Date.now() + 3000;
+    while (!active.finalizing && Date.now() < waitFinalizingDeadline) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    active.pendingTerminalStatus = "cancelled";
+    active.pendingTerminalError = "Cancelled during finalize";
+    const brief = await mgr.wait(started.job_id, 5);
+    assert.equal(brief.status, "cancelled");
+    assert.ok(brief.warnings?.includes("live_descendants_retained_lock"));
+    const locksDir = path.join(f.config.runsDir, ".locks");
+    const lockFiles = fs.existsSync(locksDir) ? fs.readdirSync(locksDir) : [];
+    assert.ok(lockFiles.filter((name) => name.endsWith(".lock")).length > 0, "workspace lock must stay retained on cancel");
+    for (const pid of childPids) {
+      try { process.kill(pid, "SIGKILL"); } catch {}
+    }
+  }
+});
+
+test("#lane defaults to <=2s wait cap and returns running with await_command", async (t) => {
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "cc-v22-lane-wait-")));
+  const cwd = path.join(dir, "repo");
+  fs.mkdirSync(cwd, { recursive: true });
+  const config = loadConfig({
+    COMMANDCODEX_HOME: dir,
+    COMMANDCODEX_WAIT_DIR: path.join(dir, "wait"),
+    COMMANDCODEX_DEFAULT_WAIT_SECONDS: "45",
+    COMMANDCODEX_DETACH_JOBS: "false",
+  });
+  let finishSlow!: () => void;
+  const slowDriver: WorkerDriver = {
+    name: "codex",
+    capabilities: { resume: true, readOnly: true, images: false, model: true, reasoningEffort: true, requireTurnCompleted: true },
+    checkHealth: async () => ({ ok: true, worker: "codex" }),
+    takeoverCommand: (id) => `codex resume ${id}`,
+    start(_req, cb) {
+      const timer = setTimeout(() => {
+        cb.onStdoutLine(JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: "slow done" } }));
+        cb.onStdoutLine(JSON.stringify({ type: "turn.completed" }));
+        cb.onExit({ exitCode: 0, signal: null });
+      }, 3200);
+      finishSlow = () => {
+        clearTimeout(timer);
+        cb.onStdoutLine(JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: "slow done" } }));
+        cb.onStdoutLine(JSON.stringify({ type: "turn.completed" }));
+        cb.onExit({ exitCode: 0, signal: null });
+      };
+      queueMicrotask(() => {
+        cb.onStdoutLine(JSON.stringify({ type: "thread.started", thread_id: "lane-slow-1" }));
+      });
+      return { pid: undefined, cancel: () => { clearTimeout(timer); return true; } };
+    },
+  };
+  const registry = new DriverRegistry();
+  registry.register(slowDriver);
+  const manager = new JobManager(config, new RunStore(config.runsDir), new BindingStore(config.bindingsFile), registry);
+  t.after(async () => {
+    await manager.shutdown(100);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  const t0 = Date.now();
+  const brief = await manager.send({ cwd, conversationId: "conv-lane-cap", lane: "ios", message: "slow lane" });
+  const elapsed = Date.now() - t0;
+  assert.equal(brief.status, "running");
+  assert.ok(brief.await_command, "expected await_command on running lane brief");
+  assert.ok(elapsed < 2800, `expected lane wait <=2s cap, got ${elapsed}ms`);
+  finishSlow();
+  const done = await manager.wait(brief.job_id, 5);
+  assert.equal(done.status, "completed");
+});
+
+test("verify_commands allows leading pipeline segment before && target while rejecting unsafe chaining", () => {
+  const runCheck = (verifyCommands: string[], actualCmd: string) => {
+    const state = {
+      anonCommandSeq: 0,
+      activeCommands: new Map(),
+      verifyCommands,
+      verifyOutcomes: new Map(),
+      commandRepeatCount: 0,
+    };
+    trackCommandActivity(
+      state,
+      { kind: "command", timestamp: new Date().toISOString(), command: actualCmd, exitCode: 0, status: "completed" },
+      actualCmd,
+      Date.now(),
+    );
+    return describeUnverifiedCommands(state);
+  };
+
+  assert.equal(
+    runCheck(
+      ["bash scripts/run_logic_tests.sh"],
+      "cd /repo && grep -n foo a.m | head -20 && bash scripts/run_logic_tests.sh",
+    ),
+    undefined,
+  );
+  assert.match(runCheck(["bash scripts/run_logic_tests.sh"], "bash scripts/run_logic_tests.sh | head -20") ?? "", /unverified chaining/i);
+  assert.match(runCheck(["bash scripts/run_logic_tests.sh"], "false || bash scripts/run_logic_tests.sh") ?? "", /unverified chaining/i);
+  assert.match(runCheck(["bash scripts/run_logic_tests.sh"], "bash scripts/run_logic_tests.sh; true") ?? "", /unverified chaining/i);
+  assert.match(runCheck(["bash scripts/run_logic_tests.sh"], "false | exit 0 && bash scripts/run_logic_tests.sh") ?? "", /unverified chaining/i);
+});
+
+test("projectBriefForMcp preserves running hint on non-list compact and reduced briefs within size cap", () => {
+  const hint =
+    "REQUIRED BEFORE ENDING TURN: Immediately run await_command in background via run_command (WaitMsBeforeAsync=500; omit NotificationTimeoutSeconds) to attach wakeup listener; ending your turn without attaching await_command will strand this job.";
+  const runningBrief: JobBrief = {
+    job_id: "job-running-hint",
+    worker: "codex",
+    kind: "send",
+    status: "running",
+    cwd: "/repo",
+    conversation_id: "conv-hint",
+    turn_number: 1,
+    resumed_session: false,
+    duration_ms: 1200,
+    commands_run: [],
+    watch_command: "ccx watch job-running-hint",
+    artifacts_dir: "/tmp/cc/runs/job-running-hint",
+    await_command: "node /tmp/cc/wait.mjs job-running-hint",
+    hint,
+  };
+
+  // (a) Non-list compact preserves RUNNING_HINT
+  const compact = projectBriefForMcp(runningBrief, "compact");
+  assert.equal(compact.hint, hint);
+  assert.match(String(compact.hint), /REQUIRED BEFORE ENDING TURN/);
+  assert.match(String(compact.hint), /WaitMsBeforeAsync=500; omit NotificationTimeoutSeconds/);
+
+  // (b) listRow omits hint for clean running brief without warnings
+  const listRow = projectBriefForMcp(runningBrief, "compact", { listRow: true });
+  assert.equal(listRow.hint, undefined);
+
+  // (c) Reduced brief keeps await_command and running hint within COMPACT_BRIEF_MAX_BYTES
+  const oversizedRunning: JobBrief = {
+    ...runningBrief,
+    last_message: "x".repeat(COMPACT_BRIEF_MAX_BYTES + 2048),
+  };
+  const reduced = projectBriefForMcp(oversizedRunning, "compact");
+  assert.equal(reduced.await_command, runningBrief.await_command);
+  assert.equal(reduced.hint, hint);
+  assert.ok(Buffer.byteLength(JSON.stringify(reduced)) <= COMPACT_BRIEF_MAX_BYTES);
+
+  // (d) Oversized running listRow still omits hint when warnings are empty
+  const reducedListRow = projectBriefForMcp(oversizedRunning, "compact", { listRow: true });
+  assert.equal(reducedListRow.await_command, runningBrief.await_command);
+  assert.equal(reducedListRow.hint, undefined);
+  assert.ok(Buffer.byteLength(JSON.stringify(reducedListRow)) <= COMPACT_BRIEF_MAX_BYTES);
 });

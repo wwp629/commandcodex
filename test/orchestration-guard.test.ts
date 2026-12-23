@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -7,9 +7,10 @@ import test from "node:test";
 import { DriverRegistry } from "../src/drivers/driver.js";
 import { JobManager } from "../src/jobs/manager.js";
 import { BindingStore } from "../src/store/binding-store.js";
-import { canonicalizeGuardPath, GuardStore } from "../src/store/guard-store.js";
+import { canonicalizeGuardPath, GuardStore, isManagedTestFile } from "../src/store/guard-store.js";
 import { RunStore } from "../src/store/run-store.js";
-import type { AppConfig, DriverCallbacks, WorkerDriver, WorkerRunRequest } from "../src/types.js";
+import { WaitBridge } from "../src/jobs/wait-bridge.js";
+import type { AppConfig, DriverCallbacks, JobMeta, WorkerDriver, WorkerRunRequest } from "../src/types.js";
 
 const REPO_ROOT = path.resolve(import.meta.dirname, "../..");
 const HOOK_SCRIPT = path.join(REPO_ROOT, "plugin", "hooks", "orchestration-guard.mjs");
@@ -743,4 +744,409 @@ test("orchestration-guard does not steal an old live lock and safely reclaims a 
   assert.equal(reclaimed.decision, "allow");
   assert.equal(guardStore.get("conv-lock")?.direct_patch?.allowed_files.length, 1);
   assert.equal(fs.existsSync(lockFile), false);
+});
+
+test("cross-lane closeout window binds turn_key via worker_send PreToolUse and strictly enforces turn and repo scope", (t) => {
+  const { env, guardDir } = createGuardEnv(t);
+  const workDir = fs.realpathSync.native(
+    fs.mkdtempSync(path.join(REPO_ROOT, "dist-test", "guard-w2-lane-")),
+  );
+  t.after(() => fs.rmSync(workDir, { recursive: true, force: true }));
+  const laneRepo = path.join(workDir, "lane-repo");
+  const otherRepo = path.join(workDir, "other-repo");
+  fs.mkdirSync(path.join(laneRepo, "src"), { recursive: true });
+  fs.mkdirSync(path.join(otherRepo, "src"), { recursive: true });
+  const laneFileA = path.join(laneRepo, "src", "a.ts");
+  const otherFile = path.join(otherRepo, "src", "other.ts");
+  fs.writeFileSync(laneFileA, "export const a = 1;\n");
+  fs.writeFileSync(otherFile, "export const o = 1;\n");
+
+  const guardStore = new GuardStore(guardDir);
+  const hostId = "host-w2";
+  const laneId = `${hostId}#lane:feat1`;
+
+  // 1. PreToolUse for mcp_kettu_call_kettu_tool worker_send records turn_key on host AND lane state
+  const preSend = runGuardHook("pre-tool", {
+    conversationId: hostId,
+    cwd: laneRepo,
+    lastUserInput: "turn-1-fix",
+    toolName: "mcp_kettu_call_kettu_tool",
+    args: {
+      server: "commandcodex",
+      tool: "worker_send",
+      arguments: { cwd: laneRepo, message: "implement", lane: "feat1" },
+    },
+  }, env);
+  assert.deepEqual(preSend, { decision: "allow" });
+  const hostState = guardStore.get(hostId);
+  const laneStateAfterSend = guardStore.get(laneId);
+  assert.ok(hostState?.turn_key);
+  assert.equal(laneStateAfterSend?.turn_key, hostState.turn_key);
+
+  // 2. recordSendCompleted persists turn_key on lane closeout_window
+  guardStore.recordSendCompleted(laneId, {
+    sendJobId: "send-lane-w2",
+    cwd: laneRepo,
+    changedSourceFiles: [laneFileA],
+  });
+  assert.equal(guardStore.get(laneId)?.closeout_window?.turn_key, hostState.turn_key);
+
+  // 3. Cross-repo host edit_file is denied
+  const crossRepoEdit = runGuardHook("pre-tool", {
+    conversationId: hostId,
+    cwd: otherRepo,
+    lastUserInput: "turn-1-fix",
+    toolName: "edit_file",
+    args: { Path: otherFile, Target: "1", Replacement: "2" },
+  }, env);
+  assert.equal(crossRepoEdit.decision, "deny");
+
+  // 4. Same-turn host edit_file inside laneRepo inherits lane closeout_window and sets require_review on lane gate
+  const sameTurnEdit = runGuardHook("pre-tool", {
+    conversationId: hostId,
+    cwd: laneRepo,
+    lastUserInput: "turn-1-fix",
+    toolName: "edit_file",
+    args: { Path: laneFileA, Target: "1", Replacement: "2" },
+  }, env);
+  assert.deepEqual(sameTurnEdit, { decision: "allow" });
+  assert.equal(
+    (guardStore.get(laneId)?.code_review_gate as { require_review?: boolean } | undefined)?.require_review,
+    true,
+  );
+
+  // Stop hook catches the lane review gate (even on repeated trigger while require_review is true)
+  const stop1 = runGuardHook("stop", {
+    conversationId: hostId,
+    terminationReason: "NO_TOOL_CALL",
+    fullyIdle: true,
+    continuationActive: false,
+  }, env);
+  assert.equal(stop1.decision, "continue");
+  assert.match(String(stop1.reason), /host-w2#lane:feat1/);
+  const stop2 = runGuardHook("stop", {
+    conversationId: hostId,
+    terminationReason: "NO_TOOL_CALL",
+    fullyIdle: true,
+    continuationActive: false,
+  }, env);
+  assert.equal(stop2.decision, "continue");
+
+  // 5. Next turn with new lastUserInput strictly denies inheriting previous turn's lane closeout_window
+  const nextTurnEdit = runGuardHook("pre-tool", {
+    conversationId: hostId,
+    cwd: laneRepo,
+    lastUserInput: "turn-2-unrelated",
+    toolName: "edit_file",
+    args: { Path: laneFileA, Target: "2", Replacement: "3" },
+  }, env);
+  assert.equal(nextTurnEdit.decision, "deny");
+
+  // 6. Bare lane closeout_window without turn_key is denied when host edit carries lastUserInput
+  const bareLaneId = `${hostId}#lane:bare`;
+  guardStore.recordSendCompleted(bareLaneId, {
+    sendJobId: "send-bare",
+    cwd: laneRepo,
+    changedSourceFiles: [laneFileA],
+  });
+  const bareFile = guardStore.fileFor(bareLaneId);
+  const bareState = JSON.parse(fs.readFileSync(bareFile, "utf8")) as {
+    turn_key?: string;
+    closeout_window: { turn_key?: string };
+  };
+  delete bareState.turn_key;
+  delete bareState.closeout_window.turn_key;
+  fs.writeFileSync(bareFile, JSON.stringify(bareState, null, 2));
+
+  const bareEdit = runGuardHook("pre-tool", {
+    conversationId: hostId,
+    cwd: laneRepo,
+    lastUserInput: "turn-3-check",
+    toolName: "edit_file",
+    args: { Path: laneFileA, Target: "2", Replacement: "4" },
+  }, env);
+  assert.equal(bareEdit.decision, "deny");
+
+  // 7. Missing or empty lastUserInput denies cross-lane inheritance even with valid lane closeout_window
+  const keyedLaneId = `${hostId}#lane:keyed`;
+  guardStore.recordSendCompleted(keyedLaneId, {
+    sendJobId: "send-keyed",
+    cwd: laneRepo,
+    changedSourceFiles: [laneFileA],
+  });
+  const missingInputWithKeyed = runGuardHook("pre-tool", {
+    conversationId: hostId,
+    cwd: laneRepo,
+    toolName: "edit_file",
+    args: { Path: laneFileA, Target: "2", Replacement: "5" },
+  }, env);
+  assert.equal(missingInputWithKeyed.decision, "deny");
+
+  const emptyInputWithBare = runGuardHook("pre-tool", {
+    conversationId: hostId,
+    cwd: laneRepo,
+    lastUserInput: "   ",
+    toolName: "edit_file",
+    args: { Path: laneFileA, Target: "2", Replacement: "6" },
+  }, env);
+  assert.equal(emptyInputWithBare.decision, "deny");
+});
+
+test("recordSendCompleted preserves require_review=true across same-workspace merges until cleared", (t) => {
+  const { env, guardDir } = createGuardEnv(t);
+  const workDir = fs.realpathSync.native(
+    fs.mkdtempSync(path.join(REPO_ROOT, "dist-test", "guard-w2-reqrev-")),
+  );
+  t.after(() => fs.rmSync(workDir, { recursive: true, force: true }));
+  const fileA = path.join(workDir, "src", "a.ts");
+  const fileB = path.join(workDir, "src", "b.ts");
+  fs.mkdirSync(path.dirname(fileA), { recursive: true });
+  fs.writeFileSync(fileA, "export const a = 1;\n");
+  fs.writeFileSync(fileB, "export const b = 1;\n");
+
+  const guardStore = new GuardStore(guardDir);
+  const convId = "conv-reqrev";
+  guardStore.recordSendCompleted(convId, {
+    sendJobId: "send-1",
+    cwd: workDir,
+    changedSourceFiles: [fileA],
+  });
+  const closeoutEdit = runGuardHook("pre-tool", {
+    conversationId: convId,
+    cwd: workDir,
+    toolName: "edit_file",
+    args: { Path: fileA, Target: "1", Replacement: "2" },
+  }, env);
+  assert.deepEqual(closeoutEdit, { decision: "allow" });
+  assert.equal(
+    (guardStore.get(convId)?.code_review_gate as { require_review?: boolean } | undefined)?.require_review,
+    true,
+  );
+
+  // Subsequent same-workspace send merges fileB and MUST keep require_review=true
+  guardStore.recordSendCompleted(convId, {
+    sendJobId: "send-2",
+    cwd: workDir,
+    changedSourceFiles: [fileB],
+  });
+  assert.equal(
+    (guardStore.get(convId)?.code_review_gate as { require_review?: boolean } | undefined)?.require_review,
+    true,
+  );
+
+  const stop1 = runGuardHook("stop", {
+    conversationId: convId,
+    terminationReason: "NO_TOOL_CALL",
+    fullyIdle: true,
+    continuationActive: false,
+  }, env);
+  assert.equal(stop1.decision, "continue");
+  const stop2 = runGuardHook("stop", {
+    conversationId: convId,
+    terminationReason: "NO_TOOL_CALL",
+    fullyIdle: true,
+    continuationActive: false,
+  }, env);
+  assert.equal(stop2.decision, "continue");
+
+  guardStore.clearCodeReviewGate(convId, { cwd: workDir, coversAll: true });
+  assert.deepEqual(
+    runGuardHook("stop", {
+      conversationId: convId,
+      terminationReason: "NO_TOOL_CALL",
+      fullyIdle: true,
+      continuationActive: false,
+    }, env),
+    { decision: "allow" },
+  );
+});
+
+test("direct_patch grants 80+5 line quota for JS/Java/ObjC test files and keeps 50+5 for non-test files", (t) => {
+  const { env, guardDir } = createGuardEnv(t);
+  const workDir = fs.realpathSync.native(
+    fs.mkdtempSync(path.join(REPO_ROOT, "dist-test", "guard-w2-testquota-")),
+  );
+  t.after(() => fs.rmSync(workDir, { recursive: true, force: true }));
+
+  const makeLines = (n: number) => Array.from({ length: n }, (_, i) => `line ${i + 1}`).join("\n");
+  const testPaths = [
+    path.join(workDir, "scripts", "run-wave5a-tests.mjs"),
+    path.join(workDir, "app", "src", "test", "java", "FooTest.java"),
+    path.join(workDir, "ElectronicHealthTests", "BarTests.m"),
+  ];
+  const nonTestPaths = [
+    path.join(workDir, "src", "latest.ts"),
+    path.join(workDir, "src", "contest.java"),
+  ];
+
+  for (const p of testPaths) assert.equal(isManagedTestFile(p), true, `expected test file: ${p}`);
+  for (const p of nonTestPaths) assert.equal(isManagedTestFile(p), false, `expected non-test file: ${p}`);
+
+  const guardStore = new GuardStore(guardDir);
+  for (let i = 0; i < testPaths.length; i++) {
+    const file = testPaths[i];
+    const conv = `conv-test-quota-${i}`;
+    const dp = guardStore.grantDirectPatch(conv, workDir, [file]);
+    assert.equal(dp.direct_patch?.max_lines, 80);
+
+    const ok75 = runGuardHook("pre-tool", {
+      conversationId: conv,
+      cwd: workDir,
+      lastUserInput: `turn-t-${i}`,
+      toolName: "write_file",
+      args: { Path: file, Content: makeLines(75) },
+    }, env);
+    assert.deepEqual(ok75, { decision: "allow" }, `75 lines should pass for ${file}`);
+
+    const convDeny = `conv-test-quota-deny-${i}`;
+    guardStore.grantDirectPatch(convDeny, workDir, [file]);
+    const deny90 = runGuardHook("pre-tool", {
+      conversationId: convDeny,
+      cwd: workDir,
+      lastUserInput: `turn-td-${i}`,
+      toolName: "write_file",
+      args: { Path: file, Content: makeLines(90) },
+    }, env);
+    assert.equal(deny90.decision, "deny", `90 lines should be denied for ${file}`);
+    assert.match(String(deny90.reason), /80\+5 buffer/);
+  }
+
+  for (let i = 0; i < nonTestPaths.length; i++) {
+    const file = nonTestPaths[i];
+    const conv = `conv-src-quota-${i}`;
+    const dp = guardStore.grantDirectPatch(conv, workDir, [file]);
+    assert.equal(dp.direct_patch?.max_lines, 50);
+
+    const deny75 = runGuardHook("pre-tool", {
+      conversationId: conv,
+      cwd: workDir,
+      lastUserInput: `turn-s-${i}`,
+      toolName: "write_file",
+      args: { Path: file, Content: makeLines(75) },
+    }, env);
+    assert.equal(deny75.decision, "deny", `75 lines should be denied for non-test ${file}`);
+    assert.match(String(deny75.reason), /50\+5 buffer/);
+  }
+});
+
+test("Stop hook auto-reattaches unwatched WaitBridge jobs up to 2 times, honors live waiters, and rejects symlink wait.mjs", async (t) => {
+  const { env, runsDir, waitDir } = createGuardEnv(t);
+  const bridge = new WaitBridge(waitDir);
+  t.after(() => bridge.close());
+
+  const makeMeta = (jobId: string, convId: string): JobMeta => ({
+    job_id: jobId,
+    worker: "codex",
+    kind: "send",
+    status: "running",
+    cwd: SYNTHETIC_REPO,
+    conversation_id: convId,
+    created_at: new Date().toISOString(),
+    updated_at: new Date().toISOString(),
+    owner_pid: process.pid,
+    phase: "executing",
+    permission_mode: "workspace-write",
+    read_only: false,
+    turn_number: 1,
+    reconnect_count: 0,
+  });
+
+  const writeRunningJob = (jobId: string, convId: string) => {
+    const jobDir = path.join(runsDir, jobId);
+    fs.mkdirSync(jobDir, { recursive: true });
+    const meta = makeMeta(jobId, convId);
+    fs.writeFileSync(path.join(jobDir, "meta.json"), JSON.stringify(meta));
+    bridge.writeRunning(meta);
+    return meta;
+  };
+
+  const stopCall = (conversationId: string) =>
+    runGuardHook("stop", {
+      conversationId,
+      terminationReason: "NO_TOOL_CALL",
+      fullyIdle: true,
+      continuationActive: false,
+    }, env);
+
+  // (a) Unwatched #lane job: first 2 Stop calls return continue with wait.mjs command, 3rd returns allow
+  const laneJobId = "job-unwatched-lane";
+  writeRunningJob(laneJobId, "host-wait#lane:bg1");
+  const s1 = stopCall("host-wait");
+  assert.equal(s1.decision, "continue");
+  assert.match(String(s1.reason), /wait\.mjs/);
+  assert.match(String(s1.reason), new RegExp(laneJobId));
+  const s2 = stopCall("host-wait");
+  assert.equal(s2.decision, "continue");
+  assert.match(String(s2.reason), new RegExp(laneJobId));
+  const s3 = stopCall("host-wait");
+  assert.deepEqual(s3, { decision: "allow" });
+
+  // Finish lane job so subsequent checks focus on the next job
+  fs.writeFileSync(path.join(runsDir, laneJobId, "meta.json"), JSON.stringify({ ...makeMeta(laneJobId, "host-wait#lane:bg1"), status: "completed" }));
+  bridge.writeTerminal({ ...makeMeta(laneJobId, "host-wait#lane:bg1"), status: "completed" } as never);
+
+  // (b) Live wait.mjs creates waiter file and suppresses Stop; terminal exit cleans up waiter file
+  const watchedJobId = "job-watched-live";
+  writeRunningJob(watchedJobId, "host-wait");
+  const waitScript = path.join(waitDir, "wait.mjs");
+  const waitersDir = path.join(waitDir, "waiters");
+  const waitProc = spawn(process.execPath, [waitScript, watchedJobId], { stdio: ["ignore", "pipe", "ignore"] });
+  t.after(() => { try { waitProc.kill("SIGKILL"); } catch {} });
+  const waitFile = path.join(waitersDir, `${watchedJobId}-${waitProc.pid}.json`);
+  const waitDeadline = Date.now() + 3000;
+  while (!fs.existsSync(waitFile) && Date.now() < waitDeadline) {
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  assert.ok(fs.existsSync(waitFile), "expected waiter file while wait.mjs is running");
+  assert.deepEqual(stopCall("host-wait"), { decision: "allow" });
+
+  const exited = new Promise<number | null>((resolve) => waitProc.once("exit", (code) => resolve(code)));
+  fs.writeFileSync(path.join(runsDir, watchedJobId, "meta.json"), JSON.stringify({ ...makeMeta(watchedJobId, "host-wait"), status: "completed" }));
+  bridge.writeTerminal({ ...makeMeta(watchedJobId, "host-wait"), status: "completed" } as never);
+  assert.equal(await exited, 0);
+  assert.equal(fs.existsSync(waitFile), false, "waiter file must be removed on terminal exit");
+
+  // SIGKILL leaves orphan waiter file; dead PID must trigger continue again
+  const orphanJobId = "job-orphan-waiter";
+  writeRunningJob(orphanJobId, "host-wait");
+  const orphanProc = spawn(process.execPath, [waitScript, orphanJobId], { stdio: "ignore" });
+  const orphanWaitFile = path.join(waitersDir, `${orphanJobId}-${orphanProc.pid}.json`);
+  const orphanDeadline = Date.now() + 3000;
+  while (!fs.existsSync(orphanWaitFile) && Date.now() < orphanDeadline) {
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  assert.ok(fs.existsSync(orphanWaitFile));
+  const orphanExited = new Promise<void>((resolve) => orphanProc.once("exit", () => resolve()));
+  orphanProc.kill("SIGKILL");
+  await orphanExited;
+  assert.ok(fs.existsSync(orphanWaitFile), "SIGKILL leaves orphan waiter file");
+  const afterKill = stopCall("host-wait");
+  assert.equal(afterKill.decision, "continue");
+  assert.match(String(afterKill.reason), new RegExp(orphanJobId));
+
+  fs.writeFileSync(path.join(runsDir, orphanJobId, "meta.json"), JSON.stringify({ ...makeMeta(orphanJobId, "host-wait"), status: "completed" }));
+  bridge.writeTerminal({ ...makeMeta(orphanJobId, "host-wait"), status: "completed" } as never);
+
+  // (b2) Relative COMMANDCODEX_WAIT_DIR resolves to an absolute wait.mjs path in await_command
+  const relJobId = "job-relative-wait-dir";
+  writeRunningJob(relJobId, "host-rel");
+  const relWaitDir = path.relative(process.cwd(), waitDir);
+  const relRes = runGuardHook("stop", {
+    conversationId: "host-rel",
+    terminationReason: "NO_TOOL_CALL",
+    fullyIdle: true,
+    continuationActive: false,
+  }, { ...env, COMMANDCODEX_WAIT_DIR: relWaitDir });
+  assert.equal(relRes.decision, "continue");
+  assert.ok(String(relRes.reason).includes(path.resolve(waitDir, "wait.mjs")), `expected absolute wait.mjs path, got: ${String(relRes.reason)}`);
+  fs.writeFileSync(path.join(runsDir, relJobId, "meta.json"), JSON.stringify({ ...makeMeta(relJobId, "host-rel"), status: "completed" }));
+  bridge.writeTerminal({ ...makeMeta(relJobId, "host-rel"), status: "completed" } as never);
+
+  // (c) Symlink wait.mjs fails trust check and returns allow without emitting await_command
+  const symJobId = "job-symlink-wait";
+  writeRunningJob(symJobId, "host-wait");
+  const realTarget = path.join(waitDir, "real-wait.mjs");
+  fs.renameSync(waitScript, realTarget);
+  fs.symlinkSync(realTarget, waitScript);
+  assert.deepEqual(stopCall("host-wait"), { decision: "allow" });
 });

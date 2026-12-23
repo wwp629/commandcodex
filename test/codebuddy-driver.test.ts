@@ -380,3 +380,91 @@ test("JobManager routes heterogeneous dual-engine plan review, sends, and code r
   assert.equal(bindings.get("dual")?.session_id, "cb-sess-1");
   assert.equal(bindings.get("dual")?.latest_review_job_id, codeRev.job_id);
 });
+
+test("stream assistant.message.usage recovers turn_usage when cumulative result output_tokens regresses", async (t) => {
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "cc-cb-usage-fb-")));
+  const cwd = path.join(dir, "repo");
+  fs.mkdirSync(cwd, { recursive: true });
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  let round = 0;
+  const driver: WorkerDriver = {
+    name: "codebuddy",
+    capabilities: { resume: true, readOnly: true, images: false, model: true, reasoningEffort: true, requireTurnCompleted: true, usageMode: "cumulative" },
+    checkHealth: async () => ({ ok: true, worker: "codebuddy" }),
+    takeoverCommand: (id) => `codebuddy -r ${id}`,
+    start(req, cb: DriverCallbacks) {
+      round++;
+      const sid = req.sessionId ?? "cb-reg-1";
+      queueMicrotask(() => {
+        cb.onStdoutLine(JSON.stringify({ type: "system", subtype: "init", session_id: sid }));
+        if (round === 1) {
+          cb.onStdoutLine(JSON.stringify({
+            type: "result",
+            session_id: sid,
+            result: "turn 1",
+            usage: { input_tokens: 1000, cache_read_input_tokens: 200, output_tokens: 500 },
+          }));
+        } else if (round === 2) {
+          // Streaming assistant message usage (same id overwrites earlier 0-output packet)
+          cb.onStdoutLine(JSON.stringify({
+            type: "assistant",
+            message: { id: "msg-1", content: [{ type: "text", text: "hi" }], usage: { input_tokens: 300, cache_read_input_tokens: 200, output_tokens: 0 } },
+          }));
+          cb.onStdoutLine(JSON.stringify({
+            type: "assistant",
+            message: { id: "msg-1", content: [{ type: "text", text: "hi" }], usage: { input_tokens: 300, cache_read_input_tokens: 200, output_tokens: 45 } },
+          }));
+          // Regressed cumulative output_tokens (300 < 500)
+          cb.onStdoutLine(JSON.stringify({
+            type: "result",
+            session_id: sid,
+            result: "turn 2",
+            usage: { input_tokens: 1500, cache_read_input_tokens: 400, output_tokens: 300 },
+          }));
+        } else {
+          // No streaming assistant usage + regressed cumulative output_tokens -> keep usage_baseline_mismatch
+          cb.onStdoutLine(JSON.stringify({
+            type: "result",
+            session_id: sid,
+            result: "turn 3",
+            usage: { input_tokens: 1600, cache_read_input_tokens: 400, output_tokens: 100 },
+          }));
+        }
+        cb.onExit({ exitCode: 0, signal: null });
+      });
+      return { pid: undefined, cancel() {} };
+    },
+  };
+
+  const config = loadConfig({
+    COMMANDCODEX_HOME: dir,
+    COMMANDCODEX_WAIT_DIR: path.join(dir, "wait"),
+    COMMANDCODEX_DETACH_JOBS: "false",
+    COMMANDCODEX_DEFAULT_WORKER: "codebuddy",
+  });
+  saveRoleConfig(config.rolesConfigFile!, "execute", { worker: "codebuddy" });
+  const registry = new DriverRegistry();
+  registry.register(driver);
+  const manager = new JobManager(config, new RunStore(config.runsDir), new BindingStore(config.bindingsFile), registry);
+
+  const t1 = await manager.send({ cwd, conversationId: "cb-reg", message: "t1" });
+  assert.equal(t1.status, "completed");
+
+  const t2 = await manager.send({ cwd, conversationId: "cb-reg", message: "t2" });
+  assert.equal(t2.status, "completed");
+  assert.equal(t2.turn_usage_unavailable_reason, undefined);
+  assert.deepEqual(t2.turn_usage, { input_tokens: 300, cached_input_tokens: 200, output_tokens: 45 });
+
+  const t3 = await manager.send({ cwd, conversationId: "cb-reg", message: "t3" });
+  assert.equal(t3.status, "completed");
+  assert.equal(t3.turn_usage_unavailable_reason, "usage_baseline_mismatch");
+
+  // Negative stream usage must be rejected by JsonlStreamParser and recordUsage
+  const negParser = new JsonlStreamParser();
+  negParser.parseLine(JSON.stringify({
+    type: "assistant",
+    message: { id: "neg-1", content: [{ type: "text", text: "bad" }], usage: { input_tokens: 100, cached_input_tokens: 10, output_tokens: -5 } },
+  }));
+  assert.equal(negParser.getSnapshot().turnUsage, undefined);
+});

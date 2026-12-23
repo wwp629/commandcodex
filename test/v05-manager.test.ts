@@ -92,13 +92,14 @@ test("review JSON is validated before brief clipping and worker reasoning is per
     f.message(cb, "Detailed review prose.\n".repeat(500) + "\n```json\n" + JSON.stringify(result) + "\n```");
   });
   const brief = await f.manager.review({ cwd: f.cwd, reasoningEffort: "xhigh" });
+  const expected = { ...result, blocking_count: 1 };
   assert.equal(brief.status, "completed");
   assert.equal(brief.last_message_truncated, true);
-  assert.deepEqual(brief.review_result, result);
+  assert.deepEqual(brief.review_result, expected);
   assert.equal(brief.reasoning_effort, "xhigh");
   assert.equal(brief.has_reasoning, true);
-  assert.deepEqual(f.store.getMeta(brief.job_id)?.review_result, result);
-  assert.deepEqual(f.store.getSummary(brief.job_id)?.review_result, result);
+  assert.deepEqual(f.store.getMeta(brief.job_id)?.review_result, expected);
+  assert.deepEqual(f.store.getSummary(brief.job_id)?.review_result, expected);
   const artifact = await f.manager.inspect(brief.job_id, "reasoning");
   assert.equal(artifact.content, "Inspected state and tests");
   assert.match(f.requests[0].prompt, /fenced ```json/);

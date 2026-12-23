@@ -1729,6 +1729,7 @@ test("review prompts retain the structured verdict setting through orphan recove
     verdict: "INCOMPLETE",
     summary: "Review job interrupted before completion (orphan recovery).",
     findings: [],
+    blocking_count: 0,
     parse_error: "Review job did not complete",
   });
   assert.deepEqual(f.store.getMeta(recovered.job_id)?.review_result, recovered.review_result);
@@ -2157,6 +2158,7 @@ test("review prompts retain the structured verdict setting through orphan recove
     verdict: "INCOMPLETE",
     summary: "Review job failed before completion.",
     findings: [],
+    blocking_count: 0,
     parse_error: "Review job did not complete",
   });
   assert.deepEqual(f.store.getSummary(inprocStructured!.job_id)?.review_result, inprocStructured?.review_result);
@@ -2255,7 +2257,8 @@ test("compact MCP review fits the byte budget and inspect retains every finding"
   const job = await f.manager.review({ cwd: f.cwd, conversationId: "compact-review", waitSeconds: 0 });
   f.emit(job, { type: "item.completed", item: { type: "agent_message", text: JSON.stringify(review) } });
   const done = await f.finish(job);
-  assert.deepEqual(done.review_result, review);
+  const expectedReview = { ...review, blocking_count: 6 };
+  assert.deepEqual(done.review_result, expectedReview);
   assert.equal(projectBriefForMcp(done, "full"), done);
 
   const server = createMcpServer(f.manager);
@@ -2288,7 +2291,7 @@ test("compact MCP review fits the byte budget and inspect retains every finding"
   assert.match(compact.review_result?.detail_hint ?? "", /worker_inspect.*summary/);
   const artifact = JSON.parse(await call("worker_inspect", { job_id: job.job_id, section: "summary", max_chars: 200000 }));
   assert.equal(artifact.truncated, false);
-  assert.deepEqual(JSON.parse(artifact.content).review_result, review);
+  assert.deepEqual(JSON.parse(artifact.content).review_result, expectedReview);
 
   const large = projectBriefForMcp({ ...done, last_message: "\u0001".repeat(50000), allowed_paths: Array(5000).fill("large/path") });
   assert.ok(Buffer.byteLength(JSON.stringify(large)) <= COMPACT_BRIEF_MAX_BYTES);

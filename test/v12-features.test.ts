@@ -181,6 +181,8 @@ test("detached job survives MCP server restart, keeps wait.mjs alive, re-attache
     COMMANDCODEX_HOME: relative(dir),
     COMMANDCODEX_RUNS_DIR: relative(path.join(dir, "runs")),
     COMMANDCODEX_BINDINGS_FILE: relative(path.join(dir, "bindings.json")),
+    COMMANDCODEX_CONFIG_FILE: relative(path.join(dir, "config.json")),
+    COMMANDCODEX_GUARD_DIR: relative(path.join(dir, "guards")),
     COMMANDCODEX_WAIT_DIR: relative(waitDir),
     COMMANDCODEX_CODEX_BIN: relative(workerBin),
     COMMANDCODEX_WORKERS_FILE: relative(path.join(dir, "absent.json")),
@@ -301,6 +303,8 @@ test("a peer MCP started before the job keeps cancellation pending until the wor
     COMMANDCODEX_HOME: dir,
     COMMANDCODEX_RUNS_DIR: path.join(dir, "runs"),
     COMMANDCODEX_BINDINGS_FILE: path.join(dir, "bindings.json"),
+    COMMANDCODEX_CONFIG_FILE: path.join(dir, "config.json"),
+    COMMANDCODEX_GUARD_DIR: path.join(dir, "guards"),
     COMMANDCODEX_WAIT_DIR: path.join(dir, "wait"),
     COMMANDCODEX_CODEX_BIN: workerBin,
     COMMANDCODEX_WORKERS_FILE: path.join(dir, "absent.json"),
@@ -1298,7 +1302,7 @@ if (args[1] === "install") fs.copyFileSync(path.join(args[2], "mcp_config.json")
   const report = JSON.parse(stdout);
   assert.equal(report.default_workspace_network, false);
   assert.equal(report.detach_jobs, true);
-  assert.equal(report.max_brief_chars, 6000);
+  assert.equal(report.max_brief_chars, 3000);
   assert.equal(report.codex_config_exists, true);
   assert.equal(report.codex_config_path, path.join(codexDir, "config.toml"));
   assert.deepEqual(report.codex_config, {

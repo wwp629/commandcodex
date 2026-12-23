@@ -370,7 +370,7 @@ test("all seven MCP input schemas retain their constraints while optional nulls 
   const choices = (...values: string[]) => ({ type: "string", enum: values });
   const integer = (minimum: number, maximum: number) => ({ type: "integer", minimum, maximum });
   const timeout = { anyOf: [{ type: "number", const: 0 }, { type: "number", minimum: 10, maximum: 86400 }] };
-  const detail = choices("compact", "full");
+  const detail = choices("compact", "lean", "full");
   const lane = { type: "string", pattern: "^[a-z0-9][a-z0-9_-]{0,31}$" };
   const prevReview = { type: "string", pattern: "^[a-zA-Z0-9_-]+$" };
   const control = { detail, job_id: string, conversation_id: string, lane };
@@ -387,7 +387,7 @@ test("all seven MCP input schemas retain their constraints while optional nulls 
     worker_review: { ...launch, base_ref: nonempty, target: choices("plan", "code"), plan: nonempty, non_goals: nonemptyStrings, paths: nonemptyStrings,
       structured: bool, fresh_session: bool, session_mode: choices("paired", "isolated", "fresh"),
       previous_review_job: prevReview, mode: choices("pragmatic", "adversarial", "standard"), scope_hint: string, focus: string },
-    worker_session: { verbose: bool, action: choices("get", "reset", "bind", "list", "history", "direct_patch", "route"), conversation_id: string, lane,
+    worker_session: { verbose: bool, action: choices("get", "reset", "bind", "list", "history", "direct_patch", "route", "handoff", "adopt"), conversation_id: string, lane,
       session_id: string, cwd: string, paths: nonemptyStrings, worker: string,
       scope: choices("session", "global"), preset: nonempty, target_role: choices("review", "execute", "fast"),
       model: nonempty, reasoning_effort: choices("low", "medium", "high", "xhigh", "max"),
@@ -396,6 +396,8 @@ test("all seven MCP input schemas retain their constraints while optional nulls 
       fallback_reasoning_effort: { $ref: "#/properties/reasoning_effort" },
       fallback_permission_mode: { $ref: "#/properties/permission_mode" },
       clear_fallback: bool, clear: bool,
+      goal: string, next_steps: nonemptyStrings, decisions: nonemptyStrings, constraints: nonemptyStrings,
+      handoff_id: nonempty, from_conversation_id: nonempty, force: bool,
       limit: integer(1, 200), offset: { type: "integer", minimum: 0 } },
     worker_status: { ...control, limit: integer(1, 50) }, worker_cancel: control,
     worker_wait: { ...control, wait_seconds: { type: "number", minimum: 1, maximum: 300 } },
@@ -434,4 +436,67 @@ test("all seven MCP input schemas retain their constraints while optional nulls 
   for (const invalid of [{ images: [null] }, { context_packet: { files: [null] } }, { timeout_seconds: 1 }]) {
     assert.equal((await call("worker_send", { ...required.worker_send, ...invalid })).isError, true);
   }
+});
+
+test("COMMANDCODEX_DEFAULT_DETAIL=lean applies when MCP detail is omitted and yields to explicit args.detail", async (t) => {
+  const prevGuardDir = process.env.COMMANDCODEX_GUARD_DIR;
+  delete process.env.COMMANDCODEX_GUARD_DIR;
+  t.after(() => {
+    if (prevGuardDir === undefined) delete process.env.COMMANDCODEX_GUARD_DIR;
+    else process.env.COMMANDCODEX_GUARD_DIR = prevGuardDir;
+  });
+  const f = fixture(t);
+  const leanConfig = loadConfig({
+    COMMANDCODEX_HOME: f.dir,
+    COMMANDCODEX_WAIT_DIR: path.join(f.dir, "wait-lean"),
+    COMMANDCODEX_DEFAULT_WAIT_SECONDS: "0",
+    COMMANDCODEX_DEFAULT_DETAIL: "lean",
+  });
+  const leanManager = new JobManager(leanConfig, f.store, f.bindings, f.registry);
+  t.after(() => leanManager.shutdown(100));
+  const server = createMcpServer(leanManager);
+  const client = new Client({ name: "lean-default-test", version: "1" });
+  const [ct, st] = InMemoryTransport.createLinkedPair();
+  await Promise.all([client.connect(ct), server.connect(st)]);
+  t.after(async () => { await client.close(); await server.close(); });
+
+  const started = await leanManager.send({ cwd: f.cwd, conversationId: "lean-conv", message: "hello" });
+  f.emit({ type: "thread.started", thread_id: "lean-sess-1" });
+  f.emit({ type: "item.completed", item: { type: "agent_message", text: "done" } });
+  f.emit({ type: "turn.completed", usage: { input_tokens: 10, cached_input_tokens: 5, output_tokens: 3 } });
+  f.driver.start = f.driver.start;
+  const finishPromise = f.finish(started, 0);
+  const job = await Promise.race([leanManager.wait(started.job_id, 5), finishPromise]);
+  await finishPromise;
+  assert.equal(job.status, "completed");
+
+  const readJson = (res: Awaited<ReturnType<typeof client.callTool>>) =>
+    JSON.parse((res.content as Array<{ text: string }>)[0].text) as Record<string, unknown>;
+
+  // Omitted detail -> uses defaultDetail="lean"
+  const leanDefault = readJson(await client.callTool({
+    name: "worker_status",
+    arguments: { job_id: job.job_id, conversation_id: "lean-conv" },
+  }));
+  assert.equal(Object.hasOwn(leanDefault, "takeover_command"), false);
+  assert.equal(Object.hasOwn(leanDefault, "last_message_file"), false);
+
+  // Explicit detail="compact" overrides defaultDetail="lean"
+  const compactOverride = readJson(await client.callTool({
+    name: "worker_status",
+    arguments: { job_id: job.job_id, conversation_id: "lean-conv", detail: "compact" },
+  }));
+  assert.ok("takeover_command" in compactOverride);
+  assert.equal(compactOverride.takeover_command, job.takeover_command);
+  if (job.last_message_file !== undefined) {
+    assert.equal(compactOverride.last_message_file, job.last_message_file);
+  }
+
+  // List status with omitted detail still succeeds cleanly
+  const listDefault = readJson(await client.callTool({
+    name: "worker_status",
+    arguments: { conversation_id: "lean-conv" },
+  }));
+  assert.ok(Array.isArray(listDefault.jobs));
+  assert.equal(Object.hasOwn((listDefault.jobs as Array<Record<string, unknown>>)[0], "takeover_command"), false);
 });

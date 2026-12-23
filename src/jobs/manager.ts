@@ -3,7 +3,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { setTimeout as delay, setImmediate as nextTurn } from "node:timers/promises";
-import { DEFAULT_MAX_BRIEF_CHARS, defaultWaitDir, expandHome, resolveRoleRouting, type ResolvedRoleRouting } from "../config.js";
+import { DEFAULT_MAX_BRIEF_CHARS, defaultWaitDir, expandHome, loadRolesConfig, resolvePresetSpec, resolveRoleRouting, saveRoleConfig, useRolePreset, type ResolvedRoleRouting } from "../config.js";
 import type { DriverRegistry } from "../drivers/driver.js";
 import { resolveEffectiveCodexModel } from "../drivers/codex.js";
 import { explicitCommandText, isReconnectMessage, JsonlStreamParser } from "../drivers/jsonl-parser.js";
@@ -21,6 +21,7 @@ import {
   prepareTurnDiff,
   findUnexpectedChangedFiles,
   resolveReviewScope,
+  collectReviewDiffDigest,
   resolveGitRootSync,
   fingerprintSnapshot,
   type WorkspaceSnapshot,
@@ -31,6 +32,7 @@ import { isJobHeartbeatAlive, WaitBridge, type WaitRunningContext } from "./wait
 import { acquireFileLock, adoptFileLock, type FileLock } from "../store/file-lock.js";
 import {
   darwinStrictIdentityNotice,
+  isBenignDetachedToolchainDaemon,
   isProcessAlive,
   isProcessGroupAlive,
   readProcessIdentity,
@@ -46,7 +48,7 @@ import {
   DEFAULT_INSPECT_MAX_CHARS, RunStore, aggregateConversationUsage, computeRecentTrend, historyRow,
   readFileRange, safeSliceHead, safeSliceTail, truncateHeadAtBoundary,
 } from "../store/run-store.js";
-import { formatContextPacket, formatReviewFollowup, formatTurnContract, parseReviewResult } from "./review.js";
+import { formatContextPacket, formatReviewFollowup, formatTurnContract, parseReviewResult, countBlockingFindings } from "./review.js";
 import { clipLabel } from "./projection.js";
 import { describeUnverifiedCommands, ISOLATED_BWRAP_WARNING, trackCommandActivity, type CommandTrackingState } from "./verify-commands.js";
 import { shellQuote } from "../drivers/shell-quote.js";
@@ -57,10 +59,12 @@ import type {
   AppConfig,
   ContextPacket,
   ReasoningEffort,
+  ReviewResult,
   ReviewScope,
   BindingOrigin,
   ParsedEvent,
   DriverExitResult,
+  FallbackLaunchSpec,
   InspectSection,
   JobBrief,
   JobKind,
@@ -72,7 +76,9 @@ import type {
   ReviewMode,
   ReviewSessionMode,
   ReviewTarget,
+  RoleModelSpec,
   SessionBinding,
+  SessionRoutingState,
   TokenUsage,
   TurnUsageUnavailableReason,
   WorkerDriver,
@@ -82,7 +88,20 @@ import type {
 } from "../types.js";
 
 const MAX_BRIEF_DIFF_STAT_CHARS = 1500;
-const RUNNING_HINT = "Still running. For zero-polling wakeup, run await_command in background (WaitMsBeforeAsync=500; omit NotificationTimeoutSeconds) and wait for completion; or call worker_wait later.";
+const DEFAULT_LANE_WAIT_CAP_SECONDS = 2;
+
+function resolveEffectiveWaitSeconds(
+  input: { async?: boolean; waitSeconds?: number; lane?: string },
+  defaultWaitSeconds: number,
+): number | undefined {
+  if (input.async === true) return 0;
+  if (input.waitSeconds !== undefined) return input.waitSeconds;
+  if (input.async === undefined && Boolean(input.lane?.trim())) {
+    return Math.min(defaultWaitSeconds, DEFAULT_LANE_WAIT_CAP_SECONDS);
+  }
+  return undefined;
+}
+const RUNNING_HINT = "REQUIRED BEFORE ENDING TURN: Immediately run await_command in background via run_command (WaitMsBeforeAsync=500; omit NotificationTimeoutSeconds) to attach wakeup listener; ending your turn without attaching await_command will strand this job.";
 const WAIT_HINT = "Still running. Wait with worker_wait(job_id) or inspect worker_status(job_id).";
 const ISOLATED_BWRAP_HINT =
   "Detected isolated bwrap execution (--ro-bind/--tmpfs/--overlay); real workspace build artifacts (e.g. dist/) may be stale. Verify or re-run build commands in the real workspace before E2E/visual verification.";
@@ -167,6 +186,7 @@ export interface DetachedRunnerSpec extends UsageBaselines {
   verifyCommands?: string[];
   before?: WorkspaceSnapshot;
   locks: { file: string; token: string }[];
+  fallbackSpec?: FallbackLaunchSpec;
 }
 
 export type BindingView = Omit<SessionBinding, "last_git_files"> & { last_git_files_count: number };
@@ -238,6 +258,7 @@ interface ActiveJob extends UsageBaselines, CommandTrackingState {
   knownGroupMembers?: ProcessGroupMemberSnapshot[];
   launched: boolean;
   settled: boolean;
+  finalizing?: boolean;
   pendingTerminalStatus?: "cancelled" | "timed_out";
   pendingTerminalError?: string;
   persistBinding: boolean;
@@ -250,6 +271,7 @@ interface ActiveJob extends UsageBaselines, CommandTrackingState {
   lastProgressAt: number;
   stderrBuffer: string;
   lastReconnectError?: string;
+  fallbackSpec?: FallbackLaunchSpec;
 }
 
 export interface SendInput {
@@ -309,7 +331,7 @@ export interface ReviewInput {
 }
 
 export interface SessionActionInput {
-  action: "get" | "reset" | "bind" | "list" | "history" | "direct_patch";
+  action: "get" | "reset" | "bind" | "list" | "history" | "direct_patch" | "route";
   lane?: string;
   limit?: number;
   offset?: number;
@@ -319,6 +341,19 @@ export interface SessionActionInput {
   cwd?: string;
   paths?: string[];
   worker?: string;
+  scope?: "session" | "global";
+  preset?: string;
+  targetRole?: WorkerRole;
+  model?: string;
+  reasoningEffort?: ReasoningEffort;
+  permissionMode?: PermissionMode;
+  profile?: string;
+  fallbackWorker?: string;
+  fallbackModel?: string;
+  fallbackReasoningEffort?: ReasoningEffort;
+  fallbackPermissionMode?: PermissionMode;
+  clearFallback?: boolean;
+  clear?: boolean;
 }
 
 function scopedConversation(id: string, lane?: string): string;
@@ -420,31 +455,40 @@ function resolveImagePaths(cwd: string, images?: string[]): string[] | undefined
 }
 
 const RATE_LIMIT_ERROR_RE =
-  /(?:^|\b)429\b|rate[\s_-]*limit|too many requests|quota exceeded|超出频率限制|使用量已超出|频率限制|额度已用尽|usage[\s_-]*limit/i;
+  /(?:^|\b)429\b|rate[\s_-]*limit|too many requests|quota exceeded|超出频率限制|使用量已超出|频率限制|额度已用尽|usage[\s_-]*limit|out of credits|insufficient[\s_-]*quota|credit balance(?:\s+is)?\s+too low|billing hard limit/i;
 
-function isRateLimitFailure(brief: JobBrief, readOnly: boolean): boolean {
-  if (brief.status !== "failed") return false;
-  const ev = brief.git_evidence;
+const AGY_HEADLESS_REVIEW_CONSTRAINT =
+  "HEADLESS PLAN-MODE CONSTRAINT: Shell/command execution (run_command / Bash) is strictly disabled in headless plan mode and will abort your turn with empty output if invoked. Do NOT call run_command or any shell tool; use ONLY built-in read-only file/search tools and keep your JSON review concise (summary <= 120 words).";
+
+function isZeroChangeEvidence(ev: JobBrief["git_evidence"], readOnly: boolean, outsideRepoCount = 0): boolean {
+  if (outsideRepoCount > 0) return false;
   if (readOnly) {
-    if (ev?.turn_changed_files?.length || ev?.edited_ignored_files?.length || ev?.unexpected_changed_files?.length) {
-      return false;
-    }
-  } else {
-    if (
-      !ev ||
-      ev.is_git_repo !== true ||
-      Boolean(ev.error) ||
-      !Array.isArray(ev.turn_changed_files) ||
-      ev.turn_changed_files.length > 0 ||
-      Boolean(ev.edited_ignored_files?.length) ||
-      Boolean(ev.unexpected_changed_files?.length) ||
-      Boolean(ev.removed_untracked_files?.length)
-    ) {
-      return false;
-    }
+    return !(ev?.turn_changed_files?.length || ev?.edited_ignored_files?.length || ev?.unexpected_changed_files?.length);
   }
-  const combined = [brief.error, ...(brief.errors ?? []), brief.last_message].filter(Boolean).join("\n");
-  return RATE_LIMIT_ERROR_RE.test(combined);
+  return Boolean(
+    ev &&
+    ev.is_git_repo === true &&
+    !ev.error &&
+    Array.isArray(ev.turn_changed_files) &&
+    ev.turn_changed_files.length === 0 &&
+    !ev.edited_ignored_files?.length &&
+    !ev.unexpected_changed_files?.length &&
+    !ev.removed_untracked_files?.length,
+  );
+}
+
+function isValidStreamTurnUsage(usage: TokenUsage | undefined): usage is TokenUsage {
+  if (!usage) return false;
+  const fields = [usage.input_tokens, usage.cached_input_tokens, usage.output_tokens];
+  for (const val of fields) {
+    if (val !== undefined && (!Number.isFinite(val) || val < 0)) return false;
+  }
+  const hasPositive = (usage.input_tokens ?? 0) > 0 || (usage.cached_input_tokens ?? 0) > 0 || (usage.output_tokens ?? 0) > 0;
+  if (!hasPositive) return false;
+  if (usage.input_tokens !== undefined && usage.cached_input_tokens !== undefined && usage.cached_input_tokens > usage.input_tokens) {
+    return false;
+  }
+  return true;
 }
 
 function resolveFallbackTarget(
@@ -453,7 +497,7 @@ function resolveFallbackTarget(
   defaultWorker: string,
   primaryWorker: string,
   primaryModel: string | undefined,
-): { worker: string; model?: string; reasoningEffort?: ReasoningEffort; profile?: string } | undefined {
+): { worker: string; model?: string; reasoningEffort?: ReasoningEffort; profile?: string; permissionMode?: PermissionMode } | undefined {
   const fb = roleRouting.fallback;
   if (input.worker || input.model || !fb || (!fb.worker && !fb.model)) return undefined;
   const fbWorker = fb.worker ?? defaultWorker ?? primaryWorker;
@@ -464,21 +508,29 @@ function resolveFallbackTarget(
     model: fbModel,
     reasoningEffort: input.reasoningEffort ?? fb.reasoning_effort,
     profile: fb.profile,
+    permissionMode: fb.permission_mode,
   };
 }
 
-function appendFallbackMetadata(
-  brief: JobBrief,
-  primaryWorker: string,
-  primaryModel: string | undefined,
-  fallbackWorker: string,
-  fallbackModel: string | undefined,
-): JobBrief {
-  const note = `Primary ${primaryWorker}${primaryModel ? "/" + primaryModel : ""} hit rate limit (429); auto-fell back to ${fallbackWorker}${fallbackModel ? "/" + fallbackModel : ""}.`;
+function formatFallbackNote(meta: Pick<JobMeta, "fallback_from" | "worker" | "model">): string | undefined {
+  const fb = meta.fallback_from;
+  if (!fb) return undefined;
+  return `Primary ${fb.worker}${fb.model ? "/" + fb.model : ""} hit rate limit (429); auto-fell back to ${meta.worker}${meta.model ? "/" + meta.model : ""}.`;
+}
+
+function withFallbackHint(
+  hint: string | undefined,
+  meta: Pick<JobMeta, "fallback_from" | "worker" | "model">,
+): string | undefined {
+  const note = formatFallbackNote(meta);
+  if (!note || hint?.includes(note)) return hint;
+  return [hint, note].filter(Boolean).join("\n");
+}
+
+function withBlockingCount(result: ReviewResult): ReviewResult {
   return {
-    ...brief,
-    warnings: mergeWarnings(brief.warnings, ["role_fallback_activated"]),
-    hint: [brief.hint, note].filter(Boolean).join("\n"),
+    ...result,
+    blocking_count: result.blocking_count ?? countBlockingFindings(result.findings),
   };
 }
 
@@ -494,7 +546,69 @@ function applyRoleProfileArgs(extraArgs: string[], profile: string | undefined):
   return hasProfile ? extraArgs : ["-p", profile, ...extraArgs];
 }
 
+function buildEffectiveRoles(
+  config: Pick<AppConfig, "rolesConfigFile">,
+  sessionRouting?: SessionRoutingState,
+): Record<WorkerRole, ResolvedRoleRouting> {
+  return {
+    review: resolveRoleRouting("review", "review", config, sessionRouting),
+    execute: resolveRoleRouting("send", "execute", config, sessionRouting),
+    fast: resolveRoleRouting("send", "fast", config, sessionRouting),
+  };
+}
+
+function mergeRoleSlot(existing: RoleModelSpec | undefined, input: SessionActionInput): RoleModelSpec {
+  const next: RoleModelSpec = existing
+    ? { ...existing, ...(existing.fallback ? { fallback: { ...existing.fallback } } : {}) }
+    : {};
+  if (input.worker !== undefined) {
+    const worker = input.worker.trim();
+    if (!worker) throw new Error("worker must not be empty");
+    next.worker = worker;
+  }
+  if (input.model !== undefined) {
+    const model = input.model.trim();
+    if (!model) throw new Error("model must not be empty");
+    next.model = model;
+  }
+  if (input.reasoningEffort !== undefined) next.reasoning_effort = input.reasoningEffort;
+  if (input.permissionMode !== undefined) next.permission_mode = input.permissionMode;
+  if (input.profile !== undefined) {
+    const profile = input.profile.trim();
+    if (!profile) throw new Error("profile must not be empty");
+    next.profile = profile;
+  }
+  const hasFallbackUpdate =
+    input.fallbackWorker !== undefined ||
+    input.fallbackModel !== undefined ||
+    input.fallbackReasoningEffort !== undefined ||
+    input.fallbackPermissionMode !== undefined;
+  if (input.clearFallback) {
+    delete next.fallback;
+  } else if (hasFallbackUpdate) {
+    const fb = { ...(existing?.fallback ?? {}) };
+    if (input.fallbackWorker !== undefined) {
+      const fw = input.fallbackWorker.trim();
+      if (!fw) throw new Error("fallback_worker must not be empty");
+      fb.worker = fw;
+    }
+    if (input.fallbackModel !== undefined) {
+      const fm = input.fallbackModel.trim();
+      if (!fm) throw new Error("fallback_model must not be empty");
+      fb.model = fm;
+    }
+    if (input.fallbackReasoningEffort !== undefined) fb.reasoning_effort = input.fallbackReasoningEffort;
+    if (input.fallbackPermissionMode !== undefined) fb.permission_mode = input.fallbackPermissionMode;
+    if (!fb.worker && !fb.model) {
+      throw new Error("Fallback configuration must specify at least fallback_worker or fallback_model");
+    }
+    next.fallback = fb;
+  }
+  return next;
+}
+
 function buildReviewPrompt(options: {
+  worker?: string;
   target: ReviewTarget;
   mode: ReviewMode;
   scopeHint?: string;
@@ -503,10 +617,12 @@ function buildReviewPrompt(options: {
   nonGoals?: string[];
   paths?: string[];
   reviewScope?: ReviewScope;
+  diffDigest?: string;
   structured?: boolean;
   isFollowup?: boolean;
 }): string {
   const {
+    worker,
     target,
     mode,
     scopeHint,
@@ -515,6 +631,7 @@ function buildReviewPrompt(options: {
     nonGoals,
     paths,
     reviewScope,
+    diffDigest,
     structured = true,
     isFollowup = false,
   } = options;
@@ -538,10 +655,20 @@ function buildReviewPrompt(options: {
   const nonGoalGuard = cleanNonGoals?.length
     ? `Out-of-scope / Non-goals (DO NOT critique, request features for, or ask to refactor):\n${cleanNonGoals.map((item) => `- ${item}`).join("\n")}`
     : "";
-  const readOnlyTip = "Avoid shell heredocs (<<) or temp files; inspect bounded slices via sed -n / rg in small outputs.";
+  const readOnlyTip = worker === "agy"
+    ? AGY_HEADLESS_REVIEW_CONSTRAINT
+    : "Avoid shell heredocs (<<) or temp files; inspect bounded slices via sed -n / rg in small outputs.";
 
   if (isFollowup) {
-    return [pathGuard, nonGoalGuard, focusLine, output].filter(Boolean).join("\n");
+    return [
+      readOnlyTip,
+      target === "plan" && scopeHint?.trim() ? `Review scope: ${scopeHint.trim()}.` : "",
+      target === "plan" && plan?.trim() ? `Revised plan to verify:\n${plan.trim()}` : "",
+      pathGuard,
+      nonGoalGuard,
+      focusLine,
+      output,
+    ].filter(Boolean).join("\n");
   }
 
   const { scope_files: files, ...refs } = reviewScope ?? {};
@@ -576,7 +703,10 @@ function buildReviewPrompt(options: {
     scopeHint?.trim() ||
     (reviewScope?.base_ref ? "branch changes from the resolved merge base through HEAD, plus current uncommitted changes"
       : "current uncommitted working tree changes and recent local diff");
-  const evidence = hasPinnedKeys ? `Resolved review scope (use these pinned commits):\n${JSON.stringify(pinned)}` : "";
+  const evidence = [
+    hasPinnedKeys ? `Resolved review scope (use these pinned commits):\n${JSON.stringify(pinned)}` : "",
+    diffDigest ? `Changed hunks map (read bounded slices around these line ranges directly):\n${diffDigest}` : "",
+  ].filter(Boolean).join("\n");
 
   if (mode === "standard") {
     return [
@@ -692,10 +822,10 @@ export class JobManager {
     const repoRoot = resolveGitRootSync(cwd);
     this.assertNotBusy(conversationId, repoRoot ?? cwd);
 
-    const roleRouting = resolveRoleRouting("send", input.role, this.config);
+    const roleRouting = resolveRoleRouting("send", input.role, this.config, this.guardStore.getEffectiveSessionRouting(conversationId));
     const workerName = input.worker ?? roleRouting.worker ?? this.config.defaultWorker;
     const driver = this.registry.get(workerName);
-    const permissionMode = input.permissionMode ?? this.config.defaultPermissionMode;
+    const permissionMode = input.permissionMode ?? roleRouting.permissionMode ?? this.config.defaultPermissionMode;
     const readOnly = permissionMode === "read-only";
     if (input.isolated && (!readOnly || !driver.capabilities?.readOnly)) {
       throw new Error("isolated send requires permission_mode=read-only and a read-only capable worker");
@@ -741,39 +871,74 @@ export class JobManager {
         : permissionMode === "workspace-write" && this.config.defaultWorkspaceNetwork ? true : undefined,
       extraArgs: effectiveExtraArgs,
 
-      waitSeconds: input.async === true ? 0 : input.waitSeconds,
+      waitSeconds: resolveEffectiveWaitSeconds(input, this.config.defaultWaitSeconds),
       timeoutSeconds: input.timeoutSeconds,
       idleTimeoutSeconds: input.idleTimeoutSeconds,
       readOnly,
       persistBinding: !input.isolated,
     };
-    const brief = await this.launchAndWait(baseLaunchParams);
-    if (!isRateLimitFailure(brief, readOnly)) return brief;
     const fallback = resolveFallbackTarget(input, roleRouting, this.config.defaultWorker, driver.name, effectiveModel);
-    if (!fallback) return brief;
-    const fbDriver = this.registry.get(fallback.worker);
-    if (readOnly && fbDriver.capabilities && !fbDriver.capabilities.readOnly) {
-      throw new Error(`Fallback worker "${fbDriver.name}" does not support read-only mode`);
+    const buildSendFallbackSpec = (fb: NonNullable<typeof fallback>, strict: boolean): FallbackLaunchSpec | undefined => {
+      let fbDriver: WorkerDriver;
+      try {
+        fbDriver = this.registry.get(fb.worker);
+      } catch (err) {
+        if (strict) throw err;
+        return undefined;
+      }
+      const fbPermissionMode = input.permissionMode ?? fb.permissionMode ?? permissionMode;
+      const fbReadOnly = fbPermissionMode === "read-only";
+      if (strict && input.isolated && (!fbReadOnly || !fbDriver.capabilities?.readOnly)) {
+        throw new Error("isolated send fallback requires read-only permission_mode and a read-only capable worker");
+      }
+      if (strict && fbReadOnly && fbDriver.capabilities && !fbDriver.capabilities.readOnly) {
+        throw new Error(`Fallback worker "${fbDriver.name}" does not support read-only mode`);
+      }
+      if (strict && images?.length && fbDriver.capabilities && !fbDriver.capabilities.images) {
+        throw new Error(`Fallback worker "${fbDriver.name}" does not support image attachments`);
+      }
+      const fbBaseExtraArgs = applyRoleProfileArgs(input.extraArgs ?? this.config.extraArgs, fb.profile);
+      const fbExtraArgs = fbReadOnly && fbDriver.sanitizeReadOnlyArgs
+        ? (input.extraArgs ? fbBaseExtraArgs : fbDriver.sanitizeReadOnlyArgs(fbBaseExtraArgs))
+        : fbBaseExtraArgs;
+      const fbNetworkAccess = input.networkAccess !== undefined
+        ? input.networkAccess
+        : fbPermissionMode === "workspace-write" && this.config.defaultWorkspaceNetwork ? true : undefined;
+      const fbModel = fb.model ?? (hasModelArg(fbExtraArgs) ? undefined : this.config.defaultModel);
+      return {
+        worker: fbDriver.name,
+        model: fbModel,
+        reasoningEffort: fb.reasoningEffort,
+        permissionMode: fbPermissionMode,
+        readOnly: fbReadOnly,
+        networkAccess: fbNetworkAccess,
+        images,
+        extraArgs: fbExtraArgs,
+        useExistingBinding: baseLaunchParams.useExistingBinding,
+        forceFreshSession: fbDriver.name === driver.name ? !baseLaunchParams.useExistingBinding : undefined,
+      };
+    };
+
+    if (fallback && this.guardStore.getRateLimitCooldown(conversationId, driver.name, effectiveModel)) {
+      const fbSpec = buildSendFallbackSpec(fallback, true)!;
+      return this.launchAndWait({
+        ...baseLaunchParams,
+        worker: fbSpec.worker,
+        model: fbSpec.model,
+        reasoningEffort: fbSpec.reasoningEffort,
+        permissionMode: fbSpec.permissionMode,
+        readOnly: fbSpec.readOnly,
+        networkAccess: fbSpec.networkAccess,
+        extraArgs: fbSpec.extraArgs,
+        useExistingBinding: fbSpec.useExistingBinding,
+        fallbackFrom: { worker: driver.name, ...(effectiveModel ? { model: effectiveModel } : {}) },
+      });
     }
-    if (images?.length && fbDriver.capabilities && !fbDriver.capabilities.images) {
-      throw new Error(`Fallback worker "${fbDriver.name}" does not support image attachments`);
-    }
-    const fbBaseExtraArgs = applyRoleProfileArgs(input.extraArgs ?? this.config.extraArgs, fallback.profile);
-    const fbExtraArgs = readOnly && fbDriver.sanitizeReadOnlyArgs
-      ? (input.extraArgs ? fbBaseExtraArgs : fbDriver.sanitizeReadOnlyArgs(fbBaseExtraArgs))
-      : fbBaseExtraArgs;
-    const fbModel = fallback.model ?? (hasModelArg(fbExtraArgs) ? undefined : this.config.defaultModel);
-    const sameFirstTurnFresh =
-      fbDriver.name === driver.name && brief.turn_number === 1 && !brief.resumed_session;
-    const fbBrief = await this.launchAndWait({
+    const fallbackSpec = fallback ? buildSendFallbackSpec(fallback, false) : undefined;
+    return this.launchAndWait({
       ...baseLaunchParams,
-      worker: fbDriver.name,
-      model: fbModel,
-      reasoningEffort: fallback.reasoningEffort,
-      extraArgs: fbExtraArgs,
-      useExistingBinding: sameFirstTurnFresh ? false : baseLaunchParams.useExistingBinding,
+      fallbackSpec,
     });
-    return appendFallbackMetadata(fbBrief, driver.name, effectiveModel, fbDriver.name, fbModel);
   }
 
   async review(input: ReviewInput): Promise<JobBrief> {
@@ -782,7 +947,7 @@ export class JobManager {
     const repoRoot = resolveGitRootSync(cwd);
     this.assertNotBusy(conversationId, repoRoot ?? cwd);
 
-    const roleRouting = resolveRoleRouting("review", input.role, this.config);
+    const roleRouting = resolveRoleRouting("review", input.role, this.config, this.guardStore.getEffectiveSessionRouting(conversationId));
     const driver = this.registry.get(input.worker ?? roleRouting.worker ?? this.config.defaultWorker);
     if (driver.capabilities && !driver.capabilities.readOnly) {
       throw new Error(`Worker "${driver.name}" does not support read-only mode`);
@@ -797,6 +962,9 @@ export class JobManager {
     const reviewTarget: ReviewTarget = input.target ?? "code";
     let prompt = "";
     if (input.previousReviewJob !== undefined) {
+      if (reviewTarget === "plan" && !input.plan?.trim() && !input.paths?.some((p) => p.trim()) && !input.scopeHint?.trim()) {
+        throw new Error('Plan review follow-up with previous_review_job requires revised "plan" text (or "paths"/"scope_hint")');
+      }
       const id = input.previousReviewJob;
       if (!/^[a-zA-Z0-9_-]+$/.test(id)) throw new Error("Invalid previous_review_job");
       const previous = this.store.getMeta(id);
@@ -840,40 +1008,66 @@ export class JobManager {
       permissionMode: "read-only" as const,
       extraArgs: effectiveExtraArgs,
 
-      waitSeconds: input.async === true ? 0 : input.waitSeconds,
+      waitSeconds: resolveEffectiveWaitSeconds(input, this.config.defaultWaitSeconds),
       timeoutSeconds: input.timeoutSeconds,
       idleTimeoutSeconds: input.idleTimeoutSeconds,
       readOnly: true,
       persistBinding: false,
     };
-    const brief = await this.launchAndWait(baseLaunchParams);
-    if (!isRateLimitFailure(brief, true)) return brief;
     const fallback = resolveFallbackTarget(input, roleRouting, this.config.defaultWorker, driver.name, effectiveModel);
-    if (!fallback) return brief;
-    const fbDriver = this.registry.get(fallback.worker);
-    if (fbDriver.capabilities && !fbDriver.capabilities.readOnly) {
-      throw new Error(`Fallback worker "${fbDriver.name}" does not support read-only mode`);
+    const buildReviewFallbackSpec = (fb: NonNullable<typeof fallback>, strict: boolean): FallbackLaunchSpec | undefined => {
+      let fbDriver: WorkerDriver;
+      try {
+        fbDriver = this.registry.get(fb.worker);
+      } catch (err) {
+        if (strict) throw err;
+        return undefined;
+      }
+      if (strict && fbDriver.capabilities && !fbDriver.capabilities.readOnly) {
+        throw new Error(`Fallback worker "${fbDriver.name}" does not support read-only mode`);
+      }
+      if (strict && images?.length && fbDriver.capabilities && !fbDriver.capabilities.images) {
+        throw new Error(`Fallback worker "${fbDriver.name}" does not support image attachments`);
+      }
+      const fbRawExtraArgs = applyRoleProfileArgs(input.extraArgs ?? this.config.extraArgs, fb.profile);
+      const fbExtraArgs = input.extraArgs
+        ? fbRawExtraArgs
+        : (fbDriver.sanitizeReadOnlyArgs ? fbDriver.sanitizeReadOnlyArgs(fbRawExtraArgs) : fbRawExtraArgs);
+      const fbModel = fb.model ?? (hasModelArg(fbExtraArgs) ? undefined : this.config.defaultModel);
+      const sameWorker = fbDriver.name === driver.name;
+      return {
+        worker: fbDriver.name,
+        model: fbModel,
+        reasoningEffort: fb.reasoningEffort,
+        permissionMode: "read-only",
+        readOnly: true,
+        images,
+        extraArgs: fbExtraArgs,
+        useExistingBinding: sameWorker ? false : baseLaunchParams.useExistingBinding,
+        forceFreshSession: sameWorker ? true : undefined,
+      };
+    };
+
+    if (fallback && this.guardStore.getRateLimitCooldown(conversationId, driver.name, effectiveModel)) {
+      const fbSpec = buildReviewFallbackSpec(fallback, true)!;
+      const sameWorker = fbSpec.worker === driver.name;
+      return this.launchAndWait({
+        ...baseLaunchParams,
+        worker: fbSpec.worker,
+        model: fbSpec.model,
+        reasoningEffort: fbSpec.reasoningEffort,
+        extraArgs: fbSpec.extraArgs,
+        useExistingBinding: fbSpec.useExistingBinding,
+        seedPairingIfUnbound: sameWorker ? false : baseLaunchParams.seedPairingIfUnbound,
+        reviewSessionMode: sameWorker ? "fresh" : baseLaunchParams.reviewSessionMode,
+        fallbackFrom: { worker: driver.name, ...(effectiveModel ? { model: effectiveModel } : {}) },
+      });
     }
-    if (images?.length && fbDriver.capabilities && !fbDriver.capabilities.images) {
-      throw new Error(`Fallback worker "${fbDriver.name}" does not support image attachments`);
-    }
-    const fbRawExtraArgs = applyRoleProfileArgs(input.extraArgs ?? this.config.extraArgs, fallback.profile);
-    const fbExtraArgs = input.extraArgs
-      ? fbRawExtraArgs
-      : (fbDriver.sanitizeReadOnlyArgs ? fbDriver.sanitizeReadOnlyArgs(fbRawExtraArgs) : fbRawExtraArgs);
-    const fbModel = fallback.model ?? (hasModelArg(fbExtraArgs) ? undefined : this.config.defaultModel);
-    const sameWorker = fbDriver.name === driver.name;
-    const fbBrief = await this.launchAndWait({
+    const fallbackSpec = fallback ? buildReviewFallbackSpec(fallback, false) : undefined;
+    return this.launchAndWait({
       ...baseLaunchParams,
-      worker: fbDriver.name,
-      model: fbModel,
-      reasoningEffort: fallback.reasoningEffort,
-      extraArgs: fbExtraArgs,
-      useExistingBinding: sameWorker ? false : baseLaunchParams.useExistingBinding,
-      seedPairingIfUnbound: sameWorker ? false : baseLaunchParams.seedPairingIfUnbound,
-      reviewSessionMode: sameWorker ? "fresh" : baseLaunchParams.reviewSessionMode,
+      fallbackSpec,
     });
-    return appendFallbackMetadata(fbBrief, driver.name, effectiveModel, fbDriver.name, fbModel);
   }
 
   session(input: SessionActionInput): Record<string, unknown> {
@@ -897,6 +1091,137 @@ export class JobManager {
     if (input.action === "list") {
       const binding = this.bindingStore.get(conversationId!);
       return { bindings: binding ? [formatBindingView(binding)] : [] };
+    }
+
+    if (input.action === "route") {
+      const scope = input.scope ?? "session";
+      if (scope !== "session" && scope !== "global") {
+        throw new Error(`Invalid route scope "${String(scope)}". Expected "session" or "global".`);
+      }
+      const hasFallbackUpdate =
+        input.fallbackWorker !== undefined ||
+        input.fallbackModel !== undefined ||
+        input.fallbackReasoningEffort !== undefined ||
+        input.fallbackPermissionMode !== undefined;
+      if (input.clearFallback && hasFallbackUpdate) {
+        throw new Error("Cannot combine clear_fallback with fallback_* options.");
+      }
+      const hasSlotOverride =
+        input.worker !== undefined ||
+        input.model !== undefined ||
+        input.reasoningEffort !== undefined ||
+        input.permissionMode !== undefined ||
+        input.profile !== undefined ||
+        hasFallbackUpdate ||
+        input.clearFallback === true;
+      if (hasSlotOverride && !input.targetRole) {
+        throw new Error("target_role is required when specifying role override fields.");
+      }
+
+      const configFile = this.config.rolesConfigFile ?? path.join(path.dirname(this.config.bindingsFile), "config.json");
+      if (scope === "global") {
+        if (input.clear === true) {
+          throw new Error("Use preset or `ccx config unset <role>` to reset global roles.");
+        }
+        if (!input.preset && !input.targetRole) {
+          throw new Error("Specify preset or target_role for action='route' with scope='global'.");
+        }
+        let loaded = loadRolesConfig(configFile);
+        let resolvedGlobalPreset: ReturnType<typeof resolvePresetSpec>;
+        if (input.preset) {
+          resolvedGlobalPreset = resolvePresetSpec(input.preset, loaded.presets);
+          if (!resolvedGlobalPreset) {
+            const available = Object.entries(loaded.presets)
+              .map(([name, spec]) => (spec.description ? `${name} (${spec.description})` : name))
+              .join(", ");
+            throw new Error(`Unknown preset "${input.preset}". Available presets: ${available}`);
+          }
+        }
+        let nextGlobalSpec: RoleModelSpec | undefined;
+        if (input.targetRole) {
+          const baseSpec = resolvedGlobalPreset
+            ? resolvedGlobalPreset.spec.roles[input.targetRole]
+            : loaded.roles[input.targetRole];
+          nextGlobalSpec = mergeRoleSlot(baseSpec, input);
+        }
+        if (resolvedGlobalPreset) {
+          loaded = useRolePreset(configFile, resolvedGlobalPreset.name);
+        }
+        if (input.targetRole && nextGlobalSpec) {
+          loaded = saveRoleConfig(configFile, input.targetRole, nextGlobalSpec);
+        }
+        return {
+          scope: "global",
+          config_file: loaded.path,
+          active_preset: loaded.activePreset ?? null,
+          roles: loaded.roles,
+          effective_roles: buildEffectiveRoles(this.config),
+        };
+      }
+
+      if (!conversationId) {
+        throw new Error("conversation_id (or cwd) is required for worker_session action 'route' with scope='session'.");
+      }
+      if (input.clear === true) {
+        this.guardStore.setSessionRouting(conversationId, () => undefined);
+        const effectiveRouting = this.guardStore.getEffectiveSessionRouting(conversationId);
+        return {
+          scope: "session",
+          conversation_id: conversationId,
+          cleared: true,
+          session_routing: effectiveRouting ?? null,
+          effective_roles: buildEffectiveRoles(this.config, effectiveRouting),
+        };
+      }
+      if (!input.preset && !input.targetRole) {
+        throw new Error("Specify preset, target_role, or clear=true for action='route' with scope='session'.");
+      }
+      const loadedGlobal = loadRolesConfig(configFile);
+      let resolvedPreset: ReturnType<typeof resolvePresetSpec>;
+      if (input.preset) {
+        resolvedPreset = resolvePresetSpec(input.preset, loadedGlobal.presets);
+        if (!resolvedPreset) {
+          const available = Object.entries(loadedGlobal.presets)
+            .map(([name, spec]) => (spec.description ? `${name} (${spec.description})` : name))
+            .join(", ");
+          throw new Error(`Unknown preset "${input.preset}". Available presets: ${available}`);
+        }
+      }
+      const inheritedRouting = this.guardStore.getEffectiveSessionRouting(conversationId);
+      const inheritedPresetRoles = inheritedRouting?.preset
+        ? resolvePresetSpec(inheritedRouting.preset, loadedGlobal.presets)?.spec.roles
+        : undefined;
+      const now = new Date().toISOString();
+      this.guardStore.setSessionRouting(conversationId, (prev) => {
+        const base: SessionRoutingState = resolvedPreset
+          ? { preset: resolvedPreset.name, updated_at: now }
+          : { ...(prev ? { ...prev, ...(prev.roles ? { roles: { ...prev.roles } } : {}) } : {}), updated_at: now };
+        if (input.targetRole) {
+          const presetRoles = resolvedPreset
+            ? resolvedPreset.spec.roles
+            : base.preset
+              ? resolvePresetSpec(base.preset, loadedGlobal.presets)?.spec.roles
+              : undefined;
+          const existingEffective = resolvedPreset
+            ? resolvedPreset.spec.roles[input.targetRole] ?? loadedGlobal.roles[input.targetRole]
+            : base.roles?.[input.targetRole] ??
+              presetRoles?.[input.targetRole] ??
+              inheritedRouting?.roles?.[input.targetRole] ??
+              inheritedPresetRoles?.[input.targetRole] ??
+              loadedGlobal.roles[input.targetRole];
+          const nextRoles = { ...(base.roles ?? {}) };
+          nextRoles[input.targetRole] = mergeRoleSlot(existingEffective, input);
+          base.roles = nextRoles;
+        }
+        return base;
+      });
+      const effectiveRouting = this.guardStore.getEffectiveSessionRouting(conversationId);
+      return {
+        scope: "session",
+        conversation_id: conversationId,
+        session_routing: effectiveRouting ?? null,
+        effective_roles: buildEffectiveRoles(this.config, effectiveRouting),
+      };
     }
 
     if (!conversationId) {
@@ -931,11 +1256,17 @@ export class JobManager {
       const binding = this.bindingStore.get(conversationId);
       const activeJobId = this.activeByConversation.get(conversationId);
       const all = this.store.queryRuns({ conversationId, limit: Infinity });
+      const configFile = this.config.rolesConfigFile ?? path.join(path.dirname(this.config.bindingsFile), "config.json");
+      const loaded = loadRolesConfig(configFile);
+      const sessionRouting = this.guardStore.getEffectiveSessionRouting(conversationId);
       return {
         conversation_id: conversationId,
         bound: Boolean(binding),
         binding: binding ? formatBindingView(binding) : null,
         guard_state: this.guardStore.get(conversationId) ?? null,
+        session_routing: sessionRouting ?? null,
+        active_preset: loaded.activePreset ?? null,
+        effective_roles: buildEffectiveRoles(this.config, sessionRouting),
         usage_totals: aggregateConversationUsage(all),
         recent_trend: computeRecentTrend(all),
         active_job_id: activeJobId ?? null,
@@ -1360,6 +1691,7 @@ export class JobManager {
         } finally { fs.closeSync(fd); }
       } catch (err) { if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err; }
       const seen = new Set<string>();
+      const pendingAgyFailedByStep = new Map<string, number>();
       for (let end = log.length; end > firstLine;) {
         const newline = log.lastIndexOf(10, end - 1);
         const line = log.toString("utf8", Math.max(firstLine, newline + 1), end);
@@ -1367,23 +1699,67 @@ export class JobManager {
         let obj;
         try { obj = JSON.parse(line); } catch { continue; }
         const item = obj?.item;
-        if (!item || !Number.isFinite(item.exit_code) || item.exit_code === 0) continue;
-        const command = typeof item.command === "string" ? item.command :
-          Array.isArray(item.cmd) ? item.cmd.map((arg: unknown) => typeof arg === "string" ? arg : JSON.stringify(arg)).join(" ") : undefined;
-        if (command === undefined) continue;
-        if (typeof item.id === "string") {
-          if (seen.has(item.id)) continue;
-          seen.add(item.id);
+        if (item && Number.isFinite(item.exit_code) && item.exit_code !== 0) {
+          const command = typeof item.command === "string" ? item.command :
+            Array.isArray(item.cmd) ? item.cmd.map((arg: unknown) => typeof arg === "string" ? arg : JSON.stringify(arg)).join(" ") : undefined;
+          if (command === undefined) continue;
+          if (typeof item.id === "string") {
+            if (seen.has(item.id)) continue;
+            seen.add(item.id);
+          }
+          if (commands.length === 20) {
+            truncated = true;
+            break;
+          }
+          const output = item.aggregated_output ?? item.output ?? "";
+          const text = typeof output === "string" ? output : JSON.stringify(output);
+          const outputTail = safeSliceTail(text, 4000);
+          if (outputTail.length < text.length) truncated = true;
+          commands.push({ command, exit_code: item.exit_code, output_tail: outputTail });
+          continue;
         }
-        if (commands.length === 20) {
-          truncated = true;
-          break;
+        if (obj?.event === "step_update") {
+          const su = obj.step_update;
+          if (su?.step_type === "tool" && su?.tool_name === "run_command") {
+            const rawCmd = typeof su?.tool_info?.parameters?.CommandLine === "string"
+              ? su.tool_info.parameters.CommandLine
+              : (typeof su?.command === "string" ? su.command : undefined);
+            const stepId = Number.isFinite(su.step_index) ? `agy-step:${su.step_index}` : undefined;
+            if (su?.state === "DONE" || su?.state === "ERROR") {
+              const rawOut = typeof su?.tool_info?.output === "string"
+                ? su.tool_info.output
+                : (typeof su?.tool_info?.error?.message === "string" ? su.tool_info.error.message : "");
+              const exitMatch = /(?:^|\n)Command exited with code (-?\d+)\b/.exec(rawOut);
+              const exitCode = Number.isFinite(su?.tool_info?.exit_code)
+                ? su.tool_info.exit_code
+                : Number.isFinite(su?.exit_code)
+                  ? su.exit_code
+                  : exitMatch ? Number(exitMatch[1]) : (su?.state === "ERROR" ? 1 : 0);
+              if (exitCode === 0) continue;
+              if (stepId) {
+                if (seen.has(stepId)) continue;
+                seen.add(stepId);
+              }
+              if (commands.length === 20) {
+                truncated = true;
+                break;
+              }
+              const outputTail = safeSliceTail(rawOut, 4000);
+              if (outputTail.length < rawOut.length) truncated = true;
+              const entryIndex = commands.push({ command: rawCmd ?? "", exit_code: exitCode, output_tail: outputTail }) - 1;
+              if (stepId && (!rawCmd || rawCmd.endsWith("…"))) {
+                pendingAgyFailedByStep.set(stepId, entryIndex);
+              }
+            } else if (su?.state === "ACTIVE" && stepId && rawCmd && !rawCmd.endsWith("…") && pendingAgyFailedByStep.has(stepId)) {
+              const entryIndex = pendingAgyFailedByStep.get(stepId)!;
+              commands[entryIndex].command = rawCmd;
+              pendingAgyFailedByStep.delete(stepId);
+            }
+          }
         }
-        const output = item.aggregated_output ?? item.output ?? "";
-        const text = typeof output === "string" ? output : JSON.stringify(output);
-        const outputTail = safeSliceTail(text, 4000);
-        if (outputTail.length < text.length) truncated = true;
-        commands.push({ command, exit_code: item.exit_code, output_tail: outputTail });
+      }
+      for (let i = commands.length - 1; i >= 0; i--) {
+        if (!commands[i].command) commands.splice(i, 1);
       }
       commands.reverse();
       const maxChars = Math.max(2, options.maxChars ?? DEFAULT_INSPECT_MAX_CHARS);
@@ -1613,7 +1989,7 @@ export class JobManager {
     meta.error = "Supervisor disconnected and worker is no longer alive; exit status is unavailable";
     meta.current_activity = "interrupted";
     this.ensureIncompleteReviewResult(meta, "Review job interrupted before completion (orphan recovery).");
-    const recovered = this.recoverLogDiagnostics(jobId, true, true, true);
+    const recovered = this.recoverLogDiagnostics(jobId, true, true, true, Boolean(meta.fallback_from));
     const saved = this.readExistingLastMessage(jobId);
     if (!saved && recovered.lastMessage) {
       try { this.store.writeLastMessage(jobId, recovered.lastMessage); } catch {}
@@ -1660,6 +2036,7 @@ export class JobManager {
         verdict: "INCOMPLETE",
         summary: reason,
         findings: [],
+        blocking_count: 0,
         parse_error: "Review job did not complete",
       };
     }
@@ -1998,6 +2375,7 @@ export class JobManager {
     const previousError = active.pendingTerminalError;
     active.pendingTerminalStatus = status;
     active.pendingTerminalError = error;
+    if (active.finalizing) return;
     const captured = this.captureActiveGroupMembers(active);
     this.captureActiveDescendants(active);
     const pgid = active.meta.pgid ?? active.meta.pid;
@@ -2069,7 +2447,7 @@ export class JobManager {
     return Math.min(this.config.maxWaitSeconds, Math.max(0, seconds));
   }
 
-  private recordUsage(active: ActiveJob, usage: TokenUsage): void {
+  private recordUsage(active: ActiveJob, usage: TokenUsage, streamTurnUsage?: TokenUsage): void {
     active.meta.usage = usage;
     delete active.meta.turn_usage;
     delete active.meta.turn_usage_unavailable_reason;
@@ -2087,8 +2465,13 @@ export class JobManager {
     const baseline = active.sessionUsageBaseline;
     if (baseline) {
       const delta = computeValidDelta(usage, baseline);
-      if (delta) active.meta.turn_usage = delta;
-      else active.meta.turn_usage_unavailable_reason = "usage_baseline_mismatch";
+      if (delta) {
+        active.meta.turn_usage = delta;
+      } else if (isValidStreamTurnUsage(streamTurnUsage)) {
+        active.meta.turn_usage = streamTurnUsage;
+      } else {
+        active.meta.turn_usage_unavailable_reason = "usage_baseline_mismatch";
+      }
     } else {
       active.meta.turn_usage_unavailable_reason = active.usageUnavailableReason ?? "no_usage_baseline";
       const delta = active.lastRecordedSessionUsage && computeValidDelta(usage, active.lastRecordedSessionUsage);
@@ -2108,7 +2491,7 @@ export class JobManager {
     }
     const now = new Date().toISOString();
     const prev = this.bindingStore.get(active.meta.conversation_id);
-    const defaultExecuteWorker = resolveRoleRouting("send", "execute", this.config).worker ?? this.config.defaultWorker;
+    const defaultExecuteWorker = resolveRoleRouting("send", "execute", this.config, this.guardStore.getEffectiveSessionRouting(active.meta.conversation_id)).worker ?? this.config.defaultWorker;
     const seedSeparateReviewer = !prev && active.meta.kind === "review" && active.meta.worker !== defaultExecuteWorker;
     const binding: SessionBinding = {
       conversation_id: active.meta.conversation_id,
@@ -2175,6 +2558,8 @@ export class JobManager {
     idleTimeoutSeconds?: number;
     readOnly: boolean;
     persistBinding: boolean;
+    fallbackFrom?: JobMeta["fallback_from"];
+    fallbackSpec?: FallbackLaunchSpec;
   }): Promise<JobBrief> {
     const driver = this.registry.get(params.worker);
 
@@ -2276,6 +2661,15 @@ export class JobManager {
     const now = new Date().toISOString();
     const timeoutSec = params.timeoutSeconds ?? this.config.defaultTimeoutSeconds;
     const idleTimeoutSec = params.idleTimeoutSeconds ?? this.config.defaultIdleTimeoutSeconds;
+    const initialWarnings = mergeWarnings(
+      params.kind === "send" &&
+        !params.readOnly &&
+        params.allowedPaths !== undefined &&
+        params.allowedPaths.filter((p) => !isExemptSourcePath(p)).length > 8
+        ? ["oversized_wave_scope"]
+        : undefined,
+      params.fallbackFrom ? ["role_fallback_activated"] : undefined,
+    );
     const meta: JobMeta = {
       job_id: jobId,
       worker: driver.name,
@@ -2291,13 +2685,9 @@ export class JobManager {
       status: "running",
       permission_mode: params.permissionMode,
       reasoning_effort: supportsEffort ? params.reasoningEffort : undefined,
+      ...(params.fallbackFrom ? { fallback_from: params.fallbackFrom } : {}),
       allowed_paths: params.allowedPaths ? [...params.allowedPaths] : undefined,
-      ...(params.kind === "send" &&
-          !params.readOnly &&
-          params.allowedPaths !== undefined &&
-          params.allowedPaths.filter((p) => !isExemptSourcePath(p)).length > 8
-        ? { warnings: ["oversized_wave_scope"] }
-        : {}),
+      ...(initialWarnings ? { warnings: initialWarnings } : {}),
       binding_origin: params.bindingOrigin,
       owner_pid: process.pid,
       owner_identity: readSelfProcessIdentity(),
@@ -2377,6 +2767,7 @@ export class JobManager {
       verifyCommands,
       existingCreatedAt: resume ? existingBinding?.created_at : undefined,
       structuredReview: params.reviewInput?.structured !== false,
+      fallbackSpec: params.fallbackSpec,
     });
     this.activeJobs.set(jobId, active);
     this.writeActiveRunning(active);
@@ -2509,7 +2900,12 @@ export class JobManager {
         }
         meta.review_scope = scope;
       }
+      const isFollowup = Boolean(params.prompt);
+      const diffDigest = reviewTarget === "code" && !isFollowup
+        ? await collectReviewDiffDigest(params.cwd, meta.review_scope)
+        : undefined;
       const reviewSection = buildReviewPrompt({
+        worker: args.driver.name,
         target: reviewTarget,
         mode: params.reviewInput.mode ?? "pragmatic",
         scopeHint: params.reviewInput.scopeHint,
@@ -2518,8 +2914,9 @@ export class JobManager {
         nonGoals: params.reviewInput.nonGoals,
         paths: cleanPaths,
         reviewScope: meta.review_scope,
+        diffDigest,
         structured: params.reviewInput.structured !== false,
-        isFollowup: Boolean(params.prompt),
+        isFollowup,
       });
       prompt = params.prompt ? `${params.prompt}\n\n${reviewSection}` : reviewSection;
     }
@@ -2585,7 +2982,7 @@ export class JobManager {
           turn_high_water: Math.max(binding.turn_high_water ?? 0, active.meta.turn_number),
           last_session_turn_job_id: job_id,
           ...(active.persistBinding ? {
-            turn_count: binding.turn_count + 1,
+            turn_count: binding.last_session_turn_job_id === job_id ? binding.turn_count : binding.turn_count + 1,
             latest_job_id: job_id,
           } : {}),
         }
@@ -2604,6 +3001,7 @@ export class JobManager {
     existingCreatedAt?: string;
     structuredReview: boolean;
     before?: WorkspaceSnapshot;
+    fallbackSpec?: FallbackLaunchSpec;
   }): ActiveJob {
     const parser = new JsonlStreamParser();
     let resolveCompletion!: (brief: JobBrief) => void;
@@ -2657,6 +3055,7 @@ export class JobManager {
       progressListeners: new Set(),
       lastProgressAt: -Infinity,
       stderrBuffer: "",
+      fallbackSpec: args.fallbackSpec,
     };
   }
 
@@ -2840,6 +3239,7 @@ export class JobManager {
       extraArgs: string[];
       waitSeconds?: number;
       persistBinding: boolean;
+      fallbackSpec?: FallbackLaunchSpec;
     };
   }): Promise<JobBrief> {
     const { jobId, meta, driver, workspace, locks, existingBinding, resume, isFirstSend, persistBinding, sessionId, timeoutSec, idleTimeoutSec, params } = args;
@@ -2972,6 +3372,7 @@ export class JobManager {
         verifyCommands: args.verifyCommands,
         before: prepared.before,
         locks: locks.map((lock) => ({ file: path.resolve(lock.file), token: lock.token })),
+        ...(params.fallbackSpec ? { fallbackSpec: params.fallbackSpec } : {}),
       };
       if (!resume && params.kind === "review" && meta.conversation_id) {
         this.bindingStore.update(meta.conversation_id, (binding) => ({
@@ -3043,6 +3444,7 @@ export class JobManager {
         existingCreatedAt: spec.existingCreatedAt,
         structuredReview: spec.structuredReview,
         before: spec.before,
+        fallbackSpec: spec.fallbackSpec,
       });
       this.activeJobs.set(spec.jobId, active);
       this.activeByCwd.set(spec.workspaceRoot, spec.jobId);
@@ -3211,9 +3613,9 @@ export class JobManager {
     active: ActiveJob,
     exitResult: DriverExitResult,
   ): Promise<void> {
-    if (active.settled) return;
+    if (active.settled || active.finalizing) return;
     this.recordStderr(active, "\n");
-    active.settled = true;
+    active.finalizing = true;
     clearTimeout(active.timeoutTimer);
     clearTimeout(active.idleTimer);
     clearInterval(active.descendantTimer);
@@ -3223,6 +3625,7 @@ export class JobManager {
     let brief: JobBrief | undefined;
     let latestJobUpdated = false;
     let bridgeTerminalWritten = false;
+    let handedOffToFallback = false;
     const durationMs = Date.now() - active.startedAtMs;
     let status: JobStatus = active.pendingTerminalStatus ?? active.meta.status;
     active.meta.error = active.pendingTerminalError ?? active.meta.error;
@@ -3272,11 +3675,6 @@ export class JobManager {
       }
       if (groupOrMembersAlive()) {
         retainLocks = true;
-        active.meta.warnings = mergeWarnings(active.meta.warnings, ["live_descendants_retained_lock"]);
-        if (status === "cancelled" || status === "timed_out") {
-          const lockNotice = "Worker process group still has live descendants after cancellation; workspace lock retained.";
-          active.meta.error = [active.meta.error, lockNotice].filter(Boolean).join("; ");
-        }
         const live = new Map<number, WorkerProcessRef>();
         for (const member of active.knownGroupMembers ?? []) {
           if (isProcessAlive(member.pid, member.identity)) live.set(member.pid, member);
@@ -3285,8 +3683,6 @@ export class JobManager {
           live.set(pgid, { pid: pgid, identity: active.meta.pid_identity ?? readProcessIdentity(pgid) });
         }
         survivors = [...live.values()];
-        for (const lock of active.locks) pendingLockPersistence.add(lock);
-        this.persistRetainedWorkers(pendingLockPersistence, survivors);
       }
       active.parser.flush();
       const snap = active.parser.getSnapshot();
@@ -3295,7 +3691,7 @@ export class JobManager {
         active.meta.session_id = snap.sessionId;
       }
       if (snap.usage) {
-        this.recordUsage(active, snap.usage);
+        this.recordUsage(active, snap.usage, snap.turnUsage);
       }
 
       const finishedAt = new Date().toISOString();
@@ -3334,11 +3730,11 @@ export class JobManager {
 
       const artifactErrors: string[] = [];
       if (active.meta.kind === "review" && active.structuredReview) {
-        active.meta.review_result = snap.latestAgentMessageTruncated
+        active.meta.review_result = withBlockingCount(snap.latestAgentMessageTruncated
           ? { verdict: "INCOMPLETE", findings: [], parse_error: "Latest assistant review message was truncated" }
-          : parseReviewResult(fullMessage);
-        if (status !== "completed") active.meta.review_result = { ...active.meta.review_result,
-          verdict: "INCOMPLETE", parse_error: active.meta.review_result.parse_error ?? `Worker turn ${status}` };
+          : parseReviewResult(fullMessage));
+        if (status !== "completed") active.meta.review_result = withBlockingCount({ ...active.meta.review_result,
+          verdict: "INCOMPLETE", parse_error: active.meta.review_result.parse_error ?? `Worker turn ${status}` });
       }
       if (snap.reasoningTruncated) active.meta.reasoning_truncated = true;
       if (snap.reasoningBlocks.length) {
@@ -3362,8 +3758,10 @@ export class JobManager {
 
       let gitEvidence;
       let outsideRepo: string[] = [];
+      let afterForBinding: WorkspaceSnapshot | undefined;
       try {
         const after = await collectWorkspaceSnapshot(active.meta.cwd, { lightweight: active.before?.lightweight });
+        afterForBinding = after;
         gitEvidence = await collectGitEvidence(active.meta.cwd, after);
         gitEvidence.repo_dirty_count = gitEvidence.changed_files?.length ?? 0;
         const turnChangeErrors: string[] = [];
@@ -3414,10 +3812,6 @@ export class JobManager {
         }
         const snapshotErrors = [active.before?.error, ...turnChangeErrors].filter(Boolean);
         if (snapshotErrors.length) gitEvidence.error = [gitEvidence.error, ...snapshotErrors].filter(Boolean).join("; ");
-        if (active.persistBinding && active.meta.session_id) {
-          try { this.persistBindingRecord(active, after.error ? undefined : fingerprintSnapshot(after)); }
-          catch (err) { artifactErrors.push(`persistBinding failed: ${err instanceof Error ? err.message : String(err)}`); }
-        }
         const diffStat = gitEvidence.diff_stat ?? "";
         if (diffStat.length > MAX_BRIEF_DIFF_STAT_CHARS) {
           const notice = "...(truncated; inspect diff for full details)";
@@ -3435,6 +3829,75 @@ export class JobManager {
           diff_stat: "",
           error: err instanceof Error ? err.message : String(err),
         };
+      }
+
+      const canAutoFallback =
+        status === "failed" &&
+        !this.closing &&
+        !active.pendingTerminalStatus &&
+        !retainLocks &&
+        active.fallbackSpec !== undefined &&
+        !active.meta.fallback_from;
+      const requireStrictZeroChange = !active.meta.read_only || Boolean(active.fallbackSpec && !active.fallbackSpec.readOnly);
+      if (canAutoFallback && isZeroChangeEvidence(gitEvidence, !requireStrictZeroChange, outsideRepo.length)) {
+        const combined = [active.meta.error, ...(errors ?? []), fullMessage].filter(Boolean).join("\n");
+        if (RATE_LIMIT_ERROR_RE.test(combined)) {
+          handedOffToFallback = await this.tryHandOffToFallback(active);
+          if (handedOffToFallback) return;
+        }
+      }
+
+      if (active.pendingTerminalStatus) {
+        status = active.pendingTerminalStatus;
+        active.meta.status = status;
+        const pendingErr = active.pendingTerminalError;
+        if (pendingErr && !(active.meta.error && active.meta.error.includes(pendingErr))) {
+          active.meta.error = boundError([active.meta.error, pendingErr].filter(Boolean).join("; "));
+        }
+      }
+      active.finalizing = false;
+      active.settled = true;
+
+      if (retainLocks || active.knownGroupMembers?.length || pgid) {
+        const rawLiveMap = new Map<number, WorkerProcessRef>();
+        for (const member of active.knownGroupMembers ?? []) {
+          if (isProcessAlive(member.pid, member.identity)) rawLiveMap.set(member.pid, member);
+        }
+        if (pgid && !rawLiveMap.has(pgid) && isProcessAlive(pgid, active.meta.pid_identity)) {
+          rawLiveMap.set(pgid, { pid: pgid, identity: active.meta.pid_identity ?? readProcessIdentity(pgid) });
+        }
+        const workerStillAlive = this.workerAlive(active.meta);
+        const canExemptDaemons =
+          status === "completed" &&
+          !exitResult.error &&
+          exitResult.exitCode === 0 &&
+          !snap.turnFailed &&
+          !workerStillAlive;
+        const rawLive = [...rawLiveMap.values()];
+        const effectiveSurvivors = canExemptDaemons
+          ? rawLive.filter((member) => !isBenignDetachedToolchainDaemon(member.pid, member.identity, pgid))
+          : rawLive;
+        if (effectiveSurvivors.length === 0 && !workerStillAlive) {
+          retainLocks = false;
+          survivors = [];
+        } else {
+          retainLocks = true;
+          survivors = effectiveSurvivors;
+          active.meta.warnings = mergeWarnings(active.meta.warnings, ["live_descendants_retained_lock"]);
+          if (status === "cancelled" || status === "timed_out") {
+            const lockNotice = "Worker process group still has live descendants after cancellation; workspace lock retained.";
+            if (!(active.meta.error && active.meta.error.includes(lockNotice))) {
+              active.meta.error = boundError([active.meta.error, lockNotice].filter(Boolean).join("; "));
+            }
+          }
+          for (const lock of active.locks) pendingLockPersistence.add(lock);
+          this.persistRetainedWorkers(pendingLockPersistence, survivors);
+        }
+      }
+
+      if (afterForBinding && active.persistBinding && active.meta.session_id) {
+        try { this.persistBindingRecord(active, afterForBinding.error ? undefined : fingerprintSnapshot(afterForBinding)); }
+        catch (err) { artifactErrors.push(`persistBinding failed: ${err instanceof Error ? err.message : String(err)}`); }
       }
 
       let resumeHint: string | undefined;
@@ -3518,9 +3981,16 @@ export class JobManager {
             repoRoot: active.before?.root,
             changedSourceFiles,
           });
+          const latestCodeReview = this.store.queryRuns({ conversationId: active.meta.conversation_id, limit: 50 })
+            .find((job) => job.kind === "review" && job.review_target !== "plan" && job.status === "completed");
+          const priorRes = latestCodeReview?.review_result ?? (latestCodeReview ? this.store.getSummary(latestCodeReview.job_id)?.review_result : undefined);
+          const previousReviewArg =
+            latestCodeReview && priorRes && !priorRes.parse_error && priorRes.verdict === "REQUEST_CHANGES"
+              ? `, previous_review_job=${JSON.stringify(latestCodeReview.job_id)}`
+              : "";
           resumeHint = [
             resumeHint,
-            `[Review gate] Source files modified (${changedSourceFiles.length}); call worker_review(target="code", cwd=${JSON.stringify(active.meta.cwd)}, paths=${JSON.stringify(changedSourceFiles.slice(0, 20))}) before concluding.`,
+            `[Review gate] Source files modified (${changedSourceFiles.length}); call worker_review(target="code", cwd=${JSON.stringify(active.meta.cwd)}, paths=${JSON.stringify(changedSourceFiles.slice(0, 20))}${previousReviewArg}) before concluding.`,
           ].filter(Boolean).join("\n");
         }
       }
@@ -3582,7 +4052,7 @@ export class JobManager {
         takeover_command: takeover || undefined,
         watch_command: `commandcodex watch ${active.meta.job_id}`,
         artifacts_dir: this.store.runDir(active.meta.job_id),
-        hint: resumeHint,
+        hint: withFallbackHint(resumeHint, active.meta),
       };
 
       if (artifactErrors.length) brief.error = boundError([active.meta.error, ...artifactErrors].filter(Boolean).join("; "));
@@ -3630,6 +4100,13 @@ export class JobManager {
       brief = this.briefFromStoredMeta(active.meta, true);
       try { this.store.writeSummary(active.meta.job_id, brief); } catch {}
     } finally {
+      if (handedOffToFallback) return;
+      if (retainLocks && active.locks.length && pendingLockPersistence.size === 0) {
+        for (const lock of active.locks) pendingLockPersistence.add(lock);
+        this.persistRetainedWorkers(pendingLockPersistence, survivors);
+      }
+      active.finalizing = false;
+      active.settled = true;
       clearInterval(active.progressTimer);
       active.progressListeners.clear();
       if (!latestJobUpdated) {
@@ -3671,6 +4148,336 @@ export class JobManager {
     }
   }
 
+  private async tryHandOffToFallback(active: ActiveJob): Promise<boolean> {
+    const fb = active.fallbackSpec;
+    if (!fb) return false;
+    active.fallbackSpec = undefined;
+
+    const prevWorker = active.meta.worker;
+    const prevModel = active.meta.model;
+    const prevTurnNumber = active.meta.turn_number;
+    const prevResumedSession = active.resumedSession;
+    const prevParentJobId = active.meta.parent_job_id;
+    const prevSessionId = active.meta.session_id;
+    const prevPermissionMode = active.meta.permission_mode;
+    const prevError = active.meta.error;
+    const prevMeta: JobMeta = {
+      ...active.meta,
+      ...(active.meta.warnings ? { warnings: [...active.meta.warnings] } : {}),
+    };
+    const prevDriver = active.driver;
+    const prevStartedAtMs = active.startedAtMs;
+    const prevParser = active.parser;
+    const prevNetworkAccess = active.networkAccess;
+    const prevExistingCreatedAt = active.existingCreatedAt;
+    const prevSessionUsageBaseline = active.sessionUsageBaseline;
+    const prevLastRecordedSessionUsage = active.lastRecordedSessionUsage;
+    const prevLastRecordedUsageJobId = active.lastRecordedUsageJobId;
+    const prevUsageUnavailableReason = active.usageUnavailableReason;
+    const prevReviewSessionMode = active.meta.review_session_mode;
+
+    if (active.meta.conversation_id) {
+      try {
+        this.guardStore.recordRateLimitCooldown(active.meta.conversation_id, {
+          worker: prevWorker,
+          model: prevModel,
+          reason: prevError,
+        });
+      } catch {
+        // Best-effort cooldown persistence.
+      }
+    }
+
+    let newTimeoutTimer: NodeJS.Timeout | undefined;
+    try {
+      const fbDriver = this.registry.get(fb.worker);
+      if (active.meta.isolated && (!fb.readOnly || !fbDriver.capabilities?.readOnly)) {
+        throw new Error("isolated send fallback requires read-only permission_mode and a read-only capable worker");
+      }
+      if (fb.readOnly && fbDriver.capabilities && !fbDriver.capabilities.readOnly) {
+        throw new Error(`Fallback worker "${fbDriver.name}" does not support read-only mode`);
+      }
+      if (fb.images?.length && fbDriver.capabilities && !fbDriver.capabilities.images) {
+        throw new Error(`Fallback worker "${fbDriver.name}" does not support image attachments`);
+      }
+
+      const defaultCapability = fbDriver.name === "codex" || !fbDriver.capabilities;
+      const supportsModel = fbDriver.capabilities?.model ?? defaultCapability;
+      const supportsEffort = fbDriver.capabilities?.reasoningEffort ?? defaultCapability;
+
+      active.handle.disconnect?.();
+      active.handle = { pid: undefined, cancel: () => {} };
+
+      const now = new Date().toISOString();
+      const forceFresh = Boolean(fb.forceFreshSession || (fbDriver.name === prevWorker && prevTurnNumber === 1 && !prevResumedSession));
+      let nextExistingBinding: SessionBinding | undefined;
+      let nextPreviousReview: JobMeta | undefined;
+      let nextTurnNumber = 1;
+      const convId = active.meta.conversation_id;
+
+      if (!forceFresh && !active.meta.isolated && fbDriver.capabilities?.resume !== false && convId) {
+        const binding = this.bindingStore.get(convId);
+        if (active.meta.review_session_mode === "isolated") {
+          const prior = binding
+            ? binding.latest_review_job_id && this.store.getMeta(binding.latest_review_job_id)
+            : this.store.queryRuns({ conversationId: convId, worker: fbDriver.name, limit: Infinity })
+                .find((job) => job.review_session_mode === "isolated" && job.status === "completed");
+          if (prior && prior.session_id && prior.conversation_id === convId &&
+              prior.kind === "review" && prior.review_session_mode === "isolated" && prior.status === "completed" &&
+              prior.worker === fbDriver.name && prior.cwd === active.meta.cwd &&
+              (!binding || (binding.review_worker === prior.worker && binding.review_session_id === prior.session_id &&
+                (binding.worker !== prior.worker || binding.session_id !== prior.session_id)))) {
+            nextPreviousReview = prior;
+            nextTurnNumber = prior.turn_number + 1;
+          }
+        } else if (active.meta.kind === "review" && active.meta.review_session_mode === "paired" &&
+            binding && binding.worker !== fbDriver.name && binding.review_worker === fbDriver.name && binding.review_session_id) {
+          const prior = binding.latest_review_job_id ? this.store.getMeta(binding.latest_review_job_id) : undefined;
+          if (prior && prior.session_id === binding.review_session_id && prior.worker === fbDriver.name &&
+              prior.conversation_id === convId && prior.kind === "review" && prior.status === "completed" &&
+              !(fbDriver.name === "codex" && prior.cwd !== active.meta.cwd)) {
+            nextPreviousReview = prior;
+            nextTurnNumber = prior.turn_number + 1;
+          }
+        } else if (fb.useExistingBinding && binding?.worker === fbDriver.name &&
+            !(fbDriver.name === "codex" && binding.cwd !== active.meta.cwd)) {
+          if (prevResumedSession && prevWorker === fbDriver.name && prevSessionId === binding.session_id) {
+            nextExistingBinding = binding;
+            nextTurnNumber = prevTurnNumber;
+          } else {
+            const legacyHighWater = binding.turn_high_water === undefined
+              ? this.store.queryRuns({ conversationId: convId, sessionId: binding.session_id, worker: fbDriver.name, limit: Infinity })
+                .reduce((max, turn) => Math.max(max, turn.turn_number), binding.turn_count)
+              : 0;
+            this.bindingStore.update(convId, (current) => {
+              if (current.worker !== fbDriver.name || current.session_id !== binding.session_id) return current;
+              nextExistingBinding = current;
+              nextTurnNumber = Math.max(current.turn_count, current.turn_high_water ?? 0, legacyHighWater) + 1;
+              return { ...current, turn_high_water: nextTurnNumber, active_job_id: active.meta.job_id };
+            });
+          }
+        }
+      }
+
+      const nextResume = Boolean(nextExistingBinding || nextPreviousReview);
+      const nextSessionId = nextPreviousReview?.session_id ?? nextExistingBinding?.session_id;
+      const rawParentJobId = nextPreviousReview?.job_id ?? (nextExistingBinding?.latest_job_id || nextExistingBinding?.last_job_id);
+      const nextParentJobId = rawParentJobId === active.meta.job_id ? prevParentJobId : rawParentJobId;
+      const nextSessionUsageBaseline = nextPreviousReview
+        ? nextPreviousReview.session_usage
+        : nextResume && nextExistingBinding?.last_session_usage &&
+            nextExistingBinding.session_id === nextSessionId &&
+            (
+              nextExistingBinding.last_session_usage_job_id ===
+                (nextExistingBinding.last_session_turn_job_id ?? nextExistingBinding.latest_job_id ?? nextExistingBinding.last_job_id) ||
+              (nextExistingBinding.last_session_turn_job_id === active.meta.job_id &&
+                nextExistingBinding.last_session_usage_job_id === prevParentJobId)
+            )
+          ? nextExistingBinding.last_session_usage
+          : undefined;
+
+      active.driver = fbDriver;
+      active.meta.status = "running";
+      delete active.meta.pid;
+      delete active.meta.pid_identity;
+      delete active.meta.pgid;
+      delete active.meta.error;
+      delete active.meta.last_error;
+      delete active.meta.exit_code;
+      delete active.meta.signal;
+      delete active.meta.finished_at;
+      delete active.meta.duration_ms;
+      delete active.meta.review_result;
+      delete active.meta.has_reasoning;
+      delete active.meta.reasoning_truncated;
+      delete active.meta.has_turn_diff;
+      delete active.meta.verify_step;
+      delete active.meta.reconnect_count;
+      delete active.meta.usage;
+      delete active.meta.turn_usage;
+      delete active.meta.session_usage;
+      delete active.meta.turn_usage_unavailable_reason;
+      delete active.meta.usage_delta_since_last_recorded;
+      delete active.meta.usage_delta_since_job_id;
+      active.meta.session_id = nextSessionId;
+      active.meta.parent_job_id = nextParentJobId;
+      active.meta.turn_number = nextTurnNumber;
+      active.meta.resumed_session = nextResume;
+      if (active.meta.kind === "review" && fbDriver.name === prevWorker && forceFresh) {
+        active.meta.review_session_mode = "fresh";
+      }
+      active.meta.fallback_from = {
+        worker: prevWorker,
+        ...(prevModel ? { model: prevModel } : {}),
+        job_id: active.meta.job_id,
+      };
+      active.meta.worker = fbDriver.name;
+      active.meta.model = !supportsModel
+        ? undefined
+        : fbDriver.name === "codex"
+          ? resolveEffectiveCodexModel(fb.model, fb.extraArgs)
+          : fb.model;
+      active.meta.reasoning_effort = supportsEffort ? fb.reasoningEffort : undefined;
+      active.meta.permission_mode = fb.permissionMode;
+      active.meta.read_only = fb.readOnly;
+      active.meta.warnings = mergeWarnings(active.meta.warnings, ["role_fallback_activated"]);
+      active.meta.phase = "preparing";
+      active.meta.current_activity = "falling back after primary rate limit";
+      active.meta.updated_at = now;
+      active.meta.last_activity_at = now;
+
+      active.knownGroupMembers = undefined;
+      active.lastDescendantSnapshotMs = undefined;
+      active.lastReconnectError = undefined;
+      active.stderrBuffer = "";
+      active.sessionUsageBaseline = nextSessionUsageBaseline;
+      active.lastRecordedSessionUsage = nextPreviousReview ? nextPreviousReview.session_usage : nextExistingBinding?.last_session_usage;
+      active.lastRecordedUsageJobId = nextPreviousReview ? nextPreviousReview.job_id : nextExistingBinding?.last_session_usage_job_id;
+      active.usageUnavailableReason = nextResume && !nextSessionUsageBaseline
+        ? (nextPreviousReview ? "previous_turn_missing_usage"
+          : nextExistingBinding?.last_session_usage || nextExistingBinding?.last_session_turn_job_id
+            ? "previous_turn_missing_usage" : "no_usage_baseline")
+        : undefined;
+      active.resumedSession = nextResume;
+      active.networkAccess = fb.networkAccess;
+      active.existingCreatedAt = nextResume ? nextExistingBinding?.created_at : undefined;
+      active.parser = new JsonlStreamParser();
+      active.finalizing = false;
+      active.settled = false;
+      active.launched = false;
+      active.activeCommands.clear();
+      active.verifyOutcomes.clear();
+      active.filesTouchedCount = 0;
+      active.commandRepeatCount = 0;
+      active.commandRepeatSince = undefined;
+      active.lastCommandKey = undefined;
+      active.startedAtMs = Date.now();
+
+      let prompt = fs.readFileSync(this.store.artifactPath(active.meta.job_id, "prompt.md"), "utf8");
+      const origPrompt = prompt;
+      if (active.meta.kind === "review" && fbDriver.name === "agy" && !prompt.includes(AGY_HEADLESS_REVIEW_CONSTRAINT)) {
+        prompt = `${AGY_HEADLESS_REVIEW_CONSTRAINT}\n\n${prompt}`;
+      } else if (active.meta.kind === "send") {
+        let body = prompt;
+        let syncPrefix = "";
+        if (body.startsWith("[Workspace sync note:")) {
+          const idx = body.indexOf("\n\n");
+          if (idx >= 0) {
+            syncPrefix = body.slice(0, idx + 2);
+            body = body.slice(idx + 2);
+          }
+        }
+        let scopePrefix = "";
+        if (body.startsWith("[Scope guardrail:")) {
+          const idx = body.indexOf("\n\n");
+          if (idx >= 0) {
+            scopePrefix = body.slice(0, idx + 2);
+            body = body.slice(idx + 2);
+          }
+        }
+        const charter = this.config.executorCharter;
+        if (charter && body.startsWith(`${charter}\n\n`)) {
+          body = body.slice(charter.length + 2);
+        }
+        if (/^\[Sandbox environment(?: updated)?: [^\n]*\]\n\n/.test(body)) {
+          body = body.replace(/^\[Sandbox environment(?: updated)?: [^\n]*\]\n\n/, "");
+        }
+        if (charter) {
+          const nextIsFirstSend = !nextResume || nextExistingBinding?.turn_count === 0;
+          const sandboxChanged = Boolean(
+            nextResume && nextExistingBinding && (
+              (nextExistingBinding.last_permission_mode !== undefined && nextExistingBinding.last_permission_mode !== fb.permissionMode) ||
+              (fb.permissionMode === "workspace-write" && nextExistingBinding.last_network_access !== fb.networkAccess)
+            ),
+          );
+          if (nextIsFirstSend || sandboxChanged || prevPermissionMode !== fb.permissionMode) {
+            const sandboxNote = buildSandboxBoundaryNote(fb.permissionMode, fb.networkAccess, active.meta.cwd, sandboxChanged);
+            if (sandboxNote) body = `${sandboxNote}\n\n${body}`;
+          }
+          if (nextIsFirstSend) {
+            body = `${charter}\n\n${body}`;
+          }
+        }
+        prompt = `${syncPrefix}${scopePrefix}${body}`;
+      }
+      if (prompt !== origPrompt) {
+        fs.writeFileSync(this.store.artifactPath(active.meta.job_id, "prompt.md"), prompt, "utf8");
+      }
+
+      if (this.closing || active.pendingTerminalStatus) {
+        throw new Error(active.pendingTerminalError ?? "Server shutting down");
+      }
+
+      const timeoutSec = active.meta.timeout_seconds ?? 0;
+      if (timeoutSec > 0) {
+        const jobId = active.meta.job_id;
+        active.deadlineAt = Date.now() + timeoutSec * 1000;
+        newTimeoutTimer = setTimeout(() => {
+          const job = this.activeJobs.get(jobId);
+          if (!job || job.settled || job.pendingTerminalStatus) return;
+          this.requestTermination(job, "timed_out", `Timed out after ${timeoutSec}s`);
+        }, timeoutSec * 1000);
+        newTimeoutTimer.unref();
+        active.timeoutTimer = newTimeoutTimer;
+      } else {
+        active.deadlineAt = undefined;
+        active.timeoutTimer = undefined;
+      }
+
+      this.store.writeMeta(active.meta);
+      fs.rmSync(this.store.artifactPath(active.meta.job_id, "last-message.md"), { force: true });
+      this.store.appendEventLine(
+        active.meta.job_id,
+        JSON.stringify({
+          type: "commandcodex.fallback_boundary",
+          worker: fbDriver.name,
+          ...(fb.model ? { model: fb.model } : {}),
+        }),
+      );
+      this.writeActiveRunning(active);
+      this.notifyProgress(active);
+
+      await this.startDriverForActive(active, {
+        jobId: active.meta.job_id,
+        kind: active.meta.kind,
+        resume: nextResume,
+        cwd: active.meta.cwd,
+        prompt,
+        sessionId: nextSessionId,
+        model: fb.model,
+        reasoningEffort: fb.reasoningEffort,
+        permissionMode: fb.permissionMode,
+        networkAccess: fb.networkAccess,
+        images: fb.images,
+        extraArgs: fb.extraArgs,
+      });
+      return true;
+    } catch (err) {
+      if (newTimeoutTimer) clearTimeout(newTimeoutTimer);
+      active.timeoutTimer = undefined;
+      const fbMsg = `Fallback launch failed (${fb.worker}): ${err instanceof Error ? err.message : String(err)}`;
+      active.driver = prevDriver;
+      active.meta = {
+        ...prevMeta,
+        status: "failed",
+        review_session_mode: prevReviewSessionMode,
+        error: boundError([prevError, fbMsg].filter(Boolean).join("; ")),
+      };
+      active.startedAtMs = prevStartedAtMs;
+      active.parser = prevParser;
+      active.networkAccess = prevNetworkAccess;
+      active.existingCreatedAt = prevExistingCreatedAt;
+      active.sessionUsageBaseline = prevSessionUsageBaseline;
+      active.lastRecordedSessionUsage = prevLastRecordedSessionUsage;
+      active.lastRecordedUsageJobId = prevLastRecordedUsageJobId;
+      active.usageUnavailableReason = prevUsageUnavailableReason;
+      active.resumedSession = prevResumedSession;
+      active.finalizing = false;
+      active.settled = true;
+      return false;
+    }
+  }
+
   private resolveTakeoverCommand(worker: string, sessionId: string, cwd?: string): string | undefined {
     try {
       const command = this.registry.get(worker).takeoverCommand(sessionId, cwd);
@@ -3686,10 +4493,10 @@ export class JobManager {
     const takeover = sessionId ? this.resolveTakeoverCommand(active.meta.worker, sessionId, active.meta.cwd) : undefined;
     const warnings = mergeWarnings(active.meta.warnings, active.parser.getWarnings());
     const awaitCommand = this.waitBridge.awaitCommand(active.meta.job_id);
-    const hint = [
+    const hint = withFallbackHint([
       awaitCommand ? RUNNING_HINT : WAIT_HINT,
       warnings?.includes(ISOLATED_BWRAP_WARNING) ? ISOLATED_BWRAP_HINT : undefined,
-    ].filter(Boolean).join("\n");
+    ].filter(Boolean).join("\n"), active.meta);
     return {
       job_id: active.meta.job_id,
       ...activityFields(active.meta),
@@ -3745,7 +4552,7 @@ export class JobManager {
   }
 
   private recoverLogDiagnostics(
-    jobId: string, includeFullDiagnostics: boolean, includeReconnectError: boolean, includeInterruptedBwrap = false,
+    jobId: string, includeFullDiagnostics: boolean, includeReconnectError: boolean, includeInterruptedBwrap = false, hasFallback = false,
   ): {
     commandsRun: string[];
     recentActivity?: string[];
@@ -3766,21 +4573,39 @@ export class JobManager {
       if (fs.existsSync(eventsPath)) {
         const events = this.store.readArtifact(jobId, "events", { maxChars: (includeFullDiagnostics ? 4 * 1024 : 512) * 1024 });
         if (events.content.trim()) {
-          const parser = new JsonlStreamParser();
-          parser.push(events.content);
-          parser.flush();
-          const snap = parser.getSnapshot();
-          const cmdLimit = includeFullDiagnostics ? 8 : 3;
-          const cmdChars = includeFullDiagnostics ? 120 : 100;
-          commandsRun = snap.commandsRun.slice(-cmdLimit).map((c) => clipLabel(c, cmdChars));
-          const actLimit = includeFullDiagnostics ? 15 : 3;
-          const uniqueActivity = [...new Set(snap.recentActivity)].slice(-actLimit).map((a) => clipLabel(a, 140));
-          if (uniqueActivity.length) recentActivity = uniqueActivity;
-          warnings = parser.getWarnings(includeInterruptedBwrap);
-          if (snap.errors.length) errors = snap.errors;
-          else if (includeReconnectError && snap.lastReconnectError) errors = [snap.lastReconnectError];
-          lastMessage = snap.lastAgentMessage;
-          sessionId = snap.sessionId;
+          const lines = events.content.split(/\r?\n/);
+          let boundaryIdx = -1;
+          for (let i = lines.length - 1; i >= 0; i--) {
+            const line = lines[i];
+            if (!line.includes("commandcodex.fallback_boundary")) continue;
+            try {
+              const obj = JSON.parse(line) as { type?: unknown };
+              if (obj?.type === "commandcodex.fallback_boundary") {
+                boundaryIdx = i;
+                break;
+              }
+            } catch { /* Ignore non-JSON or truncated line. */ }
+          }
+          const scopedContent = boundaryIdx >= 0
+            ? lines.slice(boundaryIdx + 1).join("\n")
+            : hasFallback ? "" : events.content;
+          if (scopedContent.trim()) {
+            const parser = new JsonlStreamParser();
+            parser.push(scopedContent);
+            parser.flush();
+            const snap = parser.getSnapshot();
+            const cmdLimit = includeFullDiagnostics ? 8 : 3;
+            const cmdChars = includeFullDiagnostics ? 120 : 100;
+            commandsRun = snap.commandsRun.slice(-cmdLimit).map((c) => clipLabel(c, cmdChars));
+            const actLimit = includeFullDiagnostics ? 15 : 3;
+            const uniqueActivity = [...new Set(snap.recentActivity)].slice(-actLimit).map((a) => clipLabel(a, 140));
+            if (uniqueActivity.length) recentActivity = uniqueActivity;
+            warnings = parser.getWarnings(includeInterruptedBwrap);
+            if (snap.errors.length) errors = snap.errors;
+            else if (includeReconnectError && snap.lastReconnectError) errors = [snap.lastReconnectError];
+            lastMessage = snap.lastAgentMessage;
+            sessionId = snap.sessionId;
+          }
         }
       }
     } catch { /* Best-effort recovery from persisted event logs. */ }
@@ -3792,7 +4617,7 @@ export class JobManager {
   private briefFromStoredMeta(meta: JobMeta, includeFullDiagnostics = false,
     recovered = (meta.status === "running" || includeFullDiagnostics)
       ? this.recoverLogDiagnostics(meta.job_id, includeFullDiagnostics, meta.status === "failed" || meta.status === "timed_out",
-        meta.status === "cancelled" || meta.status === "timed_out" || Boolean(meta.signal))
+        meta.status === "cancelled" || meta.status === "timed_out" || Boolean(meta.signal), Boolean(meta.fallback_from))
       : { commandsRun: [] as string[], warnings: undefined },
     saved = this.readExistingLastMessage(meta.job_id),
   ): JobBrief {
@@ -3802,13 +4627,13 @@ export class JobManager {
     const lastMessageFile = boundedMsg?.truncated && saved ? this.store.artifactPath(meta.job_id, "last-message.md") : undefined;
     const warnings = mergeWarnings(meta.warnings, recovered.warnings);
     const awaitCommand = meta.status === "running" ? this.waitBridge.awaitCommand(meta.job_id) : undefined;
-    const hint = [
+    const hint = withFallbackHint([
       meta.status === "running" ? (awaitCommand ? RUNNING_HINT : WAIT_HINT) : undefined,
       warnings?.includes(ISOLATED_BWRAP_WARNING) ? ISOLATED_BWRAP_HINT : undefined,
       warnings?.includes(VERIFY_COMMANDS_UNVERIFIED_WARNING) ? VERIFY_COMMANDS_UNVERIFIED_HINT : undefined,
       lastMessageFile && saved && boundedMsg ? truncatedMessageHint(lastMessageFile, boundedMsg.content.length, saved.totalChars,
         saved.leadingChars + messageOffset(saved.content, boundedMsg.content)) : undefined,
-    ].filter(Boolean).join("\n") || undefined;
+    ].filter(Boolean).join("\n") || undefined, meta);
     return {
       job_id: meta.job_id,
       ...activityFields(meta),

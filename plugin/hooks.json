@@ -2,7 +2,7 @@
   "commandcodex-conversation-bind": {
     "PreToolUse": [
       {
-        "matcher": "call_mcp_tool|(?:mcp_commandcodex(?:_commandcodex)?_)?worker_.*",
+        "matcher": "call_mcp_tool|(?:mcp_kettu_)?call_kettu_tool|(?:mcp_commandcodex(?:_commandcodex)?_)?worker_.*",
         "hooks": [
           {
             "type": "command",
@@ -23,7 +23,7 @@
   "commandcodex-orchestration-guard": {
     "PreToolUse": [
       {
-        "matcher": "exit_plan_mode|edit_file|write_file|write_to_file|replace_file_content|multi_replace_file_content|sed_file",
+        "matcher": "exit_plan_mode|edit_file|write_file|write_to_file|replace_file_content|multi_replace_file_content|sed_file|call_mcp_tool|(?:mcp_kettu_)?call_kettu_tool|(?:mcp_commandcodex(?:_commandcodex)?_)?worker_send",
         "hooks": [
           {
             "type": "command",

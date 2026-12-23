@@ -13,14 +13,50 @@ export interface RoleFallbackSpec {
   model?: string;
   reasoning_effort?: ReasoningEffort;
   profile?: string;
+  permission_mode?: PermissionMode;
 }
 
 export interface RoleModelSpec extends RoleFallbackSpec {
   fallback?: RoleFallbackSpec;
 }
 
+export interface RolePresetSpec {
+  description?: string;
+  aliases?: string[];
+  roles: Partial<Record<WorkerRole, RoleModelSpec>>;
+}
+
 export interface RolesConfig {
+  active_preset?: string;
   roles?: Partial<Record<WorkerRole, RoleModelSpec>>;
+  presets?: Record<string, RolePresetSpec>;
+}
+
+export interface SessionRoutingState {
+  preset?: string;
+  roles?: Partial<Record<WorkerRole, RoleModelSpec>>;
+  updated_at: string;
+}
+
+export interface RateLimitCooldownEntry {
+  worker: string;
+  model?: string;
+  hit_at: string;
+  expires_at: string;
+  reason?: string;
+}
+
+export interface FallbackLaunchSpec {
+  worker: string;
+  model?: string;
+  reasoningEffort?: ReasoningEffort;
+  permissionMode: PermissionMode;
+  readOnly: boolean;
+  networkAccess?: boolean;
+  images?: string[];
+  extraArgs: string[];
+  useExistingBinding: boolean;
+  forceFreshSession?: boolean;
 }
 export type JobPhase = "preparing" | "thinking" | "editing" | "testing" | "verifying" | "executing" | "reconnecting" | "responding" | "finalizing";
 export type TurnUsageUnavailableReason = "previous_turn_missing_usage" | "no_usage_baseline" | "session_changed" | "usage_baseline_mismatch";
@@ -91,6 +127,7 @@ export interface TurnEvidence {
   role?: WorkerRole;
   model?: string;
   reasoning_effort?: ReasoningEffort;
+  fallback_from?: { worker: string; model?: string; job_id?: string };
   review_target?: ReviewTarget;
   allowed_paths?: string[];
   turn_baseline_ref?: string;
@@ -457,5 +494,7 @@ export interface ConversationGuardState {
   direct_patch?: GuardDirectPatch;
   closeout_window?: GuardCloseoutWindow;
   code_review_gate?: GuardCodeReviewGate;
+  session_routing?: SessionRoutingState;
+  rate_limit_cooldowns?: Record<string, RateLimitCooldownEntry>;
   updated_at: string;
 }

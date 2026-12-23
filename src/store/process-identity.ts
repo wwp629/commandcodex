@@ -1,5 +1,6 @@
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
+import path from "node:path";
 
 function isDeadState(state: string | undefined): boolean {
   return state === "Z" || state === "X" || state === "x";
@@ -923,4 +924,158 @@ export function snapshotWorkerDescendants(pid: number, identity: string): Proces
     }
   }
   return descendants.length && leaderMatches() ? descendants : [];
+}
+
+const APPLE_DEV_DAEMONS = new Set([
+  "ibtoold",
+  "ibtool",
+  "SWBBuildService",
+  "XCBBuildService",
+  "SKAgent",
+  "sourcekit-lsp",
+  "CoreSimulatorService",
+  "SimulatorTrampoline",
+]);
+
+let toolchainDaemonClassifierForTests: ((commandLine: string) => boolean) | undefined;
+
+export function setToolchainDaemonClassifierForTests(fn?: (commandLine: string) => boolean): void {
+  toolchainDaemonClassifierForTests = fn;
+}
+
+const NODE_SAFE_BOOLEAN_FLAGS = new Set([
+  "--expose-gc",
+  "--enable-source-maps",
+  "--no-warnings",
+]);
+
+const NODE_SAFE_NUMERIC_VALUE_FLAGS = new Set([
+  "--max-old-space-size",
+  "--max-semi-space-size",
+  "--stack-size",
+]);
+
+const HVIGOR_DAEMON_SCRIPT_RE =
+  /(?:^|\/)(?:@ohos\/hvigor[^/]*|hvigor)\/(?:.*\/)?(?:hvigor-daemon|daemon(?:-server|-process|\/(?:server|index|main|entry))?)(?:\.[cm]?js)?$/i;
+
+function splitCommandTokens(commandLine: string): string[] {
+  const tokens: string[] = [];
+  let i = 0;
+  const len = commandLine.length;
+  while (i < len) {
+    while (i < len && /\s/.test(commandLine[i])) i++;
+    if (i >= len) break;
+    let tok = "";
+    while (i < len && !/\s/.test(commandLine[i])) {
+      const ch = commandLine[i];
+      if (ch === '"' || ch === "'") {
+        const quote = ch;
+        i++;
+        let closed = false;
+        while (i < len) {
+          if (commandLine[i] === quote) {
+            closed = true;
+            i++;
+            break;
+          }
+          tok += commandLine[i];
+          i++;
+        }
+        if (!closed) return [];
+      } else {
+        tok += ch;
+        i++;
+      }
+    }
+    if (tok) tokens.push(tok);
+  }
+  return tokens;
+}
+
+export function isKnownToolchainDaemonCommand(commandLine: string): boolean {
+  const trimmed = commandLine.trimStart();
+  if (!trimmed) return false;
+  const tokens = splitCommandTokens(trimmed);
+  if (tokens.length === 0) return false;
+  const exe = tokens[0];
+  const base = path.basename(exe);
+  if (
+    base === "java" &&
+    (trimmed.includes("org.gradle.launcher.daemon.bootstrap.GradleDaemon") ||
+      trimmed.includes("org.jetbrains.kotlin.daemon.KotlinCompileDaemon"))
+  ) {
+    return true;
+  }
+  if (
+    (exe.startsWith("/Applications/Xcode") ||
+      exe.startsWith("/Library/Developer/") ||
+      exe.startsWith("/System/Library/PrivateFrameworks/CoreSimulator.framework/")) &&
+    APPLE_DEV_DAEMONS.has(base)
+  ) {
+    return true;
+  }
+  const normExe = exe.replaceAll("\\", "/");
+  if (/^hvigor-daemon(?:\.[cm]?js)?$/i.test(base) && (normExe.includes("/@ohos/hvigor") || normExe.includes("/hvigor/"))) {
+    return true;
+  }
+  if (base === "node" || base === "node.exe") {
+    for (let i = 1; i < tokens.length; i++) {
+      const tok = tokens[i];
+      if (tok.startsWith("-")) {
+        if (NODE_SAFE_BOOLEAN_FLAGS.has(tok)) continue;
+        const eqIdx = tok.indexOf("=");
+        if (eqIdx > 0 && NODE_SAFE_NUMERIC_VALUE_FLAGS.has(tok.slice(0, eqIdx))) {
+          continue;
+        }
+        if (NODE_SAFE_NUMERIC_VALUE_FLAGS.has(tok) && i + 1 < tokens.length && /^\d+$/.test(tokens[i + 1])) {
+          i++;
+          continue;
+        }
+        return false;
+      }
+      const normScript = tok.replaceAll("\\", "/");
+      return HVIGOR_DAEMON_SCRIPT_RE.test(normScript);
+    }
+    return false;
+  }
+  return false;
+}
+
+export function isBenignDetachedToolchainDaemon(
+  pid: number,
+  expectedIdentity: string | undefined,
+  workerPgid: number | undefined,
+  classifyCmd = toolchainDaemonClassifierForTests ?? isKnownToolchainDaemonCommand,
+): boolean {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+  if (workerPgid === undefined || !Number.isSafeInteger(workerPgid) || workerPgid <= 0) return false;
+  if (expectedIdentity && !isProcessAlive(pid, expectedIdentity, { strictIdentity: true })) return false;
+  try {
+    let procPgid: number;
+    let command: string;
+    if (process.platform === "darwin") {
+      const output = execFileSync("/bin/ps", ["-ww", "-p", String(pid), "-o", "pgid=,ppid=,command="], {
+        encoding: "utf8",
+        timeout: 1000,
+        stdio: ["ignore", "pipe", "ignore"],
+      });
+      const firstLine = output.split(/\r?\n/, 1)[0] ?? "";
+      const match = /^\s*(\d+)\s+(\d+)\s+([\s\S]+)$/.exec(firstLine);
+      if (!match) return false;
+      procPgid = Number(match[1]);
+      command = match[3];
+    } else if (process.platform === "linux") {
+      const fields = processStat(String(pid));
+      procPgid = Number(fields[2]);
+      command = fs.readFileSync(`/proc/${pid}/cmdline`, "utf8").replaceAll("\0", " ").trim();
+    } else {
+      return false;
+    }
+    if (!Number.isSafeInteger(procPgid) || procPgid <= 0 || procPgid === workerPgid) return false;
+    if (!command || classifyCmd(command) !== true) return false;
+    if (expectedIdentity && !isProcessAlive(pid, expectedIdentity, { strictIdentity: true })) return false;
+    return true;
+  } catch {
+    return false;
+  }
 }

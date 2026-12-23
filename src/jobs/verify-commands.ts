@@ -243,17 +243,25 @@ function splitTopLevelShellSegments(
   text: string,
   options?: { nestParamBraces?: boolean; allowAmpRedirect?: boolean },
 ): {
-  segments: string[]; hasAny: boolean; onlyAnd: boolean; unbalanced: boolean; effectiveEnd: number;
+  segments: string[];
+  separators: Array<"&&" | "|" | ";" | "||" | "&" | "\n">;
+  hasAny: boolean;
+  onlyAnd: boolean;
+  onlyAndOrPipe: boolean;
+  unbalanced: boolean;
+  effectiveEnd: number;
 } {
   const nestParamBraces = options?.nestParamBraces !== false;
   const allowAmpRedirect = options?.allowAmpRedirect !== false;
   const segments: string[] = [];
+  const separators: Array<"&&" | "|" | ";" | "||" | "&" | "\n"> = [];
   const frames: Array<{ kind: "root" | "$(" | "${" | "(" | "`" | "{"; quote: "'" | '"' | null; braceDepth?: number }> = [
     { kind: "root", quote: null },
   ];
   let start = 0;
   let hasAny = false;
   let onlyAnd = true;
+  let onlyAndOrPipe = true;
   let wordStart = true;
 
   for (let i = 0; i < text.length; i++) {
@@ -266,7 +274,7 @@ function splitTopLevelShellSegments(
     if (ch === "\\") {
       if (text[++i] !== "\n") wordStart = false;
       if (i === text.length) {
-        return { segments: [...segments, text.slice(start)], hasAny, onlyAnd: false, unbalanced: true, effectiveEnd: text.length };
+        return { segments: [...segments, text.slice(start)], separators, hasAny, onlyAnd: false, onlyAndOrPipe: false, unbalanced: true, effectiveEnd: text.length };
       }
       continue;
     }
@@ -331,10 +339,12 @@ function splitTopLevelShellSegments(
       if (frames.length === 1) {
         segments.push(text.slice(start, i));
         if (newline === -1 || isOnlyTrailingNewlinesAndComments(text, newline + 1)) {
-          return { segments, hasAny, onlyAnd, unbalanced: false, effectiveEnd: i };
+          return { segments, separators, hasAny, onlyAnd, onlyAndOrPipe, unbalanced: false, effectiveEnd: i };
         }
+        separators.push("\n");
         hasAny = true;
         onlyAnd = false;
+        onlyAndOrPipe = false;
         start = newline + 1;
       }
       i = newline === -1 ? text.length : newline;
@@ -352,13 +362,17 @@ function splitTopLevelShellSegments(
       if (ch === "&" || ch === "|" || ch === ";" || ch === "\n") {
         if (ch === "\n" && isOnlyTrailingNewlinesAndComments(text, i + 1)) {
           segments.push(text.slice(start, i));
-          return { segments, hasAny, onlyAnd, unbalanced: false, effectiveEnd: i };
+          return { segments, separators, hasAny, onlyAnd, onlyAndOrPipe, unbalanced: false, effectiveEnd: i };
         }
         segments.push(text.slice(start, i));
         const and = ch === "&" && text[i + 1] === "&";
+        const or = ch === "|" && text[i + 1] === "|";
+        const sep: "&&" | "|" | ";" | "||" | "&" | "\n" = and ? "&&" : or ? "||" : (ch as "|" | ";" | "&" | "\n");
+        separators.push(sep);
         hasAny = true;
         onlyAnd &&= and;
-        if (and || (ch === "|" && text[i + 1] === "|")) i++;
+        onlyAndOrPipe &&= and || sep === "|";
+        if (and || or) i++;
         if (and) {
           while (i + 1 < text.length) {
             if (text[i + 1] === " " || text[i + 1] === "\t" || text[i + 1] === "\n") {
@@ -375,7 +389,7 @@ function splitTopLevelShellSegments(
             }
           }
           if (i + 1 >= text.length) {
-            return { segments: [...segments, ""], hasAny, onlyAnd: false, unbalanced: true, effectiveEnd: text.length };
+            return { segments: [...segments, ""], separators, hasAny, onlyAnd: false, onlyAndOrPipe: false, unbalanced: true, effectiveEnd: text.length };
           }
         }
         start = i + 1;
@@ -387,7 +401,15 @@ function splitTopLevelShellSegments(
   }
   segments.push(text.slice(start));
   const unbalanced = frames.length > 1 || frames[0].quote !== null;
-  return { segments, hasAny, onlyAnd: onlyAnd && !unbalanced, unbalanced, effectiveEnd: text.length };
+  return {
+    segments,
+    separators,
+    hasAny,
+    onlyAnd: onlyAnd && !unbalanced,
+    onlyAndOrPipe: onlyAndOrPipe && !unbalanced,
+    unbalanced,
+    effectiveEnd: text.length,
+  };
 }
 
 function extractSegmentCommandWords(segment: string): string[] {
@@ -764,16 +786,19 @@ function matchVerifyCommands(
       dialect: resolvedDialect,
     };
   };
-  const normalizeExpected = (raw: string): { cmd: string; canonical?: string; dialect: ShellDialect } => {
+  const normalizeExpected = (raw: string): { cmd: string; canonical?: string; andSubsegments?: string[]; dialect: ShellDialect } => {
     const { command: collapsed, dialect } = collapseWithDialect(raw);
     const nest = dialect !== "bash" && dialect !== "sh";
     const split = splitTopLevelShellSegments(collapsed, { nestParamBraces: nest, allowAmpRedirect: dialect !== "sh" });
     const effective = collapsed.slice(0, split.effectiveEnd);
     const cmd = normalizeOutsideQuotes(effective, nest);
-    const canonical = split.onlyAnd && !split.unbalanced && split.segments.length > 1
-      ? split.segments.map((segment) => normalizeOutsideQuotes(segment, nest)).join(" && ")
+    const andSubsegments = split.onlyAnd && !split.unbalanced && split.segments.length > 1
+      ? split.segments.map((segment) => normalizeOutsideQuotes(segment, nest)).filter(Boolean)
       : undefined;
-    return { cmd, canonical, dialect };
+    const canonical = andSubsegments && andSubsegments.length > 1
+      ? andSubsegments.join(" && ")
+      : undefined;
+    return { cmd, canonical, andSubsegments, dialect };
   };
   const expectedEntries = verifyCommands.map(normalizeExpected);
   const shellMatch = commandArgv?.length === 3 && /^-[leuxfip]*c$/.test(commandArgv[1])
@@ -808,7 +833,7 @@ function matchVerifyCommands(
   };
   const nestParamBraces = dialect !== "bash" && dialect !== "sh";
   const allowAmpRedirect = dialect !== "sh";
-  const { segments, onlyAnd, unbalanced, effectiveEnd } = splitTopLevelShellSegments(full, {
+  const { segments, separators, onlyAnd, onlyAndOrPipe, unbalanced, effectiveEnd } = splitTopLevelShellSegments(full, {
     nestParamBraces,
     allowAmpRedirect,
   });
@@ -817,9 +842,11 @@ function matchVerifyCommands(
     { actual: normalizeOutsideQuotes(effectiveFull, nestParamBraces), dialect, safePass: !unbalanced },
   ];
   const pushExpandedCandidate = (
-    list: Array<{ actual: string; dialect: ShellDialect; safePass: boolean }>,
+    list: Array<{ actual: string; dialect: ShellDialect; safePass: boolean; execOrder: number }>,
     invoked: { command: string; dialect: ShellDialect },
     outerSafe: boolean,
+    execOrder: number,
+    nextExecOrder: () => number,
     includeSubsegments = false,
   ): void => {
     if (!invoked.command) return;
@@ -835,19 +862,25 @@ function matchVerifyCommands(
       actual: normalizeOutsideQuotes(invokedEffective, invokedNest),
       dialect: invoked.dialect,
       safePass: invokedSafe,
+      execOrder,
     });
     if (invokedSplit.onlyAnd && !invokedSplit.unbalanced && invokedSplit.segments.length > 1) {
       list.push({
         actual: invokedSplit.segments.map((segment) => normalizeOutsideQuotes(segment, invokedNest)).join(" && "),
         dialect: invoked.dialect,
         safePass: invokedSafe,
+        execOrder,
       });
     }
     if (includeSubsegments && invokedSplit.segments.length > 1) {
-      let subSafe = invokedSafe && invokedSplit.onlyAnd;
-      for (const sub of invokedSplit.segments) {
-        pushExpandedCandidate(list, invocationWithDialect(sub, invoked.dialect, false), subSafe, false);
-        if (!subSafe) continue;
+      let subChainSafe = invokedSafe && invokedSplit.onlyAndOrPipe;
+      for (let subIdx = 0; subIdx < invokedSplit.segments.length; subIdx++) {
+        const sub = invokedSplit.segments[subIdx];
+        const subInPipe =
+          (subIdx > 0 && invokedSplit.separators[subIdx - 1] === "|") ||
+          (subIdx < invokedSplit.separators.length && invokedSplit.separators[subIdx] === "|");
+        pushExpandedCandidate(list, invocationWithDialect(sub, invoked.dialect, false), subChainSafe && !subInPipe, nextExecOrder(), nextExecOrder, false);
+        if (!subChainSafe) continue;
         const subRawWords = extractSegmentCommandWords(sub);
         const subFirstRaw = subRawWords.find((word) => !shellAssignment.test(word));
         const subResolvedWords = subRawWords.map((word) => staticCommandWord(word) ?? word);
@@ -860,12 +893,16 @@ function matchVerifyCommands(
         );
         const subFirst = staticCommandWord(subFirstRaw);
         const subCall = subCallIdx >= 0 && subCallIdx < subRawWords.length ? staticCommandWord(subRawWords[subCallIdx]) : undefined;
-        subSafe = [subFirst, subCall].every((word) => !!word && !/^[({]/.test(word) && !shellControlWords.has(word));
+        subChainSafe = [subFirst, subCall].every((word) => !!word && !/^[({]/.test(word) && !shellControlWords.has(word));
       }
     }
   };
+  let nextOrd = 0;
+  const allocExecOrder = () => nextOrd++;
   if (segments.length === 1) {
-    pushExpandedCandidate(wholeCandidates, invocationWithDialect(effectiveFull, dialect, true), !unbalanced);
+    const wholeExpanded: Array<{ actual: string; dialect: ShellDialect; safePass: boolean; execOrder: number }> = [];
+    pushExpandedCandidate(wholeExpanded, invocationWithDialect(effectiveFull, dialect, true), !unbalanced, 0, allocExecOrder);
+    for (const c of wholeExpanded) wholeCandidates.push({ actual: c.actual, dialect: c.dialect, safePass: c.safePass });
   }
   if (onlyAnd && !unbalanced && segments.length > 1) {
     wholeCandidates.push({
@@ -874,18 +911,22 @@ function matchVerifyCommands(
       safePass: true,
     });
   }
-  const segmentCandidates: Array<{ actual: string; dialect: ShellDialect; safePass: boolean }> = [];
-  let safePass = onlyAnd;
-  for (const segment of segments) {
-    pushExpandedCandidate(segmentCandidates, invocationWithDialect(segment, dialect, segments.length === 1), safePass, true);
-    if (!safePass) continue;
+  const segmentCandidates: Array<{ actual: string; dialect: ShellDialect; safePass: boolean; execOrder: number }> = [];
+  let chainSafe = onlyAndOrPipe;
+  for (let segIdx = 0; segIdx < segments.length; segIdx++) {
+    const segment = segments[segIdx];
+    const segInPipe =
+      (segIdx > 0 && separators[segIdx - 1] === "|") ||
+      (segIdx < separators.length && separators[segIdx] === "|");
+    pushExpandedCandidate(segmentCandidates, invocationWithDialect(segment, dialect, segments.length === 1), chainSafe && !segInPipe, allocExecOrder(), allocExecOrder, true);
+    if (!chainSafe) continue;
     const rawWords = extractSegmentCommandWords(segment);
     const firstRaw = rawWords.find((word) => !shellAssignment.test(word));
     const resolvedWords = rawWords.map((word) => staticCommandWord(word) ?? word);
     const callIdx = invocationIndex(resolvedWords, true, dialect === "zsh" || dialect === "unknown", true, rawWords);
     const first = staticCommandWord(firstRaw);
     const call = callIdx >= 0 && callIdx < rawWords.length ? staticCommandWord(rawWords[callIdx]) : undefined;
-    safePass = [first, call].every((word) => !!word && !/^[({]/.test(word) && !shellControlWords.has(word));
+    chainSafe = [first, call].every((word) => !!word && !/^[({]/.test(word) && !shellControlWords.has(word));
   }
 
   const argvEqual = (actual: string, cmd: string): boolean => {
@@ -970,7 +1011,30 @@ function matchVerifyCommands(
       const matching = segmentCandidates.filter((candidate) =>
         dialectCompatible(entry.dialect, candidate.dialect) &&
         targets.some((target) => segmentMatch(candidate.actual, target, candidate.dialect)));
-      if (matching.length) matches.push({ index, safePass: matching.some((candidate) => candidate.safePass) });
+      if (matching.length) {
+        matches.push({ index, safePass: matching.some((candidate) => candidate.safePass) });
+      } else if (entry.andSubsegments && entry.andSubsegments.length > 1) {
+        let minExecOrder = 0;
+        let allSafe = onlyAndOrPipe && !unbalanced;
+        let matchedAll = true;
+        for (const subTarget of entry.andSubsegments) {
+          const subMatches = segmentCandidates.filter((candidate) =>
+            candidate.execOrder >= minExecOrder &&
+            dialectCompatible(entry.dialect, candidate.dialect) &&
+            segmentMatch(candidate.actual, subTarget, candidate.dialect));
+          if (!subMatches.length) {
+            matchedAll = false;
+            break;
+          }
+          const minOrd = Math.min(...subMatches.map((c) => c.execOrder));
+          const segSafe = subMatches.filter((c) => c.execOrder === minOrd).some((c) => c.safePass);
+          allSafe = allSafe && segSafe;
+          minExecOrder = minOrd + 1;
+        }
+        if (matchedAll) {
+          matches.push({ index, safePass: allSafe });
+        }
+      }
     }
   }
   return matches;

@@ -19,6 +19,7 @@ export function activityFields(meta: JobMeta, now = Date.now()) {
     role: meta.role,
     model: meta.model,
     reasoning_effort: meta.reasoning_effort,
+    fallback_from: meta.fallback_from,
     review_target: meta.review_target,
     allowed_paths: meta.allowed_paths,
     turn_baseline_ref: meta.turn_baseline_ref,

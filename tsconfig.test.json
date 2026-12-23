@@ -4,7 +4,9 @@
     "rootDir": ".",
     "outDir": "dist-test",
     "declaration": false,
-    "sourceMap": false
+    "sourceMap": false,
+    "incremental": true,
+    "tsBuildInfoFile": "dist-test/.tsbuildinfo"
   },
   "include": ["src/**/*", "test/**/*"]
 }

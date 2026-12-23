@@ -104,6 +104,7 @@ export function projectBriefForMcp(brief: BriefInput, detail: BriefDetail = "com
   const compact: CompactBrief = {
     job_id: brief.job_id, kind: brief.kind, status: brief.status, worker: brief.worker,
     role: brief.role, model: brief.model, reasoning_effort: brief.reasoning_effort, review_target: brief.review_target,
+    ...(brief.fallback_from ? { fallback_from: brief.fallback_from } : {}),
     session_id: brief.session_id, turn_number: brief.turn_number,
     resumed_session: brief.resumed_session, permission_mode: brief.permission_mode, duration_ms: brief.duration_ms,
     last_message: preview,
@@ -125,7 +126,7 @@ export function projectBriefForMcp(brief: BriefInput, detail: BriefDetail = "com
     logs_truncated: brief.logs_truncated, reasoning_truncated: brief.reasoning_truncated,
     last_message_truncated: brief.last_message_truncated ||
       (omitRaw && brief.last_message && jsonBytes(brief.last_message) > COMPACT_BRIEF_MAX_BYTES) || undefined,
-    hint: running && brief.await_command && !brief.warnings?.length ? undefined : brief.hint,
+    hint: options?.listRow && running && brief.await_command && !brief.warnings?.length ? undefined : brief.hint,
     review_result: review,
     review_scope: scope?.scope_files && scope.scope_files.length > 20
       ? { ...scope, scope_files: scope.scope_files.slice(0, 20), scope_files_count: scope.scope_files.length } : scope,
@@ -162,7 +163,11 @@ export function projectBriefForMcp(brief: BriefInput, detail: BriefDetail = "com
       unexpected_changed_files: fitEntries(git.unexpected_changed_files, 8192) ??
         (git.unexpected_changed_files?.length ? [clipText(git.unexpected_changed_files[0], 8192)] : undefined),
     } : undefined,
-    hint: "Shortened. Use worker_inspect(section='summary') for full evidence.",
+    hint: running && !options?.listRow && compact.await_command && brief.hint
+      ? clipText(brief.hint, 512)
+      : options?.listRow && running && compact.await_command && !brief.warnings?.length
+        ? undefined
+        : "Shortened. Use worker_inspect(section='summary') for full evidence.",
   };
   if (jsonBytes(reduced) > COMPACT_BRIEF_MAX_BYTES - 64 && reduced.await_command) {
     if (reduced.git_evidence) reduced.git_evidence.unexpected_changed_files = fitMessages(git?.unexpected_changed_files, 512);

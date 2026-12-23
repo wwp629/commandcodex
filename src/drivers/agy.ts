@@ -137,7 +137,7 @@ export class AgyExecDriver implements WorkerDriver {
     model: true,
     reasoningEffort: true,
     requireTurnCompleted: true,
-    usageMode: "turn",
+    usageMode: "cumulative",
   };
 
   constructor(

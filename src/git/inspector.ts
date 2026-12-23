@@ -671,6 +671,193 @@ export async function resolveReviewScope(cwd: string, baseRef?: string): Promise
     scope_files: [...new Set([...scope.scope_files!, ...changed.stdout.split("\0").filter(Boolean)])].sort() };
 }
 
+function unquoteGitPath(raw: string): string {
+  const trimmed = raw.trim();
+  if (!(trimmed.startsWith('"') && trimmed.endsWith('"'))) {
+    return trimmed;
+  }
+  const inner = trimmed.slice(1, -1);
+  const bytes: number[] = [];
+  for (let i = 0; i < inner.length; i++) {
+    const ch = inner[i];
+    if (ch === "\\" && i + 1 < inner.length) {
+      const oct = inner.slice(i + 1, i + 4);
+      if (/^[0-7]{3}$/.test(oct)) {
+        bytes.push(Number.parseInt(oct, 8));
+        i += 3;
+        continue;
+      }
+      const next = inner[++i];
+      if (next === "t") bytes.push(0x09);
+      else if (next === "n") bytes.push(0x0a);
+      else if (next === "r") bytes.push(0x0d);
+      else if (next === "\\") bytes.push(0x5c);
+      else if (next === '"') bytes.push(0x22);
+      else bytes.push(...Buffer.from(next, "utf8"));
+    } else {
+      bytes.push(...Buffer.from(ch, "utf8"));
+    }
+  }
+  return Buffer.from(bytes).toString("utf8");
+}
+
+function parseDiffHunks(diffText: string, byFile: Map<string, { deleted: boolean; ranges: string[] }>): void {
+  let currentFile: string | undefined;
+  let currentOldPath: string | undefined;
+  let entry: { deleted: boolean; ranges: string[] } | undefined;
+  let inHunk = false;
+  const ensureEntry = (file: string) => {
+    let found = byFile.get(file);
+    if (!found) {
+      found = { deleted: false, ranges: [] };
+      byFile.set(file, found);
+    }
+    return found;
+  };
+  for (const line of diffText.split(/\r?\n/)) {
+    if (line.startsWith("diff --git ")) {
+      currentFile = undefined;
+      currentOldPath = undefined;
+      entry = undefined;
+      inHunk = false;
+      continue;
+    }
+    if (!inHunk) {
+      if (line.startsWith("--- ")) {
+        const oldRaw = line.slice(4);
+        if (oldRaw !== "/dev/null") {
+          const cleaned = unquoteGitPath(oldRaw);
+          currentOldPath = cleaned.startsWith("a/") ? cleaned.slice(2) : cleaned;
+        }
+        continue;
+      }
+      if (line.startsWith("+++ ")) {
+        const newRaw = line.slice(4);
+        if (newRaw === "/dev/null") {
+          if (currentOldPath) {
+            currentFile = currentOldPath;
+            entry = ensureEntry(currentFile);
+            entry.deleted = true;
+          }
+        } else {
+          const cleaned = unquoteGitPath(newRaw);
+          currentFile = cleaned.startsWith("b/") ? cleaned.slice(2) : cleaned;
+          entry = ensureEntry(currentFile);
+        }
+        continue;
+      }
+    }
+    if (line.startsWith("@@ ")) {
+      inHunk = true;
+      if (entry && entry.ranges.length < 8) {
+        const match = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(line);
+        if (!match) continue;
+        const oldStart = Number(match[1]);
+        const newStart = Number(match[3]);
+        const newCount = match[4] === undefined ? 1 : Number(match[4]);
+        const label = newCount === 0
+          ? `-${oldStart}`
+          : newCount === 1
+            ? `${newStart}`
+            : `${newStart}-${newStart + newCount - 1}`;
+        if (!entry.ranges.includes(label)) {
+          entry.ranges.push(label);
+        }
+      }
+    }
+  }
+}
+
+export async function collectReviewDiffDigest(
+  cwd: string,
+  reviewScope?: ReviewScope,
+  maxChars = 3500,
+): Promise<string | undefined> {
+  try {
+    if (!reviewScope?.scope_files?.length) return undefined;
+    const { root, error } = await probe(cwd);
+    if (error || !root) return undefined;
+
+    const targetFiles = reviewScope.scope_files.slice(0, 20);
+    const targetSet = new Set(targetFiles);
+    const pathspecs = targetFiles.map((f) => `:(literal)${f}`);
+    const base = reviewScope.merge_base_sha ?? reviewScope.head_sha;
+    const byFile = new Map<string, { deleted: boolean; ranges: string[] }>();
+
+    if (base) {
+      const diff = await runGit(root, [
+        "-c", "core.quotePath=false",
+        "diff", "--unified=0", "--no-color", "--no-ext-diff", "--no-textconv", base, "--", ...pathspecs,
+      ]);
+      if (diff.ok && diff.stdout) {
+        parseDiffHunks(diff.stdout, byFile);
+      }
+    } else {
+      const cached = await runGit(root, [
+        "-c", "core.quotePath=false",
+        "diff", "--cached", "--unified=0", "--no-color", "--no-ext-diff", "--no-textconv", "--", ...pathspecs,
+      ]);
+      if (cached.ok && cached.stdout) {
+        parseDiffHunks(cached.stdout, byFile);
+      }
+      const worktree = await runGit(root, [
+        "-c", "core.quotePath=false",
+        "diff", "--unified=0", "--no-color", "--no-ext-diff", "--no-textconv", "--", ...pathspecs,
+      ]);
+      if (worktree.ok && worktree.stdout) {
+        parseDiffHunks(worktree.stdout, byFile);
+      }
+    }
+
+    const untrackedRes = await runGit(root, [
+      "ls-files", "--others", "--exclude-standard", "-z", "--", ...pathspecs,
+    ]);
+    const untrackedSet = new Set(
+      untrackedRes.ok ? untrackedRes.stdout.split("\0").filter(Boolean) : [],
+    );
+
+    const lines: string[] = [];
+    for (const [file, info] of byFile.entries()) {
+      if (!targetSet.has(file)) continue;
+      if (info.deleted) {
+        lines.push(`- ${file}: (deleted)`);
+      } else if (info.ranges.length > 0) {
+        lines.push(`- ${file}: lines ${info.ranges.join(", ")}`);
+      }
+    }
+    for (const file of targetFiles) {
+      if (!byFile.has(file) && untrackedSet.has(file)) {
+        lines.push(`- ${file}: (untracked file)`);
+      }
+    }
+    if (lines.length === 0) return undefined;
+
+    const notice = "...(truncated)";
+    const output: string[] = [];
+    let used = 0;
+    let truncated = false;
+    for (const line of lines) {
+      const cost = output.length > 0 ? line.length + 1 : line.length;
+      if (used + cost > maxChars) {
+        truncated = true;
+        break;
+      }
+      output.push(line);
+      used += cost;
+    }
+    if (truncated) {
+      while (output.length > 0 && used + 1 + notice.length > maxChars) {
+        const removed = output.pop()!;
+        used -= output.length > 0 ? removed.length + 1 : removed.length;
+      }
+      output.push(notice);
+    }
+    return output.length > 0 ? output.join("\n") : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /** stash create records tracked preimages without pushing a stash or changing staged content. */
 export async function captureTurnBaseline(cwd: string): Promise<string | undefined> {
   const { root, error } = await probe(cwd);

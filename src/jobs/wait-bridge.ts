@@ -24,11 +24,14 @@ const WAIT_SCRIPT = `import fs from "node:fs";
 import { fileURLToPath } from "node:url";
 const root = fileURLToPath(new URL("./", import.meta.url));
 const jobs = root + "jobs/";
+const waitersDir = root + "waiters/";
 const args = process.argv.slice(2);
 const [jobId, flag, seconds] = args.filter(arg => arg !== "--pretty");
 const jobFile = jobs + jobId + ".json";
 const timeout = flag === "--timeout" ? Number(seconds) : undefined;
+let waiterFile, lastWaiterTouch = 0;
 const finish = (code, record) => {
+  try { if (waiterFile) fs.unlinkSync(waiterFile); } catch {}
   const out = JSON.stringify(record, null, args.includes("--pretty") ? 2 : undefined);
   fs.writeSync(1, out + "\\n");
   process.exit(code);
@@ -36,6 +39,20 @@ const finish = (code, record) => {
 if (!/^[A-Za-z0-9_-]+$/.test(jobId ?? "") || (timeout !== undefined && (!Number.isFinite(timeout) || timeout <= 0)))
   finish(1, { error: "Usage: wait.mjs <jobId> [--timeout <positive seconds>] [--pretty]" });
 const started = Date.now();
+waiterFile = waitersDir + jobId + "-" + process.pid + ".json";
+try {
+  fs.mkdirSync(waitersDir, { recursive: true, mode: 0o700 });
+  const waiterTmp = waiterFile + ".tmp";
+  fs.writeFileSync(waiterTmp, JSON.stringify({ job_id: jobId, pid: process.pid, started_at: started }), { mode: 0o600 });
+  fs.renameSync(waiterTmp, waiterFile);
+  lastWaiterTouch = started;
+} catch {}
+for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"]) {
+  process.on(sig, () => {
+    try { if (waiterFile) fs.unlinkSync(waiterFile); } catch {}
+    process.exit(128);
+  });
+}
 let seen = false, lastOwnerCheck = -Infinity, lastProgress = started, lastPhase, lastKey, owner, missingSince;
 let lastVerifyStep, timeoutWarned = false, parseErrorSince, parseRetry, missingRetry, ownerRetry, runningRecord, lastVersion;
 const readRecord = () => JSON.parse(fs.readFileSync(jobFile, "utf8"));
@@ -192,6 +209,9 @@ setInterval(() => {
   if (!runningRecord) return;
   pollForUpdates();
   const now = Date.now();
+  if (waiterFile && now - lastWaiterTouch >= 10000) {
+    try { const t = new Date(now); fs.utimesSync(waiterFile, t, t); lastWaiterTouch = now; } catch {}
+  }
   if (now - lastProgress >= 60000 || (!timeoutWarned && timeoutWarningRemaining(runningRecord, now) > 0)) tick();
 }, 1000);
 if (timeout !== undefined) setTimeout(tick, Math.min(Math.ceil(timeout * 1000) + 1, 2147483647));
@@ -228,6 +248,7 @@ export function isJobHeartbeatAlive(waitDir: string, jobId: string): boolean {
 export class WaitBridge {
   private readonly waitDir: string;
   private readonly jobsDir: string;
+  private readonly waitersDir: string;
   private readonly scriptPath: string;
   private readonly hbFile: string;
   private readonly hbPath: string;
@@ -238,6 +259,7 @@ export class WaitBridge {
   constructor(waitDir = defaultWaitDir()) {
     this.waitDir = waitDir;
     this.jobsDir = path.join(waitDir, "jobs");
+    this.waitersDir = path.join(waitDir, "waiters");
     this.scriptPath = path.join(waitDir, "wait.mjs");
     this.hbFile = `supervisor-${process.pid}.hb`;
     this.hbPath = path.join(waitDir, this.hbFile);
@@ -252,6 +274,7 @@ export class WaitBridge {
       }
       fs.chmodSync(waitDir, 0o700);
       fs.mkdirSync(this.jobsDir, { recursive: true, mode: 0o700 });
+      fs.mkdirSync(this.waitersDir, { recursive: true, mode: 0o700 });
       this.atomicWrite(this.scriptPath, WAIT_SCRIPT);
       this.ready = true;
     } catch (err) { console.error("[commandcodex] wait bridge setup failed:", err); }
@@ -356,6 +379,15 @@ export class WaitBridge {
           if (Date.now() - fs.statSync(file).mtimeMs > 86400_000) fs.unlinkSync(file);
         } catch { /* Ignore concurrent cleanup races. */ }
       }
+      try {
+        for (const name of fs.readdirSync(this.waitersDir)) {
+          if (!name.endsWith(".json") && !name.endsWith(".tmp")) continue;
+          const file = path.join(this.waitersDir, name);
+          try {
+            if (Date.now() - fs.statSync(file).mtimeMs > 86400_000) fs.unlinkSync(file);
+          } catch { /* Ignore concurrent cleanup races. */ }
+        }
+      } catch { /* Ignore missing waiters directory. */ }
     } catch (err) { console.error("[commandcodex] wait bridge write failed:", err); }
   }
 }

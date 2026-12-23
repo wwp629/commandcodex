@@ -9,6 +9,7 @@ export interface JsonlSnapshot {
   lastReconnectError?: string;
   sessionId?: string;
   usage?: TokenUsage;
+  turnUsage?: TokenUsage;
   lastAgentMessage?: string;
   commandsRun: string[];
   filesTouched: string[];
@@ -130,6 +131,37 @@ function parseUsage(raw: unknown): TokenUsage | undefined {
   };
 }
 
+function parseAgyUsage(raw: unknown): TokenUsage | undefined {
+  const rec = asRecord(raw);
+  if (!rec) return undefined;
+  const uncachedInput = asNumber(rec.input_tokens);
+  const cacheRead =
+    asNumber(rec.cache_read_tokens) ??
+    asNumber(rec.cache_read_input_tokens);
+  const cachedDirect = asNumber(rec.cached_input_tokens);
+  const output = asNumber(rec.output_tokens);
+  if (
+    uncachedInput === undefined &&
+    cacheRead === undefined &&
+    cachedDirect === undefined &&
+    output === undefined
+  ) {
+    return undefined;
+  }
+  if (cacheRead !== undefined) {
+    return {
+      input_tokens: (uncachedInput ?? 0) + cacheRead,
+      cached_input_tokens: cacheRead,
+      output_tokens: output,
+    };
+  }
+  return {
+    input_tokens: uncachedInput,
+    cached_input_tokens: cachedDirect,
+    output_tokens: output,
+  };
+}
+
 /**
  * Tolerant, duck-typed JSONL stream parser.
  * Never throws on malformed lines or future CLI schema changes.
@@ -154,6 +186,8 @@ export class JsonlStreamParser {
   private readonly pendingBwrapCommands = new Map<string, "single" | "compound">();
   private readonly pendingToolCommands = new Map<string, string>();
   private readonly pendingToolFiles = new Map<string, string[]>();
+  private readonly assistantMessageUsages = new Map<string, TokenUsage>();
+  private anonAssistantMsgSeq = 0;
   private readonly agyResponseByStep = new Map<number, string>();
   private isolatedBwrapConfirmed = false;
   private turnFailed = false;
@@ -391,6 +425,12 @@ export class JsonlStreamParser {
     }
 
     if (type === "assistant" && Array.isArray(assistantContent)) {
+      const msgObj = asRecord(obj.message);
+      const msgUsage = parseUsage(msgObj?.usage);
+      if (msgUsage) {
+        const msgId = asString(msgObj?.id) ?? `anon-${++this.anonAssistantMsgSeq}`;
+        this.assistantMessageUsages.set(msgId, msgUsage);
+      }
       return this.parseCodeBuddyAssistant(obj, assistantContent, timestamp);
     }
 
@@ -643,7 +683,7 @@ export class JsonlStreamParser {
       const su = asRecord(obj.step_update);
       const sid = asString(su?.conversation_id);
       if (sid) this.sessionId = sid;
-      const stepUsage = parseUsage(su?.usage);
+      const stepUsage = parseAgyUsage(su?.usage);
       if (stepUsage) this.usage = stepUsage;
       const stepType = asString(su?.step_type);
       const state = asString(su?.state);
@@ -680,10 +720,114 @@ export class JsonlStreamParser {
         };
       }
       if (stepType && /tool/i.test(stepType)) {
-        const toolName = asString(su?.tool_name) ?? asString(su?.name);
-        const cmd = asString(su?.command);
-        if (toolName || cmd) {
-          pushBounded(this.recentActivity, `tool: ${(cmd ?? toolName!).slice(0, 140)}`, MAX_ACTIVITY);
+        const stepIdx = asNumber(su?.step_index);
+        const itemId = stepIdx !== undefined ? `agy-step:${stepIdx}` : undefined;
+        const toolInfo = asRecord(su?.tool_info);
+        const params = asRecord(toolInfo?.parameters);
+        const toolName = asString(su?.tool_name) ?? asString(toolInfo?.name) ?? asString(su?.name);
+        const hasToolError = state === "ERROR" || Boolean(toolInfo?.error);
+        const isDone = state === "DONE" || hasToolError;
+        const rawCmd = asString(params?.CommandLine) ?? asString(su?.command);
+        if (toolName === "run_command" || rawCmd !== undefined) {
+          if (!isDone) {
+            if (rawCmd && itemId) {
+              this.setBoundedPending(this.pendingToolCommands, itemId, rawCmd);
+              const bwrap = classifyIsolatedBwrap(rawCmd);
+              if (bwrap) this.setBoundedPending(this.pendingBwrapCommands, itemId, bwrap);
+              else this.pendingBwrapCommands.delete(itemId);
+            }
+            if (rawCmd) {
+              pushBounded(this.recentActivity, `cmd: ${this.formatCommandLabel(rawCmd).slice(0, 140)}`, MAX_ACTIVITY);
+            }
+            return {
+              kind: "command",
+              timestamp,
+              itemId,
+              sessionId: sid,
+              usage: stepUsage,
+              command: rawCmd,
+              status: "in_progress",
+              raw: obj,
+            };
+          }
+          const priorCmd = itemId ? this.pendingToolCommands.get(itemId) : undefined;
+          if (itemId) this.pendingToolCommands.delete(itemId);
+          const cmd = priorCmd && (!rawCmd || (rawCmd.endsWith("…") && !priorCmd.endsWith("…")))
+            ? priorCmd
+            : (rawCmd ?? priorCmd);
+          const outText = asString(toolInfo?.output) ?? "";
+          const metaExit = asNumber(toolInfo?.exit_code) ?? asNumber(su?.exit_code);
+          const textExitMatch = /(?:^|\n)Command exited with code (-?\d+)\b/.exec(outText);
+          const exitCode = metaExit ?? (textExitMatch ? Number(textExitMatch[1]) : undefined);
+          const bwrap = (itemId ? this.pendingBwrapCommands.get(itemId) : undefined) ?? (cmd ? classifyIsolatedBwrap(cmd) : undefined);
+          if (itemId) this.pendingBwrapCommands.delete(itemId);
+          if (bwrap && confirmedIsolatedBwrap(bwrap, exitCode, outText)) {
+            this.isolatedBwrapConfirmed = true;
+          }
+          if (cmd) {
+            const label = this.formatCommandLabel(cmd, exitCode);
+            pushUniqueBounded(this.commandsRun, label, MAX_COMMANDS);
+            pushBounded(this.recentActivity, `cmd: ${label.slice(0, 140)}`, MAX_ACTIVITY);
+          }
+          return {
+            kind: "command",
+            timestamp,
+            itemId,
+            sessionId: sid,
+            usage: stepUsage,
+            command: cmd,
+            ...(exitCode !== undefined ? { exitCode } : {}),
+            status: hasToolError ? "failed" : "completed",
+            raw: obj,
+          };
+        }
+        if (
+          toolName === "edit_file" ||
+          toolName === "write_file" ||
+          toolName === "write_to_file" ||
+          toolName === "replace_file_content" ||
+          toolName === "multi_replace_file_content"
+        ) {
+          const fp =
+            asString(params?.Path) ??
+            asString(params?.TargetFile) ??
+            asString(params?.file_path) ??
+            asString(params?.path);
+          if (!isDone) {
+            if (fp && itemId) {
+              this.setBoundedPending(this.pendingToolFiles, itemId, [fp]);
+            }
+            return {
+              kind: "file_change",
+              timestamp,
+              itemId,
+              sessionId: sid,
+              usage: stepUsage,
+              files: fp ? [fp] : [],
+              status: "in_progress",
+              raw: obj,
+            };
+          }
+          const priorFiles = itemId ? (this.pendingToolFiles.get(itemId) ?? []) : [];
+          if (itemId) this.pendingToolFiles.delete(itemId);
+          const files = [...new Set([...priorFiles, ...(fp ? [fp] : [])])];
+          if (!hasToolError && files.length) {
+            for (const f of files) this.filesTouched.add(f);
+            pushBounded(this.recentActivity, `files: ${files.join(", ").slice(0, 140)}`, MAX_ACTIVITY);
+          }
+          return {
+            kind: "file_change",
+            timestamp,
+            itemId,
+            sessionId: sid,
+            usage: stepUsage,
+            files,
+            status: hasToolError ? "failed" : "completed",
+            raw: obj,
+          };
+        }
+        if (toolName) {
+          pushBounded(this.recentActivity, `tool: ${toolName.slice(0, 140)}`, MAX_ACTIVITY);
         }
       }
       return { kind: "unknown", timestamp, sessionId: sid, usage: stepUsage, status: state, raw: obj };
@@ -692,7 +836,7 @@ export class JsonlStreamParser {
     const res = asRecord(obj.result);
     const sid = asString(res?.conversation_id);
     if (sid) this.sessionId = sid;
-    const resUsage = parseUsage(res?.usage);
+    const resUsage = parseAgyUsage(res?.usage);
     if (resUsage) this.usage = resUsage;
     const status = asString(res?.status);
     const response = asString(res?.response);
@@ -701,6 +845,21 @@ export class JsonlStreamParser {
       if (!this.lastAgentMessage?.trim() && response?.trim()) {
         this.lastAgentMessage = response;
         this.latestAgentMessageTruncated = false;
+      }
+      const deniedActions = Array.isArray(res?.denied_actions) ? res.denied_actions : [];
+      if (!this.lastAgentMessage?.trim() && !response?.trim() && deniedActions.length > 0) {
+        const names = deniedActions
+          .map((item) => {
+            const rec = asRecord(item);
+            return asString(rec?.action) ?? asString(rec?.display_name) ?? asString(item) ?? "unknown";
+          })
+          .join(", ");
+        this.warnings.add("agy_headless_permission_denied");
+        pushBounded(
+          this.errors,
+          `AGY headless mode denied tool permission (${names}) and produced empty output`,
+          MAX_ERRORS,
+        );
       }
       pushBounded(this.recentActivity, "turn completed", MAX_ACTIVITY);
       return {
@@ -854,11 +1013,51 @@ export class JsonlStreamParser {
   }
 
   getSnapshot(): JsonlSnapshot {
+    let turnUsage: TokenUsage | undefined;
+    if (this.assistantMessageUsages.size > 0) {
+      let input = 0;
+      let cached = 0;
+      let output = 0;
+      let hasInput = false;
+      let hasCached = false;
+      let hasOutput = false;
+      let invalid = false;
+      for (const u of this.assistantMessageUsages.values()) {
+        if (u.input_tokens !== undefined) {
+          if (!Number.isFinite(u.input_tokens) || u.input_tokens < 0) { invalid = true; break; }
+          input += u.input_tokens;
+          hasInput = true;
+        }
+        if (u.cached_input_tokens !== undefined) {
+          if (!Number.isFinite(u.cached_input_tokens) || u.cached_input_tokens < 0) { invalid = true; break; }
+          cached += u.cached_input_tokens;
+          hasCached = true;
+        }
+        if (u.output_tokens !== undefined) {
+          if (!Number.isFinite(u.output_tokens) || u.output_tokens < 0) { invalid = true; break; }
+          output += u.output_tokens;
+          hasOutput = true;
+        }
+      }
+      if (!invalid) {
+        const sum: TokenUsage = {
+          ...(hasInput ? { input_tokens: input } : {}),
+          ...(hasCached ? { cached_input_tokens: cached } : {}),
+          ...(hasOutput ? { output_tokens: output } : {}),
+        };
+        const hasPositive = (sum.input_tokens ?? 0) > 0 || (sum.cached_input_tokens ?? 0) > 0 || (sum.output_tokens ?? 0) > 0;
+        const cacheOk = sum.input_tokens === undefined || sum.cached_input_tokens === undefined || sum.cached_input_tokens <= sum.input_tokens;
+        if (hasPositive && cacheOk) {
+          turnUsage = sum;
+        }
+      }
+    }
     return {
       reconnectCount: this.reconnectCount,
       lastReconnectError: this.lastReconnectError,
       sessionId: this.sessionId,
       usage: this.usage,
+      ...(turnUsage ? { turnUsage } : {}),
       lastAgentMessage: this.lastAgentMessage ?? this.fallbackAgentMessage,
       commandsRun: [...this.commandsRun],
       filesTouched: [...this.filesTouched],

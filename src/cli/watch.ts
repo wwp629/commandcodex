@@ -7,14 +7,14 @@ import { StringDecoder } from "node:string_decoder";
 import { resolveGitRootSync } from "../git/inspector.js";
 import { activityFields } from "../jobs/activity.js";
 import { isJobHeartbeatAlive, readTerminalWaitBrief } from "../jobs/wait-bridge.js";
-import { buildAugmentedEnv, defaultWaitDir, loadRolesConfig, readCodexConfigDefaults, saveRoleConfig, WORKER_ROLES } from "../config.js";
+import { buildAugmentedEnv, defaultWaitDir, loadRolesConfig, readCodexConfigDefaults, saveRoleConfig, saveRolePreset, useRolePreset, WORKER_ROLES } from "../config.js";
 import type { DriverRegistry } from "../drivers/driver.js";
 import { JsonlStreamParser } from "../drivers/jsonl-parser.js";
 import { createDriverRegistry } from "../drivers/registry.js";
 import { BindingStore } from "../store/binding-store.js";
 import { isDarwinNativeProbeAvailable, isProcessAlive, isProcessGroupAlive } from "../store/process-identity.js";
 import { RunStore, aggregateConversationUsage, historyRow } from "../store/run-store.js";
-import type { AppConfig, ConversationUsageStats, JobBrief, JobMeta, ParsedEvent, ReasoningEffort, SessionBinding, WorkerRole } from "../types.js";
+import type { AppConfig, ConversationUsageStats, JobBrief, JobMeta, ParsedEvent, PermissionMode, ReasoningEffort, SessionBinding, WorkerRole } from "../types.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -592,6 +592,8 @@ export async function runDoctor(
   const pluginDir = path.join(os.homedir(), ".gemini", "config", "plugins", "commandcodex");
   const pluginFile = path.join(pluginDir, "plugin.json");
   const mcpConfigFile = path.join(pluginDir, "mcp_config.json");
+  const installMetaFile = path.join(pluginDir, "hooks", "install-meta.json");
+  let mcpHostMode: "plugin" | "external" | "missing" = "missing";
   let repoVersion: string | null = null;
   let pluginVersion: string | null = null;
   let mcpEntrypoint: string | null = null;
@@ -605,18 +607,40 @@ export async function runDoctor(
   try {
     const mcpCfg = JSON.parse(fs.readFileSync(mcpConfigFile, "utf8"));
     const srv = mcpCfg?.mcpServers?.commandcodex;
-    if (Array.isArray(srv?.args) && typeof srv.args[0] === "string") {
-      mcpEntrypoint = srv.args[0];
-      mcpEntrypointExists = fs.existsSync(srv.args[0]);
-    }
-    if (srv?.env && typeof srv.env === "object" && !Array.isArray(srv.env)) {
-      const keys = Object.keys(srv.env).sort();
-      installedMcpEnvKeys = keys.length ? keys : null;
-      installedMcpEnv = Object.fromEntries(keys
-        .filter((key) => DIAGNOSTIC_MCP_ENV_KEYS.has(key) && typeof srv.env[key] === "string")
-        .map((key) => [key, srv.env[key]]));
+    if (srv && typeof srv === "object" && !Array.isArray(srv)) {
+      mcpHostMode = "plugin";
+      if (Array.isArray(srv.args) && typeof srv.args[0] === "string") {
+        mcpEntrypoint = srv.args[0];
+        mcpEntrypointExists = fs.existsSync(srv.args[0]);
+      }
+      if (srv.env && typeof srv.env === "object" && !Array.isArray(srv.env)) {
+        const keys = Object.keys(srv.env).sort();
+        installedMcpEnvKeys = keys.length ? keys : null;
+        installedMcpEnv = Object.fromEntries(keys
+          .filter((key) => DIAGNOSTIC_MCP_ENV_KEYS.has(key) && typeof srv.env[key] === "string")
+          .map((key) => [key, srv.env[key]]));
+      }
     }
   } catch {}
+  if (mcpHostMode !== "plugin") {
+    try {
+      const meta = JSON.parse(fs.readFileSync(installMetaFile, "utf8"));
+      if (meta?.mcp_mode === "external") {
+        mcpHostMode = "external";
+        if (typeof meta.mcp_entrypoint === "string") {
+          mcpEntrypoint = meta.mcp_entrypoint;
+          mcpEntrypointExists = fs.existsSync(meta.mcp_entrypoint);
+        }
+        if (meta.env && typeof meta.env === "object" && !Array.isArray(meta.env)) {
+          const keys = Object.keys(meta.env).sort();
+          installedMcpEnvKeys = keys.length ? keys : null;
+          installedMcpEnv = Object.fromEntries(keys
+            .filter((key) => DIAGNOSTIC_MCP_ENV_KEYS.has(key) && typeof meta.env[key] === "string")
+            .map((key) => [key, meta.env[key]]));
+        }
+      }
+    } catch {}
+  }
 
   let agyVersion = "not found";
   let agyOk = false;
@@ -647,6 +671,7 @@ export async function runDoctor(
     plugin_installed: fs.existsSync(pluginFile),
     plugin_version: pluginVersion,
     plugin_version_match: pluginVersion !== null && pluginVersion === repoVersion,
+    mcp_host_mode: mcpHostMode,
     mcp_entrypoint: mcpEntrypoint,
     mcp_entrypoint_exists: mcpEntrypointExists,
     installed_mcp_env_keys: installedMcpEnvKeys,
@@ -678,6 +703,7 @@ export async function runDoctor(
 }
 
 const VALID_EFFORTS = new Set<ReasoningEffort>(["low", "medium", "high", "xhigh", "max"]);
+const VALID_PERMISSION_MODES = new Set<PermissionMode>(["inherit", "read-only", "workspace-write", "bypass"]);
 
 /**
  * Inspect or update ~/.commandcodex/config.json role model routing (`commandcodex config ...`).
@@ -694,10 +720,74 @@ export function runConfigCli(config: AppConfig, argv: string[]): number {
     console.log(JSON.stringify({
       config_file: loaded.path,
       exists: loaded.exists,
+      ...(loaded.activePreset ? { active_preset: loaded.activePreset } : {}),
+      preset_names: Object.keys(loaded.presets),
       roles: loaded.roles,
       ...(loaded.error ? { error: loaded.error } : {}),
     }, null, 2));
     return loaded.error ? 1 : 0;
+  }
+
+  if (sub === "presets") {
+    if (argv.length > 1) {
+      console.error("Usage: commandcodex config presets");
+      return 1;
+    }
+    const loaded = loadRolesConfig(configFile);
+    console.log(JSON.stringify({
+      config_file: loaded.path,
+      ...(loaded.activePreset ? { active_preset: loaded.activePreset } : {}),
+      presets: loaded.presets,
+      ...(loaded.error ? { error: loaded.error } : {}),
+    }, null, 2));
+    return loaded.error ? 1 : 0;
+  }
+
+  if (sub === "use") {
+    const presetArg = argv.slice(1).join(" ").trim();
+    if (!presetArg || argv.length !== 2) {
+      console.error("Usage: commandcodex config use <preset>");
+      return 1;
+    }
+    try {
+      const updated = useRolePreset(configFile, presetArg);
+      console.log(JSON.stringify({
+        config_file: updated.path,
+        active_preset: updated.activePreset,
+        roles: updated.roles,
+      }, null, 2));
+      return 0;
+    } catch (err) {
+      console.error(err instanceof Error ? err.message : String(err));
+      return 1;
+    }
+  }
+
+  if (sub === "save-preset") {
+    const parsed = parseArgs({
+      args: argv.slice(1),
+      allowPositionals: true,
+      options: {
+        description: { type: "string" },
+      },
+    });
+    const [nameArg, ...rest] = parsed.positionals;
+    if (rest.length > 0 || !nameArg?.trim()) {
+      console.error("Usage: commandcodex config save-preset <name> [--description <text>]");
+      return 1;
+    }
+    try {
+      const updated = saveRolePreset(configFile, nameArg.trim(), parsed.values.description?.trim());
+      console.log(JSON.stringify({
+        config_file: updated.path,
+        ...(updated.activePreset ? { active_preset: updated.activePreset } : {}),
+        presets: updated.presets,
+      }, null, 2));
+      return 0;
+    } catch (err) {
+      console.error(err instanceof Error ? err.message : String(err));
+      return 1;
+    }
   }
 
   if (sub === "set") {
@@ -708,16 +798,18 @@ export function runConfigCli(config: AppConfig, argv: string[]): number {
         worker: { type: "string" },
         effort: { type: "string" },
         profile: { type: "string" },
+        "permission-mode": { type: "string" },
         "fallback-model": { type: "string" },
         "fallback-worker": { type: "string" },
         "fallback-effort": { type: "string" },
         "fallback-profile": { type: "string" },
+        "fallback-permission-mode": { type: "string" },
         "clear-fallback": { type: "boolean" },
       },
     });
     const [roleArg, modelArg, ...rest] = parsed.positionals;
     if (rest.length > 0 || !roleArg || !modelArg?.trim() || !WORKER_ROLES.includes(roleArg as WorkerRole)) {
-      console.error("Usage: commandcodex config set <review|execute|fast> <model> [--worker <name>] [--effort <low|medium|high|xhigh|max>] [--profile <name>] [--fallback-model <m>] [--fallback-worker <w>] [--fallback-effort <e>] [--fallback-profile <p>] [--clear-fallback]");
+      console.error("Usage: commandcodex config set <review|execute|fast> <model> [--worker <name>] [--effort <low|medium|high|xhigh|max>] [--profile <name>] [--permission-mode <inherit|read-only|workspace-write|bypass>] [--fallback-model <m>] [--fallback-worker <w>] [--fallback-effort <e>] [--fallback-profile <p>] [--fallback-permission-mode <mode>] [--clear-fallback]");
       return 1;
     }
     const worker = parsed.values.worker?.trim();
@@ -733,6 +825,11 @@ export function runConfigCli(config: AppConfig, argv: string[]): number {
     const profile = parsed.values.profile?.trim();
     if (parsed.values.profile !== undefined && !profile) {
       console.error("Invalid --profile: must not be empty");
+      return 1;
+    }
+    const permissionMode = parsed.values["permission-mode"]?.trim();
+    if (parsed.values["permission-mode"] !== undefined && (!permissionMode || !VALID_PERMISSION_MODES.has(permissionMode as PermissionMode))) {
+      console.error(`Invalid --permission-mode "${permissionMode ?? ""}". Expected one of: inherit, read-only, workspace-write, bypass`);
       return 1;
     }
     const fallbackModel = parsed.values["fallback-model"]?.trim();
@@ -755,11 +852,17 @@ export function runConfigCli(config: AppConfig, argv: string[]): number {
       console.error("Invalid --fallback-profile: must not be empty");
       return 1;
     }
+    const fallbackPermissionMode = parsed.values["fallback-permission-mode"]?.trim();
+    if (parsed.values["fallback-permission-mode"] !== undefined && (!fallbackPermissionMode || !VALID_PERMISSION_MODES.has(fallbackPermissionMode as PermissionMode))) {
+      console.error(`Invalid --fallback-permission-mode "${fallbackPermissionMode ?? ""}". Expected one of: inherit, read-only, workspace-write, bypass`);
+      return 1;
+    }
     const hasFallbackFlag =
       parsed.values["fallback-model"] !== undefined ||
       parsed.values["fallback-worker"] !== undefined ||
       parsed.values["fallback-effort"] !== undefined ||
-      parsed.values["fallback-profile"] !== undefined;
+      parsed.values["fallback-profile"] !== undefined ||
+      parsed.values["fallback-permission-mode"] !== undefined;
     if (parsed.values["clear-fallback"] && hasFallbackFlag) {
       console.error("Cannot combine --clear-fallback with --fallback-* options");
       return 1;
@@ -775,6 +878,7 @@ export function runConfigCli(config: AppConfig, argv: string[]): number {
         ...(fallbackModel !== undefined ? { model: fallbackModel } : {}),
         ...(fallbackEffort !== undefined ? { reasoning_effort: fallbackEffort as ReasoningEffort } : {}),
         ...(fallbackProfile !== undefined ? { profile: fallbackProfile } : {}),
+        ...(fallbackPermissionMode !== undefined ? { permission_mode: fallbackPermissionMode as PermissionMode } : {}),
       };
       if (!mergedFallback.worker && !mergedFallback.model) {
         console.error("Fallback configuration must specify at least --fallback-worker or --fallback-model");
@@ -784,11 +888,15 @@ export function runConfigCli(config: AppConfig, argv: string[]): number {
     } else {
       nextFallback = existingRole?.fallback ? { ...existingRole.fallback } : undefined;
     }
+    const nextPermissionMode = permissionMode !== undefined
+      ? (permissionMode as PermissionMode)
+      : existingRole?.permission_mode;
     const updated = saveRoleConfig(configFile, roleArg as WorkerRole, {
       ...(worker !== undefined ? { worker } : {}),
       model: modelArg.trim(),
       ...(effort !== undefined ? { reasoning_effort: effort as ReasoningEffort } : {}),
       ...(profile !== undefined ? { profile } : {}),
+      ...(nextPermissionMode !== undefined ? { permission_mode: nextPermissionMode } : {}),
       ...(nextFallback ? { fallback: nextFallback } : {}),
     });
     console.log(JSON.stringify({
@@ -814,6 +922,6 @@ export function runConfigCli(config: AppConfig, argv: string[]): number {
     return 0;
   }
 
-  console.error("Usage: commandcodex config [show | set <review|execute|fast> <model> [--worker <name>] [--effort <effort>] [--profile <name>] [--fallback-model <m>] [--fallback-worker <w>] [--fallback-effort <e>] [--fallback-profile <p>] [--clear-fallback] | unset <review|execute|fast>]");
+  console.error("Usage: commandcodex config [show | presets | use <preset> | save-preset <name> [--description <text>] | set <review|execute|fast> <model> [--worker <name>] [--effort <effort>] [--profile <name>] [--permission-mode <mode>] [--fallback-model <m>] [--fallback-worker <w>] [--fallback-effort <e>] [--fallback-profile <p>] [--fallback-permission-mode <mode>] [--clear-fallback] | unset <review|execute|fast>]");
   return 1;
 }

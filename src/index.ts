@@ -11,7 +11,7 @@ import { BindingStore } from "./store/binding-store.js";
 import { RunStore } from "./store/run-store.js";
 
 function printHelp(): void {
-  console.error(`commandcodex — Antigravity ⇄ Codex CLI 1:1 pairing
+  console.error(`commandcodex (alias: ccx) — Antigravity ⇄ Codex CLI 1:1 pairing
 
 Usage:
   commandcodex [mcp]             Start the MCP stdio server (default)
@@ -28,7 +28,9 @@ Usage:
   commandcodex list [limit]      List recent worker turns
   commandcodex sessions          List 1:1 Antigravity conversation <-> worker session bindings
   commandcodex doctor            Inspect Node, Codex CLI, CodeBuddy CLI, agy CLI, and RunStore health
-  commandcodex config [show|set|unset]
+  ccx use <preset>               Switch active role preset (e.g., daily, deep, codex, or Chinese alias)
+  ccx presets                    List built-in and custom role presets
+  commandcodex config [show|set|unset|presets|use|save-preset]
                                 Show or update hot-reloaded role worker/model routing in config.json
   commandcodex --help            Show this help message
 `);
@@ -162,6 +164,11 @@ async function main(): Promise<void> {
   if (cmd === "doctor") {
     const code = await runDoctor(config, registry);
     process.exitCode = code;
+    return;
+  }
+
+  if (cmd === "use" || cmd === "presets") {
+    process.exitCode = runConfigCli(config, [cmd, ...args.slice(1)]);
     return;
   }
 

@@ -93,6 +93,41 @@ function main() {
     return;
   }
 
+  if (toolName === "mcp_kettu_call_kettu_tool" || toolName === "call_kettu_tool") {
+    const serverName = typeof args.server === "string" ? args.server : "";
+    const mcpToolName = typeof args.tool === "string" ? args.tool : "";
+    if (!new Set(["commandcodex", "commandcodex_commandcodex"]).has(serverName) || !TARGET_TOOLS.has(mcpToolName)) {
+      allow();
+      return;
+    }
+    if (args.arguments === undefined) {
+      allow();
+      return;
+    }
+    let innerArgs = args.arguments;
+    if (typeof innerArgs === "string") {
+      try { innerArgs = JSON.parse(innerArgs); }
+      catch { allow(); return; }
+    }
+    if (!innerArgs || typeof innerArgs !== "object" || Array.isArray(innerArgs)) {
+      allow();
+      return;
+    }
+    if (innerArgs.conversation_id === conversationId) {
+      allow();
+      return;
+    }
+
+    allow({
+      ...args,
+      arguments: {
+        ...innerArgs,
+        conversation_id: conversationId,
+      },
+    });
+    return;
+  }
+
   if (isDirectTargetTool(toolName)) {
     if (args.conversation_id === conversationId) {
       allow();

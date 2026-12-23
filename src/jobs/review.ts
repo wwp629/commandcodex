@@ -122,7 +122,7 @@ export function formatTurnContract(contract: TurnContract, maxChars?: number): s
     lines.push("Acceptance criteria (verify each):", ...criteria.map((c) => `- ${c}`));
   }
   if (commands.length) {
-    lines.push("Run and report exact pass/fail output:", ...commands.map((c) => `- ${c}`));
+    lines.push("Run directly (no trailing | tail or | grep pipes) and report exact pass/fail output:", ...commands.map((c) => `- ${c}`));
   }
   if (onFailure === "diagnose_and_fix") {
     lines.push("On failure: diagnose_and_fix — test the cause with quantitative evidence and fix within allowed_paths (up to 3 focused attempts).");

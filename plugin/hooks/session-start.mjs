@@ -22,11 +22,24 @@ function loadPluginMcpEnv() {
   try {
     const cfgPath = fileURLToPath(new URL("../mcp_config.json", import.meta.url));
     const parsed = JSON.parse(fs.readFileSync(cfgPath, "utf8"));
-    const env = parsed?.mcpServers?.commandcodex?.env;
-    return env && typeof env === "object" && !Array.isArray(env) ? env : {};
+    const srv = parsed?.mcpServers?.commandcodex;
+    if (srv && typeof srv === "object" && !Array.isArray(srv)) {
+      const env = srv.env;
+      return env && typeof env === "object" && !Array.isArray(env) ? env : {};
+    }
   } catch {
-    return {};
+    // Fall back to external MCP host metadata when plugin mcp_config.json is absent or invalid.
   }
+  try {
+    const metaPath = fileURLToPath(new URL("./install-meta.json", import.meta.url));
+    const meta = JSON.parse(fs.readFileSync(metaPath, "utf8"));
+    if (meta?.mcp_mode === "external" && meta?.env && typeof meta.env === "object" && !Array.isArray(meta.env)) {
+      return meta.env;
+    }
+  } catch {
+    // No external install metadata present.
+  }
+  return {};
 }
 
 function readEnv(name, fallbackEnv) {

@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { expandHome } from "../config.js";
-import type { ConversationGuardState } from "../types.js";
+import type { ConversationGuardState, RateLimitCooldownEntry, SessionRoutingState } from "../types.js";
 import { withFileLock } from "./file-lock.js";
 
 const SCOPED_LANE_RE = /^(.*)#lane:([a-z0-9][a-z0-9_-]{0,31})$/;
@@ -17,6 +17,15 @@ const EXEMPT_PATH_SEGMENTS = [
   "/var/folders/",
   "/private/var/folders/",
 ];
+
+/** Return true for JS/TS/ArkTS/JVM/Apple/Python/Go/Rust test files across conventions. */
+export function isManagedTestFile(canonPath: string): boolean {
+  const normalized = String(canonPath ?? "").replaceAll("\\", "/");
+  return (
+    /(?:^|\/)[^/]+[._-](?:test|tests|spec|specs)\.(?:[cm]?[jt]sx?|ets|java|kt|kts|m|mm|swift|py|go|rs)$/i.test(normalized) ||
+    /(?:^|\/)(?:test|tests|__tests__|androidTest|ohosTest|[A-Za-z0-9_.-]+Tests)\/(?:.*\/)?(?:[A-Za-z0-9_]*[a-z0-9])?(?:Test|Tests|Spec|Specs)\.(?:java|kt|kts|m|mm|swift|ets|[cm]?[jt]sx?)$/.test(normalized)
+  );
+}
 
 /** Resolve guard state directory from env or next to bindings.json. */
 export function resolveGuardDir(
@@ -185,17 +194,24 @@ export class GuardStore {
         usedLines = prevDp.used_lines;
       }
 
+      const effectiveMaxLines =
+        allowedFiles.length > 0 && allowedFiles.every(isManagedTestFile)
+          ? Math.max(maxLines, 80)
+          : maxLines;
+
       const next: ConversationGuardState = {
         conversation_id: conversationId,
         ...(validExisting?.turn_key ? { turn_key: validExisting.turn_key } : {}),
         ...(validExisting?.closeout_window ? { closeout_window: validExisting.closeout_window } : {}),
         ...(validExisting?.code_review_gate ? { code_review_gate: validExisting.code_review_gate } : {}),
+        ...(validExisting?.session_routing ? { session_routing: validExisting.session_routing } : {}),
+        ...(validExisting?.rate_limit_cooldowns ? { rate_limit_cooldowns: validExisting.rate_limit_cooldowns } : {}),
         direct_patch: {
           turn_key: undefined,
           cwd: canonCwd,
           allowed_files: allowedFiles,
           used_lines: usedLines,
-          max_lines: maxLines,
+          max_lines: effectiveMaxLines,
           granted_by: grantedBy,
           updated_at: now,
         },
@@ -244,14 +260,29 @@ export class GuardStore {
         ? [...new Set([...prevGate.changed_source_files, ...files])]
         : files;
       const effectiveRepoRoot = canonRepoRoot ?? (sameWorkspace ? prevCanonRoot : undefined);
+      const prevRequireReview = Boolean(
+        sameWorkspace &&
+        (prevGate as { require_review?: boolean } | undefined)?.require_review === true,
+      );
+
+      const { hostId, lane } = splitScopedConversation(conversationId);
+      let effectiveTurnKey = current?.turn_key;
+      if (!effectiveTurnKey && lane) {
+        const hostState = readJsonFile<ConversationGuardState>(this.fileFor(hostId));
+        if (hostState?.conversation_id === hostId && hostState.turn_key) {
+          effectiveTurnKey = hostState.turn_key;
+        }
+      }
 
       const next: ConversationGuardState = {
         conversation_id: conversationId,
-        ...(current?.turn_key ? { turn_key: current.turn_key } : {}),
+        ...(effectiveTurnKey ? { turn_key: effectiveTurnKey } : {}),
         ...(current?.direct_patch ? { direct_patch: current.direct_patch } : {}),
+        ...(current?.session_routing ? { session_routing: current.session_routing } : {}),
+        ...(current?.rate_limit_cooldowns ? { rate_limit_cooldowns: current.rate_limit_cooldowns } : {}),
         closeout_window: {
           send_job_id: info.sendJobId,
-          ...(current?.turn_key ? { turn_key: current.turn_key } : {}),
+          ...(effectiveTurnKey ? { turn_key: effectiveTurnKey } : {}),
           cwd: canonCwd,
           touched_files: [],
           used_lines: 0,
@@ -260,13 +291,14 @@ export class GuardStore {
         },
         code_review_gate: {
           needs_review: true,
+          ...(prevRequireReview ? { require_review: true } : {}),
           send_job_id: info.sendJobId,
           cwd: canonCwd,
           ...(effectiveRepoRoot ? { repo_root: effectiveRepoRoot } : {}),
           changed_source_files: mergedFiles,
           stop_reminded_job_id: undefined,
           updated_at: now,
-        },
+        } as ConversationGuardState["code_review_gate"],
         updated_at: now,
       };
       writeJsonAtomic(filePath, next);
@@ -366,5 +398,138 @@ export class GuardStore {
       writeJsonAtomic(filePath, next);
       return { cleared: false, remaining, state: next };
     });
+  }
+
+  getEffectiveSessionRouting(conversationId: string): SessionRoutingState | undefined {
+    const direct = this.get(conversationId)?.session_routing;
+    const { hostId, lane } = splitScopedConversation(conversationId);
+    if (!lane) return direct;
+    const host = this.get(hostId)?.session_routing;
+    if (!direct) return host;
+    if (!host) return direct;
+    if (direct.preset !== undefined) return direct;
+    return {
+      ...(host.preset ? { preset: host.preset } : {}),
+      roles: { ...(host.roles ?? {}), ...(direct.roles ?? {}) },
+      updated_at: direct.updated_at,
+    };
+  }
+
+  private cooldownKey(worker: string, model?: string): string {
+    return `${worker}::${model ?? "*"}`;
+  }
+
+  recordRateLimitCooldown(
+    conversationId: string,
+    opts: { worker: string; model?: string; ttlMs?: number; reason?: string },
+  ): RateLimitCooldownEntry {
+    const { hostId } = splitScopedConversation(conversationId);
+    const filePath = this.fileFor(hostId);
+    const ttlMs = opts.ttlMs ?? 30 * 60_000;
+    const key = this.cooldownKey(opts.worker, opts.model);
+    return withFileLock(`${filePath}.lock`, () => {
+      const nowMs = Date.now();
+      const now = new Date(nowMs).toISOString();
+      const entry: RateLimitCooldownEntry = {
+        worker: opts.worker,
+        ...(opts.model ? { model: opts.model } : {}),
+        hit_at: now,
+        expires_at: new Date(nowMs + ttlMs).toISOString(),
+        ...(opts.reason ? { reason: opts.reason } : {}),
+      };
+      const existing = readJsonFile<ConversationGuardState>(filePath);
+      const validExisting = existing?.conversation_id === hostId ? existing : undefined;
+      const nextCooldowns: Record<string, RateLimitCooldownEntry> = {};
+      for (const [k, v] of Object.entries(validExisting?.rate_limit_cooldowns ?? {})) {
+        if (Date.parse(v.expires_at) > nowMs) nextCooldowns[k] = v;
+      }
+      nextCooldowns[key] = entry;
+      const next: ConversationGuardState = {
+        ...(validExisting ?? { conversation_id: hostId, updated_at: now }),
+        conversation_id: hostId,
+        rate_limit_cooldowns: nextCooldowns,
+        updated_at: now,
+      };
+      writeJsonAtomic(filePath, next);
+      return entry;
+    });
+  }
+
+  getRateLimitCooldown(
+    conversationId: string,
+    worker: string,
+    model?: string,
+    nowMs = Date.now(),
+  ): RateLimitCooldownEntry | undefined {
+    const { hostId } = splitScopedConversation(conversationId);
+    const cooldowns = this.get(hostId)?.rate_limit_cooldowns;
+    if (!cooldowns) return undefined;
+    const entry = cooldowns[this.cooldownKey(worker, model)];
+    if (!entry) return undefined;
+    return Date.parse(entry.expires_at) > nowMs ? entry : undefined;
+  }
+
+  clearRateLimitCooldowns(conversationId: string, worker?: string): void {
+    const { hostId } = splitScopedConversation(conversationId);
+    const clearFile = (targetId: string) => {
+      const filePath = this.fileFor(targetId);
+      withFileLock(`${filePath}.lock`, () => {
+        const existing = readJsonFile<ConversationGuardState>(filePath);
+        const validExisting = existing?.conversation_id === targetId ? existing : undefined;
+        if (!validExisting?.rate_limit_cooldowns) return;
+        const now = new Date().toISOString();
+        const next: ConversationGuardState = { ...validExisting, updated_at: now };
+        if (worker === undefined) {
+          delete next.rate_limit_cooldowns;
+        } else {
+          const remaining: Record<string, RateLimitCooldownEntry> = {};
+          for (const [k, v] of Object.entries(validExisting.rate_limit_cooldowns)) {
+            if (v.worker !== worker) remaining[k] = v;
+          }
+          if (Object.keys(remaining).length > 0) next.rate_limit_cooldowns = remaining;
+          else delete next.rate_limit_cooldowns;
+        }
+        writeJsonAtomic(filePath, next);
+      });
+    };
+    clearFile(hostId);
+    if (hostId !== conversationId) {
+      clearFile(conversationId);
+    }
+  }
+
+  setSessionRouting(
+    conversationId: string,
+    updater: (prev?: SessionRoutingState) => SessionRoutingState | undefined,
+  ): ConversationGuardState | undefined {
+    const filePath = this.fileFor(conversationId);
+    const result = withFileLock(`${filePath}.lock`, () => {
+      const now = new Date().toISOString();
+      const existing = readJsonFile<ConversationGuardState>(filePath);
+      const validExisting = existing?.conversation_id === conversationId ? existing : undefined;
+      const updated = updater(validExisting?.session_routing);
+      if (!updated) {
+        if (!validExisting) return undefined;
+        const next: ConversationGuardState = { ...validExisting, updated_at: now };
+        delete next.session_routing;
+        delete next.rate_limit_cooldowns;
+        writeJsonAtomic(filePath, next);
+        return next;
+      }
+      const next: ConversationGuardState = {
+        ...(validExisting ?? { conversation_id: conversationId, updated_at: now }),
+        conversation_id: conversationId,
+        session_routing: updated,
+        updated_at: now,
+      };
+      delete next.rate_limit_cooldowns;
+      writeJsonAtomic(filePath, next);
+      return next;
+    });
+    const { hostId } = splitScopedConversation(conversationId);
+    if (hostId !== conversationId) {
+      this.clearRateLimitCooldowns(hostId);
+    }
+    return result;
   }
 }

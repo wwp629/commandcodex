@@ -9,13 +9,111 @@ const SCOPED_LANE_RE = /^(.*)#lane:([a-z0-9][a-z0-9_-]{0,31})$/;
 const SAFE_HOST_KEY_RE = /^[a-zA-Z0-9_-]{1,64}$/;
 const DIRECT_PATCH_TTL_MS = 5 * 60_000;
 const CLOSEOUT_TTL_MS = 30 * 60_000;
-const DIRECT_PATCH_BUDGET_LIMIT = 55;
 const CLOSEOUT_BUDGET_LIMIT = 35;
+const CLOSEOUT_TEST_FILE_LIMIT = 4;
+const CLOSEOUT_TEST_BUDGET_LIMIT = 85;
 const LOCK_STALE_MS = 30_000;
 const LOCK_TIMEOUT_MS = 3_000;
+const MCP_SERVERS = new Set(["commandcodex", "commandcodex_commandcodex"]);
+const DIRECT_WORKER_SEND_RE = /^(?:mcp_commandcodex(?:_commandcodex)?_)?worker_send$/;
+const LANE_NAME_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+
+function isManagedTestFile(canonPath) {
+  const normalized = String(canonPath ?? "").replaceAll("\\", "/");
+  return (
+    /(?:^|\/)[^/]+[._-](?:test|tests|spec|specs)\.(?:[cm]?[jt]sx?|ets|java|kt|kts|m|mm|swift|py|go|rs)$/i.test(normalized) ||
+    /(?:^|\/)(?:test|tests|__tests__|androidTest|ohosTest|[A-Za-z0-9_.-]+Tests)\/(?:.*\/)?(?:[A-Za-z0-9_]*[a-z0-9])?(?:Test|Tests|Spec|Specs)\.(?:java|kt|kts|m|mm|swift|ets|[cm]?[jt]sx?)$/.test(normalized)
+  );
+}
+
+function parseInnerObject(raw) {
+  let obj = raw;
+  if (typeof obj === "string") {
+    try { obj = JSON.parse(obj); } catch { return undefined; }
+  }
+  return obj && typeof obj === "object" && !Array.isArray(obj) ? obj : undefined;
+}
+
+function extractWorkerSendArgs(toolName, args) {
+  if (DIRECT_WORKER_SEND_RE.test(toolName)) {
+    return args && typeof args === "object" && !Array.isArray(args) ? args : undefined;
+  }
+  if (toolName === "call_mcp_tool") {
+    const server = typeof args.ServerName === "string" ? args.ServerName : "";
+    const tool = typeof args.ToolName === "string" ? args.ToolName : "";
+    if (!MCP_SERVERS.has(server) || tool !== "worker_send") return undefined;
+    return parseInnerObject(args.Arguments);
+  }
+  if (toolName === "mcp_kettu_call_kettu_tool" || toolName === "call_kettu_tool") {
+    const server = typeof args.server === "string" ? args.server : "";
+    const tool = typeof args.tool === "string" ? args.tool : "";
+    if (!MCP_SERVERS.has(server) || tool !== "worker_send") return undefined;
+    return parseInnerObject(args.arguments);
+  }
+  return undefined;
+}
+
+function applyCloseoutEdit(state, cw, cwCwd, canonTarget, changedLines, now) {
+  const isTestFile = isManagedTestFile(canonTarget);
+  if (isTestFile) {
+    const nextTestFiles = [...new Set([...(Array.isArray(cw.touched_test_files) ? cw.touched_test_files : []), canonTarget])];
+    const nextTestLines = (Number(cw.used_test_lines) || 0) + changedLines;
+    if (nextTestFiles.length > CLOSEOUT_TEST_FILE_LIMIT || nextTestLines > CLOSEOUT_TEST_BUDGET_LIMIT) {
+      return {
+        allowed: false,
+        exceededReason: `closeout test window exceeded (test files: ${nextTestFiles.length}/4, test lines: ${nextTestLines}/80+5 buffer)`,
+      };
+    }
+    state.closeout_window = {
+      ...cw,
+      touched_test_files: nextTestFiles,
+      used_test_lines: nextTestLines,
+    };
+  } else {
+    const nextFiles = [...new Set([...(Array.isArray(cw.touched_files) ? cw.touched_files : []), canonTarget])];
+    const nextLines = (Number(cw.used_lines) || 0) + changedLines;
+    if (nextFiles.length > 2 || nextLines > CLOSEOUT_BUDGET_LIMIT) {
+      return {
+        allowed: false,
+        exceededReason: `closeout window exceeded (files: ${nextFiles.length}/2, lines: ${nextLines}/30+5 buffer)`,
+      };
+    }
+    state.closeout_window = {
+      ...cw,
+      touched_files: nextFiles,
+      used_lines: nextLines,
+    };
+  }
+  const prevGate = state.code_review_gate;
+  if (prevGate && typeof prevGate === "object") {
+    const mergedChanged = [
+      ...new Set([...(Array.isArray(prevGate.changed_source_files) ? prevGate.changed_source_files : []), canonTarget]),
+    ];
+    const nextGate = {
+      ...prevGate,
+      needs_review: true,
+      require_review: true,
+      changed_source_files: mergedChanged,
+      updated_at: now,
+    };
+    delete nextGate.stop_reminded_job_id;
+    state.code_review_gate = nextGate;
+  } else {
+    state.code_review_gate = {
+      needs_review: true,
+      require_review: true,
+      send_job_id: cw.send_job_id,
+      cwd: cwCwd,
+      changed_source_files: [canonTarget],
+      updated_at: now,
+    };
+  }
+  state.updated_at = now;
+  return { allowed: true };
+}
 
 const USER_EXEMPTION_RE =
-  /直接修改|直接改|本地直改|不用派|不走\s*commandcodex|跳过审查|不用审查|skip\s+review|direct\s+edit/i;
+  /直接修改|直接改|本地直改|不用派|(?:不走|不用)\s*(?:commandcodex|ccx)(?![A-Za-z0-9_-])|跳过审查|不用审查|skip\s+review|direct\s+edit/i;
 
 const WRITE_TOOLS = new Set(["write_file", "write_to_file"]);
 const EDIT_TOOLS = new Set([
@@ -63,11 +161,24 @@ function loadPluginMcpEnv() {
   try {
     const cfgPath = fileURLToPath(new URL("../mcp_config.json", import.meta.url));
     const parsed = JSON.parse(fs.readFileSync(cfgPath, "utf8"));
-    const env = parsed?.mcpServers?.commandcodex?.env;
-    return env && typeof env === "object" && !Array.isArray(env) ? env : {};
+    const srv = parsed?.mcpServers?.commandcodex;
+    if (srv && typeof srv === "object" && !Array.isArray(srv)) {
+      const env = srv.env;
+      return env && typeof env === "object" && !Array.isArray(env) ? env : {};
+    }
   } catch {
-    return {};
+    // Fall back to external MCP host metadata when plugin mcp_config.json is absent or invalid.
   }
+  try {
+    const metaPath = fileURLToPath(new URL("./install-meta.json", import.meta.url));
+    const meta = JSON.parse(fs.readFileSync(metaPath, "utf8"));
+    if (meta?.mcp_mode === "external" && meta?.env && typeof meta.env === "object" && !Array.isArray(meta.env)) {
+      return meta.env;
+    }
+  } catch {
+    // No external install metadata present.
+  }
+  return {};
 }
 
 function readEnv(name, fallbackEnv) {
@@ -518,7 +629,7 @@ function handlePreTool(input, ctx) {
             cwd: canonicalizeGuardPath(cwd),
             allowed_files: canonFiles,
             used_lines: 0,
-            max_lines: 50,
+            max_lines: canonFiles.every(isManagedTestFile) ? 80 : 50,
             granted_by: "exit_plan_mode",
             updated_at: now,
           };
@@ -545,6 +656,59 @@ function handlePreTool(input, ctx) {
       };
     }
 
+    return { decision: "allow" };
+  }
+
+  const isMcpWrapper =
+    toolName === "call_mcp_tool" ||
+    toolName === "call_kettu_tool" ||
+    toolName === "mcp_kettu_call_kettu_tool";
+  const sendInnerArgs = extractWorkerSendArgs(toolName, args);
+  if (sendInnerArgs) {
+    if (currentTurnKey) {
+      const { hostId, lane: convLane } = splitScopedConversation(conversationId);
+      const hostKey = encodeHostKey(hostId);
+      const nowMs = Date.now();
+      const now = new Date(nowMs).toISOString();
+      const hostStateFile = path.join(guardDir, `${hostKey}.json`);
+      const hostLockFile = `${hostStateFile}.lock`;
+      try {
+        withGuardLock(hostLockFile, () => {
+          const existing = readJson(hostStateFile);
+          const { state } = refreshTurnState(existing, hostId, currentTurnKey, nowMs);
+          state.turn_key = currentTurnKey;
+          state.updated_at = now;
+          writeJsonAtomic(hostStateFile, state);
+        });
+      } catch {
+        // Fail-open: never block worker_send.
+      }
+      const rawLane = typeof sendInnerArgs.lane === "string" ? sendInnerArgs.lane.trim() : "";
+      const hasExplicitLane = rawLane.length > 0;
+      const effectiveLane = hasExplicitLane
+        ? (LANE_NAME_RE.test(rawLane) ? rawLane : undefined)
+        : convLane;
+      if (effectiveLane) {
+        const laneConvId = `${hostId}#lane:${effectiveLane}`;
+        const laneStateFile = path.join(guardDir, `${hostKey}__lane_${effectiveLane}.json`);
+        const laneLockFile = `${laneStateFile}.lock`;
+        try {
+          withGuardLock(laneLockFile, () => {
+            const existing = readJson(laneStateFile);
+            const { state } = refreshTurnState(existing, laneConvId, currentTurnKey, nowMs);
+            state.conversation_id = laneConvId;
+            state.turn_key = currentTurnKey;
+            state.updated_at = now;
+            writeJsonAtomic(laneStateFile, state);
+          });
+        } catch {
+          // Fail-open: never block worker_send.
+        }
+      }
+    }
+    return { decision: "allow" };
+  }
+  if (isMcpWrapper) {
     return { decision: "allow" };
   }
 
@@ -584,19 +748,105 @@ function handlePreTool(input, ctx) {
       nowMs - Date.parse(cw.opened_at) <= CLOSEOUT_TTL_MS;
     let cwExceededReason;
     if (cwValid) {
-      const nextFiles = [...new Set([...(Array.isArray(cw.touched_files) ? cw.touched_files : []), canonTarget])];
-      const nextLines = (Number(cw.used_lines) || 0) + changedLines;
-      if (nextFiles.length <= 2 && nextLines <= CLOSEOUT_BUDGET_LIMIT) {
-        state.closeout_window = {
-          ...cw,
-          touched_files: nextFiles,
-          used_lines: nextLines,
+      if (hasLiveJobForHost(splitScopedConversation(conversationId).hostId, mcpEnv)) {
+        return {
+          decision: "deny",
+          reason: "[commandcodex Orchestration Guard] Blocked closeout edit while a worker/review job is actively running for this conversation. Wait for the active job to finish before editing so the review gate cannot be bypassed.",
         };
-        state.updated_at = now;
+      }
+      const res = applyCloseoutEdit(state, cw, cwCwd, canonTarget, changedLines, now);
+      if (res.allowed) {
         writeJsonAtomic(stateFile, state);
         return { decision: "allow" };
       }
-      cwExceededReason = `closeout window exceeded (files: ${nextFiles.length}/2, lines: ${nextLines}/30+5 buffer)`;
+      cwExceededReason = res.exceededReason;
+    }
+
+    const { hostId, lane: activeLane } = splitScopedConversation(conversationId);
+    if (!cwValid && !activeLane) {
+      const hostKey = encodeHostKey(hostId);
+      const laneFileRe = new RegExp(`^${escapeRegex(hostKey)}__lane_[a-z0-9][a-z0-9_-]{0,31}\\.json$`);
+      let laneCandidates = [];
+      try {
+        laneCandidates = fs.readdirSync(guardDir)
+          .filter((name) => laneFileRe.test(name))
+          .map((name) => {
+            const laneFile = path.join(guardDir, name);
+            const snap = readJson(laneFile);
+            const openedMs = Date.parse(snap?.closeout_window?.opened_at ?? "");
+            return {
+              name,
+              laneFile,
+              hasCw: Boolean(snap?.closeout_window),
+              openedMs: Number.isFinite(openedMs) ? openedMs : -Infinity,
+            };
+          })
+          .filter((entry) => entry.hasCw)
+          .sort((a, b) => b.openedMs - a.openedMs);
+      } catch {
+        laneCandidates = [];
+      }
+
+      for (const candidate of laneCandidates) {
+        const laneLockFile = `${candidate.laneFile}.lock`;
+        const outcome = withGuardLock(laneLockFile, () => {
+          const laneState = readJson(candidate.laneFile);
+          if (
+            !laneState ||
+            typeof laneState !== "object" ||
+            typeof laneState.conversation_id !== "string" ||
+            !laneState.conversation_id.startsWith(`${hostId}#lane:`) ||
+            encodeConversationKey(laneState.conversation_id) !== path.basename(candidate.laneFile, ".json")
+          ) {
+            return { action: "skip" };
+          }
+          const laneCw = laneState.closeout_window;
+          const laneCwCwd =
+            laneCw !== undefined && typeof laneCw.cwd === "string" && laneCw.cwd.trim()
+              ? canonicalizeGuardPath(laneCw.cwd)
+              : undefined;
+          if (!laneCw || !laneCwCwd || !isInsideDir(canonTarget, laneCwCwd)) {
+            return { action: "skip" };
+          }
+          if (nowMs - Date.parse(laneCw.opened_at) > CLOSEOUT_TTL_MS) {
+            return { action: "skip" };
+          }
+          if (!currentTurnKey || laneCw.turn_key === undefined) {
+            return { action: "skip" };
+          }
+          if (laneCw.turn_key !== currentTurnKey) {
+            delete laneState.closeout_window;
+            laneState.updated_at = now;
+            writeJsonAtomic(candidate.laneFile, laneState);
+            return { action: "skip" };
+          }
+          if (hasLiveJobForHost(hostId, mcpEnv)) {
+            return { action: "deny_live" };
+          }
+          const res = applyCloseoutEdit(laneState, laneCw, laneCwCwd, canonTarget, changedLines, now);
+          if (res.allowed) {
+            writeJsonAtomic(candidate.laneFile, laneState);
+            return { action: "allow" };
+          }
+          return { action: "exceeded", reason: res.exceededReason };
+        });
+        if (outcome.action === "deny_live") {
+          return {
+            decision: "deny",
+            reason: "[commandcodex Orchestration Guard] Blocked closeout edit while a worker/review job is actively running for this conversation. Wait for the active job to finish before editing so the review gate cannot be bypassed.",
+          };
+        }
+        if (outcome.action === "allow") {
+          if (dirty) {
+            state.updated_at = now;
+            writeJsonAtomic(stateFile, state);
+          }
+          return { decision: "allow" };
+        }
+        if (outcome.action === "exceeded" && !cwExceededReason) {
+          cwExceededReason = outcome.reason;
+        }
+      }
     }
 
     const dp = state.direct_patch;
@@ -607,8 +857,13 @@ function handlePreTool(input, ctx) {
     if (dpValid) {
       const allowed = Array.isArray(dp.allowed_files) ? dp.allowed_files : [];
       if (allowed.includes(canonTarget)) {
+        const dpMaxLines =
+          allowed.length > 0 && allowed.every(isManagedTestFile)
+            ? Math.max(Number(dp.max_lines) || 50, 80)
+            : (Number(dp.max_lines) || 50);
+        const dpBudgetLimit = dpMaxLines + 5;
         const nextLines = (Number(dp.used_lines) || 0) + changedLines;
-        if (nextLines <= DIRECT_PATCH_BUDGET_LIMIT) {
+        if (nextLines <= dpBudgetLimit) {
           state.direct_patch = {
             ...dp,
             ...(currentTurnKey && !dp.turn_key ? { turn_key: currentTurnKey } : {}),
@@ -625,7 +880,7 @@ function handlePreTool(input, ctx) {
         }
         return {
           decision: "deny",
-          reason: `[commandcodex Orchestration Guard] direct_patch line budget exceeded for ${targetPath} (${nextLines}/${dp.max_lines ?? 50}+5 buffer). Delegate this change via worker_send instead.`,
+          reason: `[commandcodex Orchestration Guard] direct_patch line budget exceeded for ${targetPath} (${nextLines}/${dpMaxLines}+5 buffer). Delegate this change via worker_send instead.`,
         };
       }
       if (dirty) {
@@ -655,13 +910,91 @@ function handlePreTool(input, ctx) {
   });
 }
 
-function hasLiveJobForHost(hostId, mcpEnv) {
+const shellQuote = (value) => /^[a-zA-Z0-9_@%+=:,./-]+$/.test(value)
+  ? value
+  : `'${value.replaceAll("'", "'\\''")}'`;
+
+function isTrustedWaitDirAndScript(waitDir, waitScript) {
+  try {
+    const resolved = path.resolve(waitDir);
+    const dirStat = fs.lstatSync(waitDir);
+    if (!dirStat.isDirectory()) return false;
+    const sharedRoot =
+      resolved === path.parse(resolved).root ||
+      resolved === path.resolve(os.tmpdir()) ||
+      resolved === "/tmp" ||
+      (dirStat.mode & 0o1000) !== 0;
+    if (sharedRoot) return false;
+    if (typeof process.getuid === "function" && dirStat.uid !== process.getuid()) return false;
+    const scriptStat = fs.lstatSync(waitScript);
+    if (!scriptStat.isFile()) return false;
+    if (typeof process.getuid === "function" && scriptStat.uid !== process.getuid()) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function hasLiveWaiter(waitDir, jobId) {
+  const waitersDir = path.join(waitDir, "waiters");
+  let names;
+  try {
+    names = fs.readdirSync(waitersDir);
+  } catch {
+    return false;
+  }
+  const prefix = `${jobId}-`;
+  const now = Date.now();
+  for (const name of names) {
+    if (!name.startsWith(prefix) || !name.endsWith(".json")) continue;
+    const file = path.join(waitersDir, name);
+    try {
+      const stat = fs.statSync(file);
+      if (!stat.isFile() || now - stat.mtimeMs > 60_000) continue;
+      const parsed = JSON.parse(fs.readFileSync(file, "utf8"));
+      if (
+        parsed?.job_id === jobId &&
+        Number.isInteger(parsed?.pid) &&
+        parsed.pid > 0 &&
+        isPidAlive(parsed.pid)
+      ) {
+        return true;
+      }
+    } catch {
+      // Ignore unreadable or concurrently removed waiter files.
+    }
+  }
+  return false;
+}
+
+function collectLiveJobsForHost(hostId, mcpEnv) {
   const stateDir = expand(readEnv("COMMANDCODEX_HOME", mcpEnv) || "~/.commandcodex");
   const bindingsFile = expand(readEnv("COMMANDCODEX_BINDINGS_FILE", mcpEnv) || path.join(stateDir, "bindings.json"));
   const runs = expand(readEnv("COMMANDCODEX_RUNS_DIR", mcpEnv) || path.join(stateDir, "runs"));
-  const waitDir = expand(readEnv("COMMANDCODEX_WAIT_DIR", mcpEnv) || defaultWaitDir());
+  const waitDir = path.resolve(expand(readEnv("COMMANDCODEX_WAIT_DIR", mcpEnv) || defaultWaitDir()));
+  const waitScript = path.join(waitDir, "wait.mjs");
   const matchesHost = (convId) =>
     typeof convId === "string" && (convId === hostId || convId.startsWith(`${hostId}#lane:`));
+
+  const found = new Map();
+  const recordMeta = (meta) => {
+    if (!meta || found.has(meta.job_id) || !liveJob(meta, waitDir)) return;
+    const waitRecord = readJson(path.join(waitDir, "jobs", `${meta.job_id}.json`));
+    const bridgeActive =
+      waitRecord?.job_id === meta.job_id &&
+      waitRecord?.status === "running" &&
+      isTrustedWaitDirAndScript(waitDir, waitScript) &&
+      hasLiveHeartbeat(waitDir, waitRecord);
+    const unwatched = bridgeActive && !hasLiveWaiter(waitDir, meta.job_id);
+    found.set(meta.job_id, {
+      job_id: meta.job_id,
+      conversation_id: meta.conversation_id,
+      unwatched,
+      ...(unwatched
+        ? { await_command: `${shellQuote(process.execPath)} ${shellQuote(waitScript)} ${shellQuote(meta.job_id)}` }
+        : {}),
+    });
+  };
 
   const bindings = readJson(bindingsFile);
   if (bindings && typeof bindings === "object") {
@@ -669,7 +1002,7 @@ function hasLiveJobForHost(hostId, mcpEnv) {
       if (!matchesHost(convId) || !saved || typeof saved !== "object") continue;
       for (const id of new Set([saved.active_job_id, saved.latest_job_id, saved.last_job_id])) {
         const meta = conversationJob(runs, id, convId);
-        if (meta && liveJob(meta, waitDir)) return true;
+        if (meta) recordMeta(meta);
       }
     }
   }
@@ -678,16 +1011,20 @@ function hasLiveJobForHost(hostId, mcpEnv) {
   try {
     entries = fs.readdirSync(runs, { withFileTypes: true });
   } catch {
-    return false;
+    return [...found.values()];
   }
   for (const entry of entries) {
     if (!entry.isDirectory() || entry.name.startsWith(".")) continue;
     const meta = readJson(path.join(runs, entry.name, "meta.json"));
     if (!meta || meta.status !== "running" || !matchesHost(meta.conversation_id)) continue;
     const withId = meta.job_id === undefined ? { ...meta, job_id: entry.name } : meta;
-    if (withId.job_id === entry.name && liveJob(withId, waitDir)) return true;
+    if (withId.job_id === entry.name) recordMeta(withId);
   }
-  return false;
+  return [...found.values()];
+}
+
+function hasLiveJobForHost(hostId, mcpEnv) {
+  return collectLiveJobsForHost(hostId, mcpEnv).length > 0;
 }
 
 function handleStop(input, ctx) {
@@ -715,7 +1052,55 @@ function handleStop(input, ctx) {
   }
 
   const { hostId } = splitScopedConversation(conversationId);
-  if (hasLiveJobForHost(hostId, mcpEnv)) {
+  const liveJobs = collectLiveJobsForHost(hostId, mcpEnv);
+  if (liveJobs.length > 0) {
+    const unwatched = liveJobs.filter((j) => j.unwatched);
+    if (unwatched.length === 0) {
+      return { decision: "allow" };
+    }
+    const unwatchedPrompts = [];
+    for (const job of unwatched) {
+      const targetConvId = job.conversation_id;
+      const filePath = path.join(guardDir, `${encodeConversationKey(targetConvId)}.json`);
+      const lockFile = `${filePath}.lock`;
+      try {
+        const shouldRemind = withGuardLock(lockFile, () => {
+          const rawState = readJson(filePath);
+          const state = rawState && typeof rawState === "object" && rawState.conversation_id === targetConvId
+            ? { ...rawState }
+            : { conversation_id: targetConvId, updated_at: new Date().toISOString() };
+          const prevReminders =
+            state.unwatched_stop_reminders &&
+            typeof state.unwatched_stop_reminders === "object" &&
+            !Array.isArray(state.unwatched_stop_reminders)
+              ? state.unwatched_stop_reminders
+              : {};
+          const count = Number.isInteger(prevReminders[job.job_id]) && prevReminders[job.job_id] > 0
+            ? prevReminders[job.job_id]
+            : 0;
+          if (count >= 2) return false;
+          const nextReminders = { ...prevReminders };
+          delete nextReminders[job.job_id];
+          nextReminders[job.job_id] = count + 1;
+          const entries = Object.entries(nextReminders);
+          state.unwatched_stop_reminders = Object.fromEntries(entries.length > 16 ? entries.slice(-16) : entries);
+          state.updated_at = new Date().toISOString();
+          writeJsonAtomic(filePath, state);
+          return true;
+        });
+        if (shouldRemind) {
+          unwatchedPrompts.push(`${targetConvId} (job ${job.job_id}) -> ${job.await_command}`);
+        }
+      } catch {
+        // Fail-open per guard file.
+      }
+    }
+    if (unwatchedPrompts.length > 0) {
+      return {
+        decision: "continue",
+        reason: `[commandcodex Stop Guard] Active background job(s) running without an attached wakeup listener: ${unwatchedPrompts.join("; ")}. Ending your turn now will cause an apparent hang. Immediately call run_command with WaitMsBeforeAsync=500 (omit NotificationTimeoutSeconds) to execute each await_command before ending your turn.`,
+      };
+    }
     return { decision: "allow" };
   }
 
@@ -743,7 +1128,10 @@ function handleStop(input, ctx) {
           return undefined;
         }
         const gate = state.code_review_gate;
-        if (!gate?.needs_review || !gate.send_job_id || gate.stop_reminded_job_id === gate.send_job_id) {
+        if (!gate?.needs_review || !gate.send_job_id) {
+          return undefined;
+        }
+        if (gate.require_review !== true && gate.stop_reminded_job_id === gate.send_job_id) {
           return undefined;
         }
         state.code_review_gate = {

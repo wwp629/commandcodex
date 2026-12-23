@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { z } from "zod";
 import type { GenericWorkerConfig } from "./drivers/generic.js";
-import type { AppConfig, PermissionMode, ReasoningEffort, RoleFallbackSpec, RoleModelSpec, WorkerRole } from "./types.js";
+import type { AppConfig, PermissionMode, ReasoningEffort, RoleFallbackSpec, RoleModelSpec, RolePresetSpec, SessionRoutingState, WorkerRole } from "./types.js";
 
 const VALID_PERMISSION_MODES = new Set<PermissionMode>([
   "inherit",
@@ -25,7 +25,10 @@ export const DEFAULT_EXECUTOR_CHARTER =
   "When inspecting code beyond the provided anchors, read ALL needed slices in ONE batched command (split large >40 KB multi-file reads into 2–3 bounded sed -n/rg batches; avoid shell heredocs << and temp files), then apply all edits continuously via native file-editing tools (Edit/Write or apply_patch; do NOT waste turns on serial single-slice loops). " +
   "Stay within allowed_paths, including gitignored local docs/configs. Generated gitignored build/test/cache outputs do NOT count as allowed_paths violations. " +
   "Run builds and verify_commands in the real workspace. NEVER wrap builds or tests in read-only bwrap overlays, tmpfs overlays, or temporary copies. " +
+  "Run each final verify_commands entry directly without piping into | tail, | head, or | grep (pipes mask non-zero exit codes as unverified chaining unless set -o pipefail is enabled). " +
+  "Reuse existing build daemons for targeted local tests (avoid passing --no-daemon to ./gradlew unless diagnosing daemon issues). " +
   "During intermediate coding/debugging, run ONLY typecheck/build plus targeted --test-name-pattern or specific changed test files. NEVER run the full test suite (npm test) except at final release closeout or for explicitly requested final acceptance. " +
+  "When verify_commands are specified, run ONLY those verification commands and targeted checks—do NOT run unrequested full-project/Xcode/archive/installer build scripts (e.g. xcodebuild, assembleRelease, full build-install wrappers) mentioned in repo docs or memory. " +
   "Canonicalize macOS temp paths with fs.realpathSync.native before asserting paths. Keep test temps workspace-local except for non-Git isolation fixtures, which must use a writable external temp directory outside all .git ancestors (e.g. os.tmpdir()). Run host-required probes directly without failing a sandboxed pass first. " +
   "Stop once requested edits and specified verification commands pass. " +
   "Avoid paper-trail/explanatory comments, extra abstractions, redundant defensive code, and unrequested audit or hashing. " +
@@ -383,24 +386,114 @@ const roleFallbackSpecSchema = z.object({
   model: z.string().trim().min(1).optional(),
   reasoning_effort: z.enum(VALID_REASONING_EFFORTS).optional(),
   profile: z.string().trim().min(1).optional(),
+  permission_mode: z.enum(["inherit", "read-only", "workspace-write", "bypass"]).optional(),
 }).strict();
 
 const roleModelSpecSchema = roleFallbackSpecSchema.extend({
   fallback: roleFallbackSpecSchema.optional(),
 }).strict();
 
+export const BUILTIN_ROLE_PRESETS: Record<string, RolePresetSpec> = {
+  daily: {
+    description: "日常档（高性价比快跑）",
+    aliases: ["daily", "日常", "日常档", "标准", "标准档", "省流", "省流档"],
+    roles: {
+      review: {
+        worker: "codex",
+        model: "gpt-6.3-astra",
+        reasoning_effort: "medium",
+        fallback: { worker: "agy", model: "gemini-helium-high" },
+      },
+      execute: {
+        worker: "codebuddy",
+        model: "deepseek-v4.1-flash",
+        reasoning_effort: "high",
+        fallback: { worker: "agy", model: "gemini-helium-high", permission_mode: "bypass" },
+      },
+      fast: {
+        worker: "codebuddy",
+        model: "deepseek-v4.1-flash",
+        reasoning_effort: "medium",
+        fallback: { worker: "agy", model: "gemini-helium-medium", permission_mode: "bypass" },
+      },
+    },
+  },
+  deep: {
+    description: "攻坚档（复杂任务高配）",
+    aliases: ["deep", "攻坚", "攻坚档", "深度", "深度档", "高配", "高配档", "旗舰", "旗舰档", "重载", "重载档", "heavy", "pro"],
+    roles: {
+      review: {
+        worker: "codex",
+        model: "gpt-6.3-astra",
+        reasoning_effort: "medium",
+        fallback: { worker: "agy", model: "gemini-helium-high" },
+      },
+      execute: {
+        worker: "agy",
+        model: "gemini-helium-high",
+        permission_mode: "bypass",
+        fallback: { worker: "codebuddy", model: "deepseek-v4.1-flash", reasoning_effort: "high" },
+      },
+      fast: {
+        worker: "agy",
+        model: "gemini-helium-medium",
+        permission_mode: "bypass",
+        fallback: { worker: "codebuddy", model: "deepseek-v4.1-flash", reasoning_effort: "medium" },
+      },
+    },
+  },
+  codex: {
+    description: "全 Codex 档（审查与执行均走 Codex）",
+    aliases: ["codex", "全codex", "全codex档", "codex档", "codex-all", "all-codex"],
+    roles: {
+      review: {
+        worker: "codex",
+        model: "gpt-6.3-astra",
+        reasoning_effort: "high",
+        fallback: { worker: "agy", model: "gemini-helium-high" },
+      },
+      execute: {
+        worker: "codex",
+        model: "gpt-6.3-astra",
+        reasoning_effort: "medium",
+        fallback: { worker: "agy", model: "gemini-helium-high", permission_mode: "bypass" },
+      },
+      fast: {
+        worker: "codex",
+        model: "gpt-6.3-astra",
+        reasoning_effort: "low",
+        fallback: { worker: "agy", model: "gemini-helium-medium", permission_mode: "bypass" },
+      },
+    },
+  },
+};
+
+const rolePresetSpecSchema = z.object({
+  description: z.string().trim().min(1).optional(),
+  aliases: z.array(z.string().trim().min(1)).optional(),
+  roles: z.object({
+    review: roleModelSpecSchema.optional(),
+    execute: roleModelSpecSchema.optional(),
+    fast: roleModelSpecSchema.optional(),
+  }).partial(),
+}).strict();
+
 const rolesConfigSchema = z.object({
+  active_preset: z.string().trim().min(1).optional(),
   roles: z.object({
     review: roleModelSpecSchema.optional(),
     execute: roleModelSpecSchema.optional(),
     fast: roleModelSpecSchema.optional(),
   }).partial().optional(),
+  presets: z.record(z.string().trim().min(1), rolePresetSpecSchema).optional(),
 });
 
 export interface LoadedRolesConfig {
   path: string;
   exists: boolean;
+  activePreset?: string;
   roles: Partial<Record<WorkerRole, RoleModelSpec>>;
+  presets: Record<string, RolePresetSpec>;
   error?: string;
 }
 
@@ -410,7 +503,10 @@ export interface ResolvedRoleRouting {
   model?: string;
   reasoningEffort?: ReasoningEffort;
   profile?: string;
+  permissionMode?: PermissionMode;
   fallback?: RoleFallbackSpec;
+  source?: "session" | "global";
+  preset?: string;
 }
 
 interface RolesCacheEntry {
@@ -443,6 +539,83 @@ function cloneRoles(roles: Partial<Record<WorkerRole, RoleModelSpec>>): Partial<
   return cloned;
 }
 
+function clonePresetSpec(spec: RolePresetSpec): RolePresetSpec {
+  return {
+    ...(spec.description !== undefined ? { description: spec.description } : {}),
+    ...(spec.aliases ? { aliases: [...spec.aliases] } : {}),
+    roles: cloneRoles(spec.roles),
+  };
+}
+
+function clonePresets(presets: Record<string, RolePresetSpec>): Record<string, RolePresetSpec> {
+  const cloned: Record<string, RolePresetSpec> = {};
+  for (const [name, spec] of Object.entries(presets)) {
+    cloned[name] = clonePresetSpec(spec);
+  }
+  return cloned;
+}
+
+function mergePresets(userPresets?: Record<string, RolePresetSpec>): Record<string, RolePresetSpec> {
+  const merged = clonePresets(BUILTIN_ROLE_PRESETS);
+  if (!userPresets) return merged;
+  for (const [name, userSpec] of Object.entries(userPresets)) {
+    const base = merged[name];
+    if (base) {
+      const mergedAliases = [...new Set([...(base.aliases ?? []), ...(userSpec.aliases ?? [])])];
+      merged[name] = {
+        ...(userSpec.description !== undefined
+          ? { description: userSpec.description }
+          : base.description !== undefined
+            ? { description: base.description }
+            : {}),
+        ...(mergedAliases.length > 0 ? { aliases: mergedAliases } : {}),
+        roles: cloneRoles(userSpec.roles),
+      };
+    } else {
+      merged[name] = clonePresetSpec(userSpec);
+    }
+  }
+  return merged;
+}
+
+function normalizePresetToken(raw: string): string {
+  return raw.trim().toLowerCase().replace(/\s+/g, "");
+}
+
+function stripPresetSuffix(norm: string): string {
+  return norm.replace(/(模式|档)$/, "").trim();
+}
+
+/**
+ * Resolve a preset name or alias (case-insensitive, tolerating trailing "档"/"模式").
+ */
+export function resolvePresetSpec(
+  rawName: string,
+  presets: Record<string, RolePresetSpec> = BUILTIN_ROLE_PRESETS,
+): { name: string; spec: RolePresetSpec } | undefined {
+  const norm = normalizePresetToken(rawName);
+  if (!norm) return undefined;
+  const stripped = stripPresetSuffix(norm);
+  const candidates = new Set<string>([norm]);
+  if (stripped) candidates.add(stripped);
+
+  for (const [name, spec] of Object.entries(presets)) {
+    if (candidates.has(normalizePresetToken(name))) {
+      return { name, spec: clonePresetSpec(spec) };
+    }
+  }
+  for (const [name, spec] of Object.entries(presets)) {
+    for (const alias of spec.aliases ?? []) {
+      const aliasNorm = normalizePresetToken(alias);
+      const aliasStripped = stripPresetSuffix(aliasNorm);
+      if (candidates.has(aliasNorm) || (aliasStripped && candidates.has(aliasStripped))) {
+        return { name, spec: clonePresetSpec(spec) };
+      }
+    }
+  }
+  return undefined;
+}
+
 /**
  * Hot-load role model routing configuration from ~/.commandcodex/config.json (cached by mtime + size).
  */
@@ -454,10 +627,10 @@ export function loadRolesConfig(configFile?: string): LoadedRolesConfig {
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === "ENOENT") {
       rolesConfigCache.delete(resolvedPath);
-      return { path: resolvedPath, exists: false, roles: {} };
+      return { path: resolvedPath, exists: false, roles: {}, presets: mergePresets() };
     }
     const message = err instanceof Error ? err.message : String(err);
-    return { path: resolvedPath, exists: false, roles: {}, error: message };
+    return { path: resolvedPath, exists: false, roles: {}, presets: mergePresets(), error: message };
   }
 
   const stamp = `${stat.ino}:${stat.size}:${stat.mtimeMs}`;
@@ -466,7 +639,9 @@ export function loadRolesConfig(configFile?: string): LoadedRolesConfig {
     return {
       path: cached.value.path,
       exists: cached.value.exists,
+      ...(cached.value.activePreset ? { activePreset: cached.value.activePreset } : {}),
       roles: cloneRoles(cached.value.roles),
+      presets: clonePresets(cached.value.presets),
       ...(cached.value.error ? { error: cached.value.error } : {}),
     };
   }
@@ -478,7 +653,9 @@ export function loadRolesConfig(configFile?: string): LoadedRolesConfig {
     value = {
       path: resolvedPath,
       exists: true,
+      ...(parsed.active_preset ? { activePreset: parsed.active_preset } : {}),
       roles: cloneRoles(parsed.roles ?? {}),
+      presets: mergePresets(parsed.presets),
     };
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
@@ -486,6 +663,7 @@ export function loadRolesConfig(configFile?: string): LoadedRolesConfig {
       path: resolvedPath,
       exists: true,
       roles: {},
+      presets: mergePresets(),
       error: message,
     };
   }
@@ -494,9 +672,35 @@ export function loadRolesConfig(configFile?: string): LoadedRolesConfig {
   return {
     path: value.path,
     exists: value.exists,
+    ...(value.activePreset ? { activePreset: value.activePreset } : {}),
     roles: cloneRoles(value.roles),
+    presets: clonePresets(value.presets),
     ...(value.error ? { error: value.error } : {}),
   };
+}
+
+function readRolesConfigRoot(resolvedPath: string): Record<string, unknown> {
+  if (!fs.existsSync(resolvedPath)) return {};
+  const parsed: unknown = JSON.parse(fs.readFileSync(resolvedPath, "utf8"));
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error(`Invalid roles config object in ${resolvedPath}`);
+  }
+  return { ...(parsed as Record<string, unknown>) };
+}
+
+function writeRolesConfigRoot(resolvedPath: string, root: Record<string, unknown>): LoadedRolesConfig {
+  const dir = path.dirname(resolvedPath);
+  fs.mkdirSync(dir, { recursive: true });
+  const tmpPath = path.join(dir, `.${path.basename(resolvedPath)}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`);
+  try {
+    fs.writeFileSync(tmpPath, `${JSON.stringify(root, null, 2)}\n`, "utf8");
+    fs.renameSync(tmpPath, resolvedPath);
+  } catch (err) {
+    try { fs.unlinkSync(tmpPath); } catch {}
+    throw err;
+  }
+  rolesConfigCache.delete(resolvedPath);
+  return loadRolesConfig(resolvedPath);
 }
 
 /**
@@ -510,6 +714,7 @@ export function saveRoleConfig(configFile: string, role: WorkerRole, spec: RoleM
         ...(spec.fallback.model !== undefined ? { model: spec.fallback.model } : {}),
         ...(spec.fallback.reasoning_effort !== undefined ? { reasoning_effort: spec.fallback.reasoning_effort } : {}),
         ...(spec.fallback.profile !== undefined ? { profile: spec.fallback.profile } : {}),
+        ...(spec.fallback.permission_mode !== undefined ? { permission_mode: spec.fallback.permission_mode } : {}),
       }
     : undefined;
   const validated = roleModelSpecSchema.parse({
@@ -517,17 +722,11 @@ export function saveRoleConfig(configFile: string, role: WorkerRole, spec: RoleM
     ...(spec.model !== undefined ? { model: spec.model } : {}),
     ...(spec.reasoning_effort !== undefined ? { reasoning_effort: spec.reasoning_effort } : {}),
     ...(spec.profile !== undefined ? { profile: spec.profile } : {}),
+    ...(spec.permission_mode !== undefined ? { permission_mode: spec.permission_mode } : {}),
     ...(rawFallback !== undefined ? { fallback: rawFallback } : {}),
   });
 
-  let root: Record<string, unknown> = {};
-  if (fs.existsSync(resolvedPath)) {
-    const parsed: unknown = JSON.parse(fs.readFileSync(resolvedPath, "utf8"));
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-      throw new Error(`Invalid roles config object in ${resolvedPath}`);
-    }
-    root = { ...(parsed as Record<string, unknown>) };
-  }
+  const root = readRolesConfigRoot(resolvedPath);
 
   const existingRolesRaw = root.roles;
   if (existingRolesRaw !== undefined && (!existingRolesRaw || typeof existingRolesRaw !== "object" || Array.isArray(existingRolesRaw))) {
@@ -539,12 +738,14 @@ export function saveRoleConfig(configFile: string, role: WorkerRole, spec: RoleM
   if (validated.model !== undefined) cleanSpec.model = validated.model;
   if (validated.reasoning_effort !== undefined) cleanSpec.reasoning_effort = validated.reasoning_effort;
   if (validated.profile !== undefined) cleanSpec.profile = validated.profile;
+  if (validated.permission_mode !== undefined) cleanSpec.permission_mode = validated.permission_mode;
   if (validated.fallback) {
     const cleanFallback: RoleFallbackSpec = {};
     if (validated.fallback.worker !== undefined) cleanFallback.worker = validated.fallback.worker;
     if (validated.fallback.model !== undefined) cleanFallback.model = validated.fallback.model;
     if (validated.fallback.reasoning_effort !== undefined) cleanFallback.reasoning_effort = validated.fallback.reasoning_effort;
     if (validated.fallback.profile !== undefined) cleanFallback.profile = validated.fallback.profile;
+    if (validated.fallback.permission_mode !== undefined) cleanFallback.permission_mode = validated.fallback.permission_mode;
     if (Object.keys(cleanFallback).length > 0) {
       cleanSpec.fallback = cleanFallback;
     }
@@ -556,42 +757,134 @@ export function saveRoleConfig(configFile: string, role: WorkerRole, spec: RoleM
     delete nextRoles[role];
   }
   root.roles = nextRoles;
+  delete root.active_preset;
 
-  const dir = path.dirname(resolvedPath);
-  fs.mkdirSync(dir, { recursive: true });
-  const tmpPath = path.join(dir, `.${path.basename(resolvedPath)}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`);
-  try {
-    fs.writeFileSync(tmpPath, `${JSON.stringify(root, null, 2)}\n`, "utf8");
-    fs.renameSync(tmpPath, resolvedPath);
-  } catch (err) {
-    try { fs.unlinkSync(tmpPath); } catch {}
-    throw err;
-  }
-
-  rolesConfigCache.delete(resolvedPath);
-  return loadRolesConfig(resolvedPath);
+  return writeRolesConfigRoot(resolvedPath, root);
 }
 
 /**
- * Resolve role-based model/effort/profile routing from config.json for a send or review job.
+ * Activate a named or aliased preset in ~/.commandcodex/config.json while preserving other top-level keys.
  */
-export function resolveRoleRouting(
-  kind: "send" | "review",
-  explicitRole: WorkerRole | undefined,
-  config: Pick<AppConfig, "rolesConfigFile">,
-): ResolvedRoleRouting {
-  const role: WorkerRole = explicitRole ?? (kind === "review" ? "review" : "execute");
-  if (!config.rolesConfigFile?.trim()) {
-    return { role };
+export function useRolePreset(
+  configFile: string,
+  rawPresetName: string,
+  options?: { seedPresets?: boolean },
+): LoadedRolesConfig {
+  const resolvedPath = path.resolve(expandHome(configFile.trim() || defaultRolesConfigFile()));
+  const root = readRolesConfigRoot(resolvedPath);
+  const currentLoaded = loadRolesConfig(resolvedPath);
+  const resolved = resolvePresetSpec(rawPresetName, currentLoaded.presets);
+  if (!resolved) {
+    const available = Object.entries(currentLoaded.presets)
+      .map(([name, spec]) => (spec.description ? `${name} (${spec.description})` : name))
+      .join(", ");
+    throw new Error(`Unknown preset "${rawPresetName}". Available presets: ${available}`);
   }
-  const loaded = loadRolesConfig(config.rolesConfigFile);
-  const spec = loaded.roles[role];
+  root.roles = cloneRoles(resolved.spec.roles);
+  root.active_preset = resolved.name;
+  if (options?.seedPresets === true) {
+    root.presets = clonePresets(currentLoaded.presets);
+  }
+  return writeRolesConfigRoot(resolvedPath, root);
+}
+
+/**
+ * Save the current root.roles slot mapping as a named preset in ~/.commandcodex/config.json.
+ */
+export function saveRolePreset(
+  configFile: string,
+  presetName: string,
+  description?: string,
+): LoadedRolesConfig {
+  const trimmedName = presetName.trim();
+  if (!trimmedName) {
+    throw new Error("Preset name must not be empty");
+  }
+  const resolvedPath = path.resolve(expandHome(configFile.trim() || defaultRolesConfigFile()));
+  const root = readRolesConfigRoot(resolvedPath);
+  const parsedRoles = rolesConfigSchema.shape.roles.parse(root.roles ?? {});
+  const existingPresetsRaw = root.presets;
+  if (existingPresetsRaw !== undefined && (!existingPresetsRaw || typeof existingPresetsRaw !== "object" || Array.isArray(existingPresetsRaw))) {
+    throw new Error(`Invalid "presets" object in ${resolvedPath}`);
+  }
+  const nextPresets: Record<string, RolePresetSpec> = existingPresetsRaw
+    ? clonePresets(existingPresetsRaw as Record<string, RolePresetSpec>)
+    : {};
+  const prior = nextPresets[trimmedName] ?? BUILTIN_ROLE_PRESETS[trimmedName];
+  const nextDesc = description?.trim() || prior?.description;
+  nextPresets[trimmedName] = {
+    ...(nextDesc ? { description: nextDesc } : {}),
+    ...(prior?.aliases?.length ? { aliases: [...prior.aliases] } : {}),
+    roles: cloneRoles(parsedRoles ?? {}),
+  };
+  root.presets = nextPresets;
+  return writeRolesConfigRoot(resolvedPath, root);
+}
+
+function buildResolvedRouting(
+  kind: "send" | "review",
+  role: WorkerRole,
+  spec: RoleModelSpec | undefined,
+  meta: { source?: "session" | "global"; preset?: string },
+): ResolvedRoleRouting {
   return {
     role,
     worker: spec?.worker,
     model: spec?.model,
     reasoningEffort: spec?.reasoning_effort,
     profile: spec?.profile,
+    ...(kind === "send" && spec?.permission_mode ? { permissionMode: spec.permission_mode } : {}),
     ...(spec?.fallback ? { fallback: { ...spec.fallback } } : {}),
+    ...(meta.source ? { source: meta.source } : {}),
+    ...(meta.preset ? { preset: meta.preset } : {}),
   };
+}
+
+/**
+ * Resolve role-based model/effort/profile routing with session overrides taking precedence over config.json.
+ */
+export function resolveRoleRouting(
+  kind: "send" | "review",
+  explicitRole: WorkerRole | undefined,
+  config: Pick<AppConfig, "rolesConfigFile">,
+  sessionRouting?: SessionRoutingState,
+): ResolvedRoleRouting {
+  const role: WorkerRole = explicitRole ?? (kind === "review" ? "review" : "execute");
+
+  const sessionRoleSpec = sessionRouting?.roles?.[role];
+  if (sessionRoleSpec) {
+    return buildResolvedRouting(kind, role, sessionRoleSpec, {
+      source: "session",
+      preset: sessionRouting.preset,
+    });
+  }
+
+  let loaded: LoadedRolesConfig | undefined;
+  const getLoaded = () => {
+    if (!config.rolesConfigFile?.trim()) return undefined;
+    if (!loaded) loaded = loadRolesConfig(config.rolesConfigFile);
+    return loaded;
+  };
+
+  if (sessionRouting?.preset) {
+    const presets = getLoaded()?.presets ?? BUILTIN_ROLE_PRESETS;
+    const resolvedPreset = resolvePresetSpec(sessionRouting.preset, presets);
+    const presetRoleSpec = resolvedPreset?.spec.roles[role];
+    if (presetRoleSpec) {
+      return buildResolvedRouting(kind, role, presetRoleSpec, {
+        source: "session",
+        preset: resolvedPreset.name,
+      });
+    }
+  }
+
+  const globalLoaded = getLoaded();
+  if (!globalLoaded) {
+    return { role };
+  }
+  const spec = globalLoaded.roles[role];
+  return buildResolvedRouting(kind, role, spec, {
+    ...(spec ? { source: "global" as const } : {}),
+    preset: globalLoaded.activePreset,
+  });
 }

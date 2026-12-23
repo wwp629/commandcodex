@@ -26,18 +26,27 @@ const root = fileURLToPath(new URL("./", import.meta.url));
 const jobs = root + "jobs/";
 const waitersDir = root + "waiters/";
 const args = process.argv.slice(2);
-const [jobId, flag, seconds] = args.filter(arg => arg !== "--pretty");
+const pretty = args.includes("--pretty");
+const quietHb = args.includes("--quiet-hb");
+let jobId, timeout;
+for (let i = 0; i < args.length; i++) {
+  const arg = args[i];
+  if (arg === "--pretty" || arg === "--quiet-hb") continue;
+  if (arg === "--timeout") { timeout = Number(args[++i]); continue; }
+  if (arg.startsWith("--timeout=")) { timeout = Number(arg.slice(10)); continue; }
+  if (jobId === undefined) jobId = arg;
+  else { jobId = ""; break; }
+}
 const jobFile = jobs + jobId + ".json";
-const timeout = flag === "--timeout" ? Number(seconds) : undefined;
 let waiterFile, lastWaiterTouch = 0;
 const finish = (code, record) => {
   try { if (waiterFile) fs.unlinkSync(waiterFile); } catch {}
-  const out = JSON.stringify(record, null, args.includes("--pretty") ? 2 : undefined);
+  const out = JSON.stringify(record, null, pretty ? 2 : undefined);
   fs.writeSync(1, out + "\\n");
   process.exit(code);
 };
 if (!/^[A-Za-z0-9_-]+$/.test(jobId ?? "") || (timeout !== undefined && (!Number.isFinite(timeout) || timeout <= 0)))
-  finish(1, { error: "Usage: wait.mjs <jobId> [--timeout <positive seconds>] [--pretty]" });
+  finish(1, { error: "Usage: wait.mjs <jobId> [--timeout <positive seconds>] [--pretty] [--quiet-hb]" });
 const started = Date.now();
 waiterFile = waitersDir + jobId + "-" + process.pid + ".json";
 try {
@@ -130,15 +139,19 @@ const reportProgress = (record, now) => {
   const verifyTag = !isFull && verifyStep ? " verify=" + verifyStep : "";
   const activityAt = typeof record.last_activity_at === "string" ? Date.parse(record.last_activity_at) : NaN;
   const notes = [];
-  if (cmdElapsedSec >= 600) notes.push("same cmd " + Math.floor(cmdElapsedSec / 60) + "m");
-  if (repeatCount >= 5 || repeatCount >= 3 && repeatElapsedSec >= 300)
+  let hasAlert = false;
+  if (cmdElapsedSec >= 600) { hasAlert = true; notes.push("same cmd " + Math.floor(cmdElapsedSec / 60) + "m"); }
+  if (repeatCount >= 5 || repeatCount >= 3 && repeatElapsedSec >= 300) {
+    hasAlert = true;
     notes.push("repeated x" + repeatCount + (repeatElapsedSec >= 60 ? " over " + Math.floor(repeatElapsedSec / 60) + "m" : ""));
-  if (nearTimeout) notes.push("timeout in " + (remainingSec >= 120 ? Math.ceil(remainingSec / 60) + "m" : remainingSec + "s"));
+  }
+  if (nearTimeout) { hasAlert = true; notes.push("timeout in " + (remainingSec >= 120 ? Math.ceil(remainingSec / 60) + "m" : remainingSec + "s")); }
   if (!phaseUrgent && Number.isFinite(activityAt)) {
     const idleSec = Math.max(0, Math.floor((now - activityAt) / 1000));
-    if (idleSec >= 600) notes.push("idle " + idleSec + "s; possible stall");
+    if (idleSec >= 600) { hasAlert = true; notes.push("idle " + idleSec + "s; possible stall"); }
     else if (key === lastKey) notes.push("idle " + idleSec + "s");
   }
+  if (quietHb && !isFull && !hasAlert) { lastKey = key; return; }
   const line = isFull
     ? "[commandcodex] " + elapsedSec + "s phase=" + phase + reconnectText + filesText + (act ? " " + act : "")
     : "[hb] " + elapsedSec + "s " + phase + reconnectText + verifyTag + filesText;
@@ -252,12 +265,14 @@ export class WaitBridge {
   private readonly scriptPath: string;
   private readonly hbFile: string;
   private readonly hbPath: string;
+  private readonly quietHb: boolean;
   private readonly runningIds = new Set<string>();
   private hbTimer?: NodeJS.Timeout;
   private ready = false;
 
-  constructor(waitDir = defaultWaitDir()) {
+  constructor(waitDir = defaultWaitDir(), options?: { quietHb?: boolean }) {
     this.waitDir = waitDir;
+    this.quietHb = options?.quietHb === true;
     this.jobsDir = path.join(waitDir, "jobs");
     this.waitersDir = path.join(waitDir, "waiters");
     this.scriptPath = path.join(waitDir, "wait.mjs");
@@ -282,7 +297,8 @@ export class WaitBridge {
 
   awaitCommand(jobId: string): string | undefined {
     if (!this.ready) return undefined;
-    return `${shellQuote(process.execPath)} ${shellQuote(this.scriptPath)} ${shellQuote(jobId)}`;
+    const base = `${shellQuote(process.execPath)} ${shellQuote(this.scriptPath)} ${shellQuote(jobId)}`;
+    return this.quietHb ? `${base} --quiet-hb` : base;
   }
 
   hasRunningRecord(jobId: string): boolean {

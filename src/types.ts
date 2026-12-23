@@ -3,7 +3,7 @@ export type BindingOrigin = "conversation" | "cwd";
 export type ReasoningEffort = "low" | "medium" | "high" | "xhigh" | "max";
 export type WorkerRole = "review" | "execute" | "fast";
 export type ReviewTarget = "plan" | "code";
-export type BriefDetail = "compact" | "full";
+export type BriefDetail = "compact" | "lean" | "full";
 export type OnFailurePolicy = "report" | "diagnose_and_fix";
 export type ReviewSessionMode = "paired" | "isolated" | "fresh";
 export const LANE_PATTERN = /^[a-z0-9][a-z0-9_-]{0,31}$/;
@@ -219,6 +219,66 @@ export interface GitEvidence {
   error?: string;
 }
 
+export interface AdoptedLineageEntry {
+  conversation_id: string;
+  max_timeline_sequence: number;
+  adopted_at: string;
+}
+
+export interface HandoffReviewSummary {
+  job_id: string;
+  verdict?: ReviewVerdict;
+  blocking_count?: number;
+  summary?: string;
+  findings?: Array<Pick<ReviewFinding, "severity" | "file" | "line" | "issue">>;
+}
+
+export interface HandoffPacket {
+  goal?: string;
+  next_steps?: string[];
+  decisions?: string[];
+  constraints?: string[];
+  cwd: string;
+  repo_root?: string;
+  git?: {
+    branch?: string;
+    dirty_count?: number;
+  };
+  worker: string;
+  session_id: string;
+  review_worker?: string;
+  review_session_id?: string;
+  recent_jobs: Array<{
+    job_id: string;
+    kind: JobKind;
+    status: JobStatus;
+    summary?: string;
+    changed_files?: string[];
+  }>;
+  latest_review?: HandoffReviewSummary;
+  untransferred_lanes?: string[];
+}
+
+export interface HandoffRecord {
+  handoff_id: string;
+  from_conversation_id: string;
+  target_conversation_id?: string;
+  cwd: string;
+  repo_root?: string;
+  worker: string;
+  session_id: string;
+  review_worker?: string;
+  review_session_id?: string;
+  latest_review_job_id?: string;
+  max_timeline_sequence: number;
+  untransferred_lanes?: string[];
+  packet: HandoffPacket;
+  created_at: string;
+  expires_at: string;
+  adopted_at?: string;
+  adopted_by?: string;
+}
+
 export interface SessionBinding {
   conversation_id: string;
   worker: string;
@@ -240,6 +300,7 @@ export interface SessionBinding {
   last_git_fingerprint?: string;
   last_git_head?: string;
   last_git_files?: string[];
+  adopted_lineage?: AdoptedLineageEntry[];
   created_at: string;
   updated_at: string;
 }
@@ -290,6 +351,13 @@ export interface JobMeta extends TurnEvidence {
   logs_truncated?: boolean;
 }
 
+export interface ContextHygieneHint {
+  host_input_tokens: number;
+  threshold_tokens: number;
+  recommended_action: "handoff";
+  message: string;
+}
+
 export interface JobBrief extends TurnEvidence {
   job_id: string;
   worker: string;
@@ -328,6 +396,7 @@ export interface JobBrief extends TurnEvidence {
   await_command?: string;
   artifacts_dir: string;
   hint?: string;
+  context_hygiene?: ContextHygieneHint;
 }
 
 export interface HistoryRow {
@@ -442,6 +511,7 @@ export interface AppConfig {
   agyBin?: string;
   runsDir: string;
   bindingsFile: string;
+  handoffsDir?: string;
   rolesConfigFile?: string;
   maxLogBytes: number;
   workersFile?: string;
@@ -456,6 +526,9 @@ export interface AppConfig {
   defaultModel?: string;
   maxBriefChars?: number;
   executorCharter?: string;
+  contextWarnTokens?: number;
+  defaultDetail?: BriefDetail;
+  waitQuietHb?: boolean;
 }
 
 export interface GuardDirectPatch {

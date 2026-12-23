@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { expandHome } from "../config.js";
 import type { ConversationGuardState, RateLimitCooldownEntry, SessionRoutingState } from "../types.js";
-import { withFileLock } from "./file-lock.js";
+import { acquireFileLock, withFileLock, type FileLock } from "./file-lock.js";
 
 const SCOPED_LANE_RE = /^(.*)#lane:([a-z0-9][a-z0-9_-]{0,31})$/;
 const SAFE_HOST_KEY_RE = /^[a-zA-Z0-9_-]{1,64}$/;
@@ -142,6 +142,77 @@ export class GuardStore {
         if ((err as NodeJS.ErrnoException).code === "ENOENT") return false;
         throw err;
       }
+    });
+  }
+
+  /**
+   * Copy transferable guard state from source to target under sorted dual locks.
+   * Keeps session_routing, code_review_gate (clearing stop_reminded_job_id), and active rate_limit_cooldowns;
+   * discards ephemeral turn_key, direct_patch, and closeout_window tickets.
+   */
+  copyForTransfer(
+    fromConversationId: string,
+    toConversationId: string,
+    nowMs = Date.now(),
+  ): { copied: boolean; previousTarget?: ConversationGuardState } {
+    const fromPath = this.fileFor(fromConversationId);
+    const toPath = this.fileFor(toConversationId);
+    const lockPaths = [...new Set([`${fromPath}.lock`, `${toPath}.lock`])].sort();
+    const locks: FileLock[] = [];
+    try {
+      for (const lockPath of lockPaths) {
+        locks.push(acquireFileLock(lockPath));
+      }
+      const rawFrom = readJsonFile<ConversationGuardState>(fromPath);
+      const fromState = rawFrom?.conversation_id === fromConversationId ? rawFrom : undefined;
+      const rawTo = readJsonFile<ConversationGuardState>(toPath);
+      const previousTarget = rawTo?.conversation_id === toConversationId ? rawTo : undefined;
+      if (!fromState) {
+        return { copied: false, previousTarget };
+      }
+      const now = new Date(nowMs).toISOString();
+      const next: ConversationGuardState = {
+        conversation_id: toConversationId,
+        updated_at: now,
+      };
+      if (fromState.session_routing) {
+        next.session_routing = structuredClone(fromState.session_routing);
+      }
+      if (fromState.code_review_gate) {
+        const { stop_reminded_job_id: _dropped, ...gate } = fromState.code_review_gate;
+        next.code_review_gate = structuredClone(gate);
+      }
+      if (fromState.rate_limit_cooldowns) {
+        const active: Record<string, RateLimitCooldownEntry> = {};
+        for (const [key, entry] of Object.entries(fromState.rate_limit_cooldowns)) {
+          if (Date.parse(entry.expires_at) > nowMs) {
+            active[key] = structuredClone(entry);
+          }
+        }
+        if (Object.keys(active).length > 0) {
+          next.rate_limit_cooldowns = active;
+        }
+      }
+      writeJsonAtomic(toPath, next);
+      return { copied: true, previousTarget };
+    } finally {
+      for (let i = locks.length - 1; i >= 0; i--) locks[i].release();
+    }
+  }
+
+  /** Restore a target guard state snapshot after a failed cross-store commit. */
+  restoreState(conversationId: string, previous?: ConversationGuardState): void {
+    const filePath = this.fileFor(conversationId);
+    withFileLock(`${filePath}.lock`, () => {
+      if (previous === undefined) {
+        try {
+          fs.unlinkSync(filePath);
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+        }
+        return;
+      }
+      writeJsonAtomic(filePath, previous);
     });
   }
 

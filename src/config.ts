@@ -4,7 +4,8 @@ import os from "node:os";
 import path from "node:path";
 import { z } from "zod";
 import type { GenericWorkerConfig } from "./drivers/generic.js";
-import type { AppConfig, PermissionMode, ReasoningEffort, RoleFallbackSpec, RoleModelSpec, RolePresetSpec, SessionRoutingState, WorkerRole } from "./types.js";
+import { parseContextWarnTokens } from "./jobs/context-watermark.js";
+import type { AppConfig, BriefDetail, PermissionMode, ReasoningEffort, RoleFallbackSpec, RoleModelSpec, RolePresetSpec, SessionRoutingState, WorkerRole } from "./types.js";
 
 const VALID_PERMISSION_MODES = new Set<PermissionMode>([
   "inherit",
@@ -17,7 +18,7 @@ export function defaultWaitDir(): string {
   return path.join(process.platform === "win32" ? os.tmpdir() : "/tmp", "commandcodex-" + (process.getuid?.() ?? "user"));
 }
 
-export const DEFAULT_MAX_BRIEF_CHARS = 6000;
+export const DEFAULT_MAX_BRIEF_CHARS = 3000;
 
 export const DEFAULT_EXECUTOR_CHARTER =
   "[Executor charter: Implement the architect's specified paths and plan, interfaces, and UI specs using the designated components and tokens. " +
@@ -36,7 +37,8 @@ export const DEFAULT_EXECUTOR_CHARTER =
   "No hedging or shallow 'undetermined'. For failures, inspect source and data, test a falsifiable cause with quantitative evidence, then verify a fix in scope or give the exact blocker. " +
   "Probe and invoke local binaries and venv imports directly when package-manager checks fail. Bound network fetches and background servers with explicit timeouts (run verify_commands directly without custom perl/python timeout wrappers), clean up subprocesses, and never copy node_modules or large directories into /tmp. " +
   "Never run git commit, git push, destructive git history rewrites, or stage/commit secrets (.env, credentials) unless explicitly instructed in this turn. " +
-  "Report the verdict first, then changed files, exact verification output, and concrete blockers.]";
+  "Report the verdict first, then changed files, exact verification output, and concrete blockers. " +
+  "Keep the final reply concise (target <=1500 chars): lead with verdict, changed files, exact verification output, and blockers; do not paste large code blocks or raw verbose logs.]";
 
 export function parseExecutorCharter(raw: string | undefined): string | undefined {
   if (raw === undefined) return DEFAULT_EXECUTOR_CHARTER;
@@ -299,6 +301,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
       env.COMMANDCODEX_BINDINGS_FILE?.trim() || path.join(stateDir, "bindings.json"),
       homeDir,
     )),
+    handoffsDir: path.resolve(expandHome(
+      env.COMMANDCODEX_HANDOFFS_DIR?.trim() || path.join(stateDir, "handoffs"),
+      homeDir,
+    )),
     rolesConfigFile: path.resolve(expandHome(
       env.COMMANDCODEX_CONFIG_FILE?.trim() || path.join(stateDir, "config.json"),
       homeDir,
@@ -337,7 +343,16 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
       50000,
     ),
     executorCharter: parseExecutorCharter(env.COMMANDCODEX_EXECUTOR_CHARTER),
+    contextWarnTokens: parseContextWarnTokens(env.COMMANDCODEX_CONTEXT_WARN_TOKENS),
+    defaultDetail: parseBriefDetail(env.COMMANDCODEX_DEFAULT_DETAIL),
+    waitQuietHb: /^(true|1|on)$/i.test(env.COMMANDCODEX_WAIT_QUIET_HB?.trim() ?? ""),
   };
+}
+
+function parseBriefDetail(raw?: string): BriefDetail {
+  const normalized = raw?.trim().toLowerCase();
+  if (normalized === "compact" || normalized === "lean" || normalized === "full") return normalized;
+  return "compact";
 }
 
 const genericWorkerConfigsSchema = z.array(z.object({

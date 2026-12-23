@@ -84,7 +84,7 @@ const permissionModeSchema = opt(z.enum(["inherit", "read-only", "workspace-writ
   .describe("Default inherit follows CLI config. Bypass grants full access.");
 const conversationIdSchema = opt(z.string()).describe("Injected by hook.");
 const laneSchema = opt(z.string().regex(LANE_PATTERN)).describe("Named worktree lane (max 4 concurrent).");
-const detailSchema = opt(z.enum(["compact", "full"]));
+const detailSchema = opt(z.enum(["compact", "lean", "full"]));
 const workerSchema = opt(z.string()).describe("Worker override (defaults to role config or codex).");
 const waitDescription = "Seconds (config, usually 45). COMMANDCODEX_MAX_WAIT_SECONDS caps at 55 by default (5..300).";
 const launchOptions = {
@@ -176,7 +176,7 @@ export function createMcpServer(jobManager: JobManager): McpServer {
           timeoutSeconds: args.timeout_seconds,
           idleTimeoutSeconds: args.idle_timeout_seconds,
         });
-        return okResult(projectBriefForMcp(brief, args.detail ?? "compact"));
+        return okResult(projectBriefForMcp(brief, args.detail ?? jobManager.defaultBriefDetail()));
       } catch (err) {
         return errResult(err);
       } finally { await progress.close(); }
@@ -238,7 +238,7 @@ export function createMcpServer(jobManager: JobManager): McpServer {
           timeoutSeconds: args.timeout_seconds,
           idleTimeoutSeconds: args.idle_timeout_seconds,
         });
-        return okResult(projectBriefForMcp(brief, args.detail ?? "compact"));
+        return okResult(projectBriefForMcp(brief, args.detail ?? jobManager.defaultBriefDetail()));
       } catch (err) {
         return errResult(err);
       } finally { await progress.close(); }
@@ -251,12 +251,12 @@ export function createMcpServer(jobManager: JobManager): McpServer {
     {
       verbose: opt(z.boolean()).describe("Full history briefs (default false)."),
       action: z
-        .enum(["get", "reset", "bind", "list", "history", "direct_patch", "route"])
-        .describe("Get current, reset for fresh start, bind session, list all, page history, grant a direct_patch ticket for 1-2 source files, or switch session/global role routing."),
+        .enum(["get", "reset", "bind", "list", "history", "direct_patch", "route", "handoff", "adopt"])
+        .describe("Get current, reset for fresh start, bind session, list all, page history, grant a direct_patch ticket for 1-2 source files, switch session/global role routing, or handoff/adopt a session across conversations."),
       conversation_id: conversationIdSchema,
       lane: laneSchema,
       session_id: opt(z.string()).describe("Required for bind."),
-      cwd: opt(z.string()).describe("Required for bind/direct_patch, fallback for get/reset/route."),
+      cwd: opt(z.string()).describe("Required for bind/direct_patch, fallback for get/reset/route/handoff/adopt."),
       paths: opt(z.array(z.string().trim().min(1))).describe("Exact source file paths (1-2) for action=direct_patch."),
       worker: workerSchema,
       scope: opt(z.enum(["session", "global"])).describe("Routing scope for action=route (default session)."),
@@ -272,6 +272,13 @@ export function createMcpServer(jobManager: JobManager): McpServer {
       fallback_permission_mode: permissionModeSchema,
       clear_fallback: opt(z.boolean()).describe("Remove fallback from target_role in action=route."),
       clear: opt(z.boolean()).describe("Clear session routing override to restore global defaults (scope=session)."),
+      goal: opt(z.string()).describe("Optional current goal summary for action=handoff."),
+      next_steps: opt(z.array(z.string().trim().min(1))).describe("Optional next steps for action=handoff."),
+      decisions: opt(z.array(z.string().trim().min(1))).describe("Optional key decisions for action=handoff."),
+      constraints: opt(z.array(z.string().trim().min(1))).describe("Optional constraints for action=handoff."),
+      handoff_id: opt(z.string().trim().min(1)).describe("Handoff snapshot ID to adopt for action=adopt."),
+      from_conversation_id: opt(z.string().trim().min(1)).describe("Source conversation ID to adopt from for action=adopt."),
+      force: opt(z.boolean()).describe("Replace an existing idle target binding during action=adopt."),
       limit: opt(z.number().int().min(1).max(200)).describe("History size (default 20)."),
       offset: opt(z.number().int().min(0)).describe("Newest first (default 0)."),
     },
@@ -301,6 +308,13 @@ export function createMcpServer(jobManager: JobManager): McpServer {
           fallbackPermissionMode: args.fallback_permission_mode,
           clearFallback: args.clear_fallback,
           clear: args.clear,
+          goal: args.goal,
+          nextSteps: args.next_steps,
+          decisions: args.decisions,
+          constraints: args.constraints,
+          handoffId: args.handoff_id,
+          fromConversationId: args.from_conversation_id,
+          force: args.force,
         });
         return okResult(res);
       } catch (err) {
@@ -329,7 +343,7 @@ export function createMcpServer(jobManager: JobManager): McpServer {
           progress.onProgress,
           args.lane,
         );
-        return okResult(projectBriefForMcp(brief, args.detail ?? "compact"));
+        return okResult(projectBriefForMcp(brief, args.detail ?? jobManager.defaultBriefDetail()));
       } catch (err) {
         return errResult(err);
       } finally { await progress.close(); }
@@ -354,9 +368,10 @@ export function createMcpServer(jobManager: JobManager): McpServer {
           args.conversation_id,
           args.lane,
         );
+        const effectiveDetail = args.detail ?? jobManager.defaultBriefDetail();
         return okResult("jobs" in res
-          ? projectStatusList(res, args.detail)
-          : projectBriefForMcp(res, args.detail ?? "compact"));
+          ? projectStatusList(res, effectiveDetail)
+          : projectBriefForMcp(res, effectiveDetail));
       } catch (err) {
         return errResult(err);
       }
@@ -375,7 +390,7 @@ export function createMcpServer(jobManager: JobManager): McpServer {
     async (args) => {
       try {
         const brief = await jobManager.cancel(args.job_id, args.conversation_id, args.lane);
-        return okResult(projectBriefForMcp(brief, args.detail ?? "compact"));
+        return okResult(projectBriefForMcp(brief, args.detail ?? jobManager.defaultBriefDetail()));
       } catch (err) {
         return errResult(err);
       }

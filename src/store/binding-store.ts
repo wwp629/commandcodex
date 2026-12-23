@@ -2,8 +2,16 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { z } from "zod";
-import type { SessionBinding } from "../types.js";
+import type { AdoptedLineageEntry, SessionBinding } from "../types.js";
 import { withFileLock } from "./file-lock.js";
+
+const adoptedLineageEntrySchema = z.object({
+  conversation_id: z.string().trim().min(1),
+  max_timeline_sequence: z.number().int().nonnegative(),
+  adopted_at: z.string().datetime(),
+});
+
+const MAX_ADOPTED_LINEAGE = 5;
 
 const bindingSchema = z.object({
   conversation_id: z.string().trim().min(1),
@@ -30,6 +38,7 @@ const bindingSchema = z.object({
   last_git_fingerprint: z.string().optional(),
   last_git_head: z.string().optional(),
   last_git_files: z.array(z.string()).optional(),
+  adopted_lineage: z.array(adoptedLineageEntrySchema).max(MAX_ADOPTED_LINEAGE).optional(),
   created_at: z.string().datetime(),
   updated_at: z.string().datetime(),
 });
@@ -55,6 +64,29 @@ function preserveTurnHighWater(binding: SessionBinding, previous?: SessionBindin
     ? previous.turn_high_water : undefined;
   if (prior === undefined && binding.turn_high_water === undefined) return binding;
   return { ...binding, turn_high_water: Math.max(prior ?? 0, binding.turn_high_water ?? 0, binding.turn_count) };
+}
+
+function mergeAdoptedLineage(
+  existing: AdoptedLineageEntry[] | undefined,
+  entry: AdoptedLineageEntry,
+): AdoptedLineageEntry[] {
+  const byConv = new Map<string, AdoptedLineageEntry>();
+  for (const item of existing ?? []) {
+    byConv.set(item.conversation_id, item);
+  }
+  const prev = byConv.get(entry.conversation_id);
+  if (prev) {
+    byConv.set(entry.conversation_id, {
+      conversation_id: entry.conversation_id,
+      max_timeline_sequence: Math.max(prev.max_timeline_sequence, entry.max_timeline_sequence),
+      adopted_at: prev.adopted_at > entry.adopted_at ? prev.adopted_at : entry.adopted_at,
+    });
+  } else {
+    byConv.set(entry.conversation_id, entry);
+  }
+  return [...byConv.values()]
+    .sort((a, b) => a.adopted_at.localeCompare(b.adopted_at) || a.conversation_id.localeCompare(b.conversation_id))
+    .slice(-MAX_ADOPTED_LINEAGE);
 }
 
 /**
@@ -146,6 +178,76 @@ export class BindingStore {
       delete map[conversationId];
       this.saveMap(map);
       return true;
+    });
+  }
+
+  /** Atomically transfer a binding to another conversation while preserving reverse uniqueness and adopted lineage. */
+  transfer(
+    fromConversationId: string,
+    toConversationId: string,
+    opts: { force?: boolean; maxTimelineSequence: number; adoptedAt?: string },
+  ): { binding: SessionBinding; replaced?: SessionBinding } {
+    if (!fromConversationId.trim() || !toConversationId.trim()) {
+      throw new Error("Both source and target conversation_id are required for transfer");
+    }
+    if (fromConversationId === toConversationId) {
+      throw new Error("Cannot transfer a binding to the same conversation");
+    }
+    if (!Number.isInteger(opts.maxTimelineSequence) || opts.maxTimelineSequence < 0) {
+      throw new Error("maxTimelineSequence must be a non-negative integer");
+    }
+    return withFileLock(`${this.filePath}.lock`, () => {
+      const map = this.loadMap("mutation");
+      const source = map[fromConversationId];
+      if (!source) {
+        throw new Error(`Source binding "${fromConversationId}" not found`);
+      }
+      if (source.active_job_id != null) {
+        throw new Error(`Cannot transfer binding while source job "${source.active_job_id}" is active`);
+      }
+      const target = map[toConversationId];
+      if (target && !opts.force) {
+        throw new Error(
+          `Target conversation "${toConversationId}" already has a binding (session: ${target.session_id}); pass force=true to replace it`,
+        );
+      }
+      if (target && target.active_job_id != null) {
+        throw new Error(`Cannot replace target binding while job "${target.active_job_id}" is active`);
+      }
+      const now = opts.adoptedAt ?? new Date().toISOString();
+      const next = bindingSchema.parse({
+        conversation_id: toConversationId,
+        worker: source.worker,
+        session_id: source.session_id,
+        cwd: source.cwd,
+        turn_count: source.turn_count,
+        turn_high_water: source.turn_high_water,
+        last_job_id: source.last_job_id,
+        latest_job_id: source.latest_job_id,
+        active_job_id: null,
+        review_session_id: source.review_session_id,
+        review_worker: source.review_worker,
+        latest_review_job_id: source.latest_review_job_id,
+        last_session_turn_job_id: source.last_session_turn_job_id,
+        last_session_usage: source.last_session_usage,
+        last_session_usage_job_id: source.last_session_usage_job_id,
+        last_permission_mode: source.last_permission_mode,
+        last_network_access: source.last_network_access,
+        last_git_fingerprint: source.last_git_fingerprint,
+        last_git_head: source.last_git_head,
+        last_git_files: source.last_git_files,
+        adopted_lineage: mergeAdoptedLineage(source.adopted_lineage, {
+          conversation_id: fromConversationId,
+          max_timeline_sequence: opts.maxTimelineSequence,
+          adopted_at: now,
+        }),
+        created_at: source.created_at,
+        updated_at: now,
+      });
+      delete map[fromConversationId];
+      map[toConversationId] = next;
+      this.saveMap(map);
+      return { binding: next, replaced: target };
     });
   }
 

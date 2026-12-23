@@ -3,6 +3,7 @@ import { parseArgs } from "node:util";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { loadConfig } from "./config.js";
+import { runHandoffCli } from "./cli/handoff.js";
 import { runConfigCli, runDiff, runDoctor, runGc, runHistory, runList, runSessions, runTakeover, runWatch } from "./cli/watch.js";
 import { createDriverRegistry } from "./drivers/registry.js";
 import { JobManager, type DetachedRunnerSpec } from "./jobs/manager.js";
@@ -32,6 +33,8 @@ Usage:
   ccx presets                    List built-in and custom role presets
   commandcodex config [show|set|unset|presets|use|save-preset]
                                 Show or update hot-reloaded role worker/model routing in config.json
+  ccx handoff --open <id> | --list | --show <id>
+                                Open a new conversation for a pending handoff (with graceful fallback)
   commandcodex --help            Show this help message
 `);
 }
@@ -174,6 +177,11 @@ async function main(): Promise<void> {
 
   if (cmd === "config") {
     process.exitCode = runConfigCli(config, args.slice(1));
+    return;
+  }
+
+  if (cmd === "handoff") {
+    process.exitCode = await runHandoffCli(config, args.slice(1));
     return;
   }
 

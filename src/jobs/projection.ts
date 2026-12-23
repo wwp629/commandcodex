@@ -1,5 +1,5 @@
 import { safeSliceHead } from "../store/run-store.js";
-import type { BriefDetail, JobBrief, ReviewFinding, ReviewResult } from "../types.js";
+import type { BriefDetail, JobBrief, ReviewFinding, ReviewResult, TokenUsage } from "../types.js";
 import { countBlockingFindings } from "./review.js";
 
 export const COMPACT_BRIEF_MAX_BYTES = 32 * 1024;
@@ -89,18 +89,34 @@ function fitMessages(messages: string[] | undefined, budget: number) {
   return fitEntries(messages.slice(0, Math.ceil(budget / 160)).map(message => clipText(message, limit)), budget);
 }
 
+function sameUsage(a: TokenUsage | undefined, b: TokenUsage | undefined): boolean {
+  if (!a || !b) return false;
+  return (
+    a.input_tokens === b.input_tokens &&
+    a.cached_input_tokens === b.cached_input_tokens &&
+    a.output_tokens === b.output_tokens
+  );
+}
+
 export function projectBriefForMcp(brief: BriefInput, detail: BriefDetail = "compact", options?: { listRow?: boolean }): CompactBrief {
   if (detail === "full") return brief;
+  const lean = detail === "lean";
   const git = brief.git_evidence;
   const scope = brief.review_scope;
   const running = brief.status === "running";
   const completed = brief.status === "completed";
+  const hasError = Boolean(brief.error || brief.errors?.length);
   const listRow = options?.listRow && !running;
   const review = projectReviewResult(brief.review_result);
   const omitRaw = completed && brief.kind === "review" && !review?.parse_error &&
     (review?.verdict === "APPROVE" || review?.verdict === "REQUEST_CHANGES");
   const message = omitRaw ? undefined : brief.last_message;
   const preview = listRow && message !== undefined ? clipLabel(message, 240) : message;
+  const lastMessageTruncated = brief.last_message_truncated ||
+    (omitRaw && brief.last_message && jsonBytes(brief.last_message) > COMPACT_BRIEF_MAX_BYTES) || undefined;
+  const deduplicateUsage = lean && Boolean(
+    brief.usage && (sameUsage(brief.usage, brief.turn_usage) || sameUsage(brief.usage, brief.session_usage)),
+  );
   const compact: CompactBrief = {
     job_id: brief.job_id, kind: brief.kind, status: brief.status, worker: brief.worker,
     role: brief.role, model: brief.model, reasoning_effort: brief.reasoning_effort, review_target: brief.review_target,
@@ -114,19 +130,21 @@ export function projectBriefForMcp(brief: BriefInput, detail: BriefDetail = "com
       last_activity_at: brief.last_activity_at, idle_seconds: brief.idle_seconds, idle_timeout_seconds: brief.idle_timeout_seconds,
       reconnect_count: brief.reconnect_count, last_error: brief.last_error,
     } : {
-      exit_code: brief.exit_code, last_message_file: brief.last_message_file,
-      takeover_command: brief.takeover_command,
+      exit_code: brief.exit_code,
+      ...(lean && completed && !hasError && !lastMessageTruncated ? {} : { last_message_file: brief.last_message_file }),
+      ...(lean && completed && !hasError ? {} : { takeover_command: brief.takeover_command }),
       ...(!completed ? { stderr_tail: brief.stderr_tail, recent_activity: brief.recent_activity } : {}),
     }),
-    usage: brief.usage, turn_usage: brief.turn_usage, session_usage: brief.session_usage,
+    ...(deduplicateUsage ? {} : { usage: brief.usage }),
+    turn_usage: brief.turn_usage, session_usage: brief.session_usage,
     turn_usage_unavailable_reason: brief.turn_usage_unavailable_reason,
     usage_delta_since_last_recorded: brief.usage_delta_since_last_recorded, usage_delta_since_job_id: brief.usage_delta_since_job_id,
     warnings: brief.warnings?.length ? brief.warnings : undefined,
     error: brief.error, errors: brief.errors?.length ? brief.errors : undefined, failed_commands: brief.failed_commands,
     logs_truncated: brief.logs_truncated, reasoning_truncated: brief.reasoning_truncated,
-    last_message_truncated: brief.last_message_truncated ||
-      (omitRaw && brief.last_message && jsonBytes(brief.last_message) > COMPACT_BRIEF_MAX_BYTES) || undefined,
+    last_message_truncated: lastMessageTruncated,
     hint: options?.listRow && running && brief.await_command && !brief.warnings?.length ? undefined : brief.hint,
+    ...(brief.context_hygiene && !listRow ? { context_hygiene: brief.context_hygiene } : {}),
     review_result: review,
     review_scope: scope?.scope_files && scope.scope_files.length > 20
       ? { ...scope, scope_files: scope.scope_files.slice(0, 20), scope_files_count: scope.scope_files.length } : scope,
@@ -138,7 +156,9 @@ export function projectBriefForMcp(brief: BriefInput, detail: BriefDetail = "com
       ...(listRow ? {} : { turn_diff_stat: git.turn_diff_stat }),
       ...(git.removed_untracked_files?.length ? { removed_untracked_files: git.removed_untracked_files } : {}),
       ...(git.edited_ignored_files?.length ? { edited_ignored_files: git.edited_ignored_files } : {}),
-      unexpected_changed_files: git.unexpected_changed_files, turn_baseline_ref: git.turn_baseline_ref, error: git.error,
+      unexpected_changed_files: git.unexpected_changed_files,
+      ...(lean ? {} : { turn_baseline_ref: git.turn_baseline_ref }),
+      error: git.error,
     } : undefined,
   };
   if (jsonBytes(compact) <= COMPACT_BRIEF_MAX_BYTES) return compact;
@@ -157,7 +177,8 @@ export function projectBriefForMcp(brief: BriefInput, detail: BriefDetail = "com
       (compact.failed_commands?.length ? ["See worker_inspect(section='failed_commands')"] : undefined),
     logs_truncated: brief.logs_truncated, reasoning_truncated: brief.reasoning_truncated,
     last_message_truncated: compact.last_message_truncated,
-    review_result: review, turn_usage: brief.turn_usage, session_usage: brief.session_usage, usage: brief.usage,
+    review_result: review, turn_usage: brief.turn_usage, session_usage: brief.session_usage,
+    ...(deduplicateUsage ? {} : { usage: brief.usage }),
     git_evidence: git ? {
       is_git_repo: git.is_git_repo, error: clipText(git.error, 1024),
       unexpected_changed_files: fitEntries(git.unexpected_changed_files, 8192) ??
@@ -168,6 +189,7 @@ export function projectBriefForMcp(brief: BriefInput, detail: BriefDetail = "com
       : options?.listRow && running && compact.await_command && !brief.warnings?.length
         ? undefined
         : "Shortened. Use worker_inspect(section='summary') for full evidence.",
+    ...(brief.context_hygiene && !options?.listRow ? { context_hygiene: brief.context_hygiene } : {}),
   };
   if (jsonBytes(reduced) > COMPACT_BRIEF_MAX_BYTES - 64 && reduced.await_command) {
     if (reduced.git_evidence) reduced.git_evidence.unexpected_changed_files = fitMessages(git?.unexpected_changed_files, 512);

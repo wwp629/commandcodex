@@ -95,6 +95,80 @@ function newestRunningJob(runs, conversationId, waitDir) {
   return running.find(meta => liveJob(meta, waitDir)) ?? running[0];
 }
 
+const HANDOFF_FILE_RE = /^handoff-([a-zA-Z0-9][a-zA-Z0-9_-]{0,127})\.json$/;
+
+function canonicalizePath(target) {
+  try { return fs.realpathSync.native(target); }
+  catch { return path.resolve(target); }
+}
+
+function isSameOrInside(target, base) {
+  if (target === base) return true;
+  const prefix = base.endsWith(path.sep) ? base : `${base}${path.sep}`;
+  return target.startsWith(prefix);
+}
+
+function isChildWithinDepth(child, parent, maxDepth = 2) {
+  if (parent === canonicalizePath(os.homedir()) || parent === path.parse(parent).root) {
+    return false;
+  }
+  const rel = path.relative(parent, child);
+  if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) return false;
+  return rel.split(path.sep).filter(Boolean).length <= maxDepth;
+}
+
+function findPendingHandoff(handoffsDir, inputCwd, conversationId) {
+  if (!inputCwd) return undefined;
+  let entries;
+  try { entries = fs.readdirSync(handoffsDir); }
+  catch { return undefined; }
+  const canonInput = canonicalizePath(inputCwd);
+  const nowMs = Date.now();
+  const pending = [];
+  for (const name of entries) {
+    const match = HANDOFF_FILE_RE.exec(name);
+    if (!match) continue;
+    const rec = readJson(path.join(handoffsDir, name));
+    if (!rec || typeof rec !== "object" || rec.handoff_id !== match[1]) continue;
+    if (rec.adopted_at !== undefined) continue;
+    if (typeof rec.expires_at !== "string" || !(Date.parse(rec.expires_at) > nowMs)) continue;
+    if (typeof rec.cwd !== "string" || !rec.cwd) continue;
+    pending.push(rec);
+  }
+  const candidates = [];
+  for (const rec of pending) {
+    if (rec.target_conversation_id && rec.target_conversation_id !== conversationId) continue;
+    if (rec.from_conversation_id === conversationId) continue;
+    if (
+      pending.some(
+        (other) =>
+          other.from_conversation_id === rec.from_conversation_id &&
+          Boolean(other.target_conversation_id) &&
+          other.target_conversation_id !== conversationId,
+      )
+    ) {
+      continue;
+    }
+    const canonRecCwd = canonicalizePath(rec.cwd);
+    const canonRecRoot = typeof rec.repo_root === "string" && rec.repo_root ? canonicalizePath(rec.repo_root) : undefined;
+    let tier;
+    if (canonInput === canonRecCwd || (canonRecRoot !== undefined && isSameOrInside(canonInput, canonRecRoot))) {
+      tier = 0;
+    } else if (isChildWithinDepth(canonRecRoot ?? canonRecCwd, canonInput, 2)) {
+      tier = 1;
+    } else {
+      continue;
+    }
+    candidates.push({ rec, tier });
+  }
+  candidates.sort((a, b) =>
+    a.tier - b.tier ||
+    String(b.rec.created_at ?? "").localeCompare(String(a.rec.created_at ?? "")) ||
+    String(b.rec.handoff_id ?? "").localeCompare(String(a.rec.handoff_id ?? "")),
+  );
+  return candidates[0]?.rec;
+}
+
 function restoreNotice() {
   try {
     const input = JSON.parse(fs.readFileSync(0, "utf8"));
@@ -124,7 +198,21 @@ function restoreNotice() {
       if (id === boundJobId) meta = candidate;
     }
     if (!resolved) meta = newestRunningJob(runs, conversationId, waitDir) ?? meta;
-    if (!binding && !meta) return {};
+    if (!binding && !meta) {
+      const handoffsDir = expand(readEnv("COMMANDCODEX_HANDOFFS_DIR", mcpEnv) || path.join(stateDir, "handoffs"));
+      const inputCwd = typeof input?.cwd === "string" ? input.cwd.trim() : "";
+      const pending = findPendingHandoff(handoffsDir, inputCwd, conversationId);
+      if (!pending) return {};
+      const goal = typeof pending.packet?.goal === "string" && pending.packet.goal.trim()
+        ? ` — ${pending.packet.goal.replace(/\s+/g, " ").trim().slice(0, 80)}`
+        : "";
+      const message = [
+        `Pending ccx handoff: ${pending.handoff_id}${goal}`,
+        `From ${pending.from_conversation_id} (${pending.worker}:${pending.session_id}) @ ${pending.cwd}`,
+        `To continue, call: worker_session(action="adopt", handoff_id=${JSON.stringify(pending.handoff_id)}, cwd=${JSON.stringify(pending.cwd)})`,
+      ].join("\n");
+      return { injectSteps: [{ systemMessage: { systemMessage: message, metadata: { user_markdown: message } } }] };
+    }
     const jobId = meta?.job_id ?? boundJobId;
     const lastJob = meta ? ` (${meta.kind}, ${meta.status})` : "";
     const extraLines = [];

@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -28,6 +28,7 @@ import {
   type GitFingerprint,
 } from "../git/inspector.js";
 import { activityFields } from "./activity.js";
+import { ContextHygieneTracker, DEFAULT_CONTEXT_WARN_TOKENS, parseContextWarnTokens } from "./context-watermark.js";
 import { isJobHeartbeatAlive, WaitBridge, type WaitRunningContext } from "./wait-bridge.js";
 import { acquireFileLock, adoptFileLock, type FileLock } from "../store/file-lock.js";
 import {
@@ -44,6 +45,7 @@ import {
 import { forceKillProcessGroup, LINE_TRUNCATED_SUFFIX } from "../drivers/process-group.js";
 import { BindingStore } from "../store/binding-store.js";
 import { GuardStore, canonicalizeGuardPath, isExemptSourcePath, resolveGuardDir } from "../store/guard-store.js";
+import { HandoffStore } from "../store/handoff-store.js";
 import {
   DEFAULT_INSPECT_MAX_CHARS, RunStore, aggregateConversationUsage, computeRecentTrend, historyRow,
   readFileRange, safeSliceHead, safeSliceTail, truncateHeadAtBoundary,
@@ -57,6 +59,7 @@ export { projectBriefForMcp } from "./projection.js";
 import { LANE_PATTERN } from "../types.js";
 import type {
   AppConfig,
+  BriefDetail,
   ContextPacket,
   ReasoningEffort,
   ReviewResult,
@@ -65,6 +68,9 @@ import type {
   ParsedEvent,
   DriverExitResult,
   FallbackLaunchSpec,
+  HandoffPacket,
+  HandoffRecord,
+  HandoffReviewSummary,
   InspectSection,
   JobBrief,
   JobKind,
@@ -88,7 +94,128 @@ import type {
 } from "../types.js";
 
 const MAX_BRIEF_DIFF_STAT_CHARS = 1500;
+const MAX_HANDOFF_PACKET_CHARS = 4500;
 const DEFAULT_LANE_WAIT_CAP_SECONDS = 2;
+
+function clipHandoffText(text: string | undefined, maxChars: number): string | undefined {
+  if (!text) return undefined;
+  const trimmed = text.trim();
+  if (!trimmed) return undefined;
+  if (trimmed.length <= maxChars) return trimmed;
+  if (maxChars <= 1) return trimmed.slice(0, maxChars);
+  return `${trimmed.slice(0, maxChars - 1)}…`;
+}
+
+function readGitSummarySync(cwd: string): { branch?: string; dirty_count?: number } | undefined {
+  try {
+    const branchRaw = execFileSync("git", ["rev-parse", "--abbrev-ref", "HEAD"], {
+      cwd,
+      encoding: "utf8",
+      timeout: 2000,
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+    const statusRaw = execFileSync("git", ["status", "--porcelain"], {
+      cwd,
+      encoding: "utf8",
+      timeout: 2000,
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    const dirtyCount = statusRaw
+      .split(/\r?\n/)
+      .filter((line) => line.length > 0)
+      .length;
+    return {
+      ...(branchRaw && branchRaw !== "HEAD" ? { branch: branchRaw } : {}),
+      dirty_count: dirtyCount,
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+function fitHandoffPacket(raw: HandoffPacket, maxChars = MAX_HANDOFF_PACKET_CHARS): HandoffPacket {
+  const packet: HandoffPacket = structuredClone(raw);
+  const fits = () => JSON.stringify(packet).length <= maxChars;
+  if (fits()) return packet;
+
+  for (const [summaryCap, filesCap] of [
+    [160, 10],
+    [80, 5],
+    [0, 3],
+    [0, 0],
+  ] as const) {
+    for (const job of packet.recent_jobs) {
+      if (summaryCap === 0) delete job.summary;
+      else job.summary = clipHandoffText(job.summary, summaryCap);
+      if (filesCap === 0) delete job.changed_files;
+      else if (job.changed_files) job.changed_files = job.changed_files.slice(0, filesCap);
+    }
+    if (fits()) return packet;
+  }
+
+  while (packet.recent_jobs.length > 0 && !fits()) {
+    packet.recent_jobs.pop();
+  }
+  if (fits()) return packet;
+
+  if (packet.latest_review) {
+    if (packet.latest_review.findings) {
+      packet.latest_review.findings = packet.latest_review.findings
+        .slice(0, 3)
+        .map((f) => ({ ...f, issue: clipHandoffText(f.issue, 120) ?? "" }));
+    }
+    if (fits()) return packet;
+    packet.latest_review.summary = clipHandoffText(packet.latest_review.summary, 160);
+    if (fits()) return packet;
+    delete packet.latest_review.findings;
+    if (fits()) return packet;
+    delete packet.latest_review.summary;
+    if (fits()) return packet;
+    delete packet.latest_review;
+    if (fits()) return packet;
+  }
+
+  for (const cap of [240, 120, 60, 0]) {
+    if (cap === 0) {
+      delete packet.goal;
+      delete packet.next_steps;
+      delete packet.decisions;
+      delete packet.constraints;
+      delete packet.untransferred_lanes;
+    } else {
+      packet.goal = clipHandoffText(packet.goal, cap);
+      if (packet.next_steps) {
+        packet.next_steps = packet.next_steps.slice(0, 4).map((s) => clipHandoffText(s, cap)!).filter(Boolean);
+      }
+      if (packet.decisions) {
+        packet.decisions = packet.decisions.slice(0, 4).map((s) => clipHandoffText(s, cap)!).filter(Boolean);
+      }
+      if (packet.constraints) {
+        packet.constraints = packet.constraints.slice(0, 4).map((s) => clipHandoffText(s, cap)!).filter(Boolean);
+      }
+    }
+    if (fits()) return packet;
+  }
+
+  return {
+    cwd: clipHandoffText(packet.cwd, 200) ?? packet.cwd,
+    worker: packet.worker,
+    session_id: packet.session_id,
+    recent_jobs: [],
+  };
+}
+
+function matchesWorkspacePaths(cwdA: string, rootA: string | undefined, cwdB: string, rootB: string | undefined): boolean {
+  const canonA = canonicalizeGuardPath(cwdA);
+  const canonRootA = rootA ? canonicalizeGuardPath(rootA) : undefined;
+  const canonB = canonicalizeGuardPath(cwdB);
+  const canonRootB = rootB ? canonicalizeGuardPath(rootB) : undefined;
+  if (canonA === canonB) return true;
+  if (canonRootA && canonRootB && canonRootA === canonRootB) return true;
+  if (canonRootA && canonB === canonRootA) return true;
+  if (canonRootB && canonA === canonRootB) return true;
+  return false;
+}
 
 function resolveEffectiveWaitSeconds(
   input: { async?: boolean; waitSeconds?: number; lane?: string },
@@ -331,7 +458,7 @@ export interface ReviewInput {
 }
 
 export interface SessionActionInput {
-  action: "get" | "reset" | "bind" | "list" | "history" | "direct_patch" | "route";
+  action: "get" | "reset" | "bind" | "list" | "history" | "direct_patch" | "route" | "handoff" | "adopt";
   lane?: string;
   limit?: number;
   offset?: number;
@@ -354,6 +481,13 @@ export interface SessionActionInput {
   fallbackPermissionMode?: PermissionMode;
   clearFallback?: boolean;
   clear?: boolean;
+  goal?: string;
+  nextSteps?: string[];
+  decisions?: string[];
+  constraints?: string[];
+  handoffId?: string;
+  fromConversationId?: string;
+  force?: boolean;
 }
 
 function scopedConversation(id: string, lane?: string): string;
@@ -780,6 +914,8 @@ export class JobManager {
   private readonly waitBridge: WaitBridge;
   private readonly guardDir: string;
   private readonly guardStore: GuardStore;
+  readonly handoffStore: HandoffStore;
+  private readonly contextHygieneTracker = new ContextHygieneTracker();
   private readonly detachedRunnerEntry?: string;
   private closing = false;
   private readonly orphanJobs = new Map<string, JobMeta>();
@@ -807,9 +943,12 @@ export class JobManager {
     private readonly registry: DriverRegistry,
     options: JobManagerOptions = {},
   ) {
-    this.waitBridge = new WaitBridge(config.waitDir);
+    this.waitBridge = new WaitBridge(config.waitDir, { quietHb: config.waitQuietHb });
     this.guardDir = resolveGuardDir(config.bindingsFile);
     this.guardStore = new GuardStore(this.guardDir);
+    this.handoffStore = new HandoffStore(
+      config.handoffsDir ?? path.join(path.dirname(config.bindingsFile), "handoffs"),
+    );
     this.detachedRunnerEntry = options.detachedRunnerEntry;
     if (!options.skipOrphanScan) {
       this.reconcileOrphans(true);
@@ -968,12 +1107,13 @@ export class JobManager {
       const id = input.previousReviewJob;
       if (!/^[a-zA-Z0-9_-]+$/.test(id)) throw new Error("Invalid previous_review_job");
       const previous = this.store.getMeta(id);
-      if (!previous || previous.job_id !== id || previous.conversation_id !== conversationId ||
+      const binding = this.bindingStore.get(conversationId);
+      if (!previous || previous.job_id !== id || !this.isOwnedOrAdoptedHistory(previous, conversationId, binding) ||
           previous.kind !== "review" || previous.status !== "completed") {
         throw new Error("previous_review_job must be a completed review in this conversation and lane");
       }
       const summary = previous.review_result ? undefined : this.store.getSummary(id);
-      if (summary && (summary.job_id !== id || summary.kind !== "review" || summary.conversation_id !== conversationId)) {
+      if (summary && (summary.job_id !== id || summary.kind !== "review" || summary.conversation_id !== previous.conversation_id)) {
         throw new Error("previous_review_job summary does not match the review");
       }
       prompt = formatReviewFollowup(id, previous.review_result ?? summary?.review_result, previous.review_scope ?? summary?.review_scope);
@@ -1230,6 +1370,13 @@ export class JobManager {
       );
     }
 
+    if (input.action === "handoff") {
+      return this.handleHandoff(input, conversationId, cwd);
+    }
+    if (input.action === "adopt") {
+      return this.handleAdopt(input, conversationId, cwd);
+    }
+
     const indexed = this.bindingStore.get(conversationId);
     const bindingJobId = indexed?.active_job_id || indexed?.latest_job_id;
     if (bindingJobId) this.reconcileJob(bindingJobId);
@@ -1333,6 +1480,7 @@ export class JobManager {
         last_session_turn_job_id: undefined,
         last_session_usage: undefined,
         last_session_usage_job_id: undefined,
+        adopted_lineage: sameSession ? existing?.adopted_lineage : undefined,
         created_at: existing?.created_at ?? now,
         updated_at: now,
       };
@@ -1345,6 +1493,21 @@ export class JobManager {
     } finally { lock.release(); }
   }
 
+  defaultBriefDetail(): BriefDetail {
+    return this.config.defaultDetail ?? "compact";
+  }
+
+  private withContextHygiene(brief: JobBrief): JobBrief {
+    const envRaw = process.env.COMMANDCODEX_CONTEXT_WARN_TOKENS;
+    const envTokens = envRaw !== undefined ? parseContextWarnTokens(envRaw) : undefined;
+    const warnTokens =
+      envTokens === 0
+        ? 0
+        : (this.config.contextWarnTokens ?? envTokens ?? DEFAULT_CONTEXT_WARN_TOKENS);
+    const hint = this.contextHygieneTracker.evaluate(brief, { warnTokens });
+    return hint ? { ...brief, context_hygiene: hint } : brief;
+  }
+
   async wait(
     jobId?: string,
     waitSeconds?: number,
@@ -1352,7 +1515,9 @@ export class JobManager {
     onProgress?: ProgressListener,
     lane?: string,
   ): Promise<JobBrief> {
-    const resolvedJobId = this.resolveJobIdForControl(jobId, scopedConversation(conversationId, lane));
+    const resolvedJobId = this.resolveJobIdForControl(jobId, scopedConversation(conversationId, lane), {
+      allowAdoptedHistory: false,
+    });
     this.reconcileJob(resolvedJobId);
     const active = this.activeJobs.get(resolvedJobId);
     if (!active) {
@@ -1360,7 +1525,7 @@ export class JobManager {
         return this.waitForExternalJob(resolvedJobId, waitSeconds, onProgress);
       }
       const meta = this.store.getMeta(resolvedJobId);
-      if (meta) return this.briefForMeta(meta);
+      if (meta) return this.withContextHygiene(this.briefForMeta(meta));
       throw new Error(`Job "${resolvedJobId}" not found.`);
     }
 
@@ -1387,7 +1552,7 @@ export class JobManager {
     this.reconcileOrphans();
     if (conversationId !== undefined && !conversationId.trim()) throw new Error("conversation_id must not be empty");
     if (jobId) {
-      jobId = this.resolveJobIdForControl(jobId, conversationId);
+      jobId = this.resolveJobIdForControl(jobId, conversationId, { allowAdoptedHistory: true });
       this.reconcileJob(jobId);
       const active = this.activeJobs.get(jobId);
       if (active) {
@@ -1420,7 +1585,7 @@ export class JobManager {
   async cancel(jobId?: string, conversationId?: string, lane?: string): Promise<JobBrief> {
     conversationId = scopedConversation(conversationId, lane);
     this.reconcileOrphans();
-    const resolvedJobId = this.resolveJobIdForControl(jobId, conversationId);
+    const resolvedJobId = this.resolveJobIdForControl(jobId, conversationId, { allowAdoptedHistory: false });
     const prep = this.preparingDetachedJobs.get(resolvedJobId);
     if (prep) {
       prep.cancelled = true;
@@ -1657,7 +1822,7 @@ export class JobManager {
       throw new Error(`Job "${jobId}" not found.`);
     }
     const conversationId = scopedConversation(options.conversationId?.trim(), options.lane);
-    if (conversationId && meta.conversation_id !== conversationId) {
+    if (conversationId && !this.isOwnedOrAdoptedHistory(meta, conversationId)) {
       throw new Error(`Job "${jobId}" belongs to a different conversation`);
     }
 
@@ -2270,9 +2435,482 @@ export class JobManager {
     }
   }
 
+  private isAdoptedHistoricalMeta(meta: JobMeta, binding?: SessionBinding): boolean {
+    if (meta.status === "running") return false;
+    const lineage = binding?.adopted_lineage;
+    if (!lineage?.length) return false;
+    const entry = lineage.find((item) => item.conversation_id === meta.conversation_id);
+    if (!entry) return false;
+    if (meta.timeline_sequence !== undefined) {
+      return meta.timeline_sequence <= entry.max_timeline_sequence;
+    }
+    return meta.created_at <= entry.adopted_at;
+  }
+
+  private isOwnedOrAdoptedHistory(meta: JobMeta, conversationId: string, binding?: SessionBinding): boolean {
+    if (meta.conversation_id === conversationId) return true;
+    return this.isAdoptedHistoricalMeta(meta, binding ?? this.bindingStore.get(conversationId));
+  }
+
+  private listConversationLanes(hostId: string): string[] {
+    const prefix = `${hostId}#lane:`;
+    const lanes = new Set<string>();
+    const add = (cid?: string) => {
+      if (cid?.startsWith(prefix)) lanes.add(cid.slice(prefix.length));
+    };
+    for (const binding of this.bindingStore.list()) add(binding.conversation_id);
+    for (const cid of this.activeByConversation.keys()) add(cid);
+    for (const meta of this.store.listRuns(Infinity)) add(meta.conversation_id);
+    return [...lanes].sort();
+  }
+
+  private findRunningJobsForHost(hostId: string): JobMeta[] {
+    const prefix = `${hostId}#lane:`;
+    const seen = new Set<string>();
+    const running: JobMeta[] = [];
+    const check = (meta?: JobMeta) => {
+      if (!meta || seen.has(meta.job_id)) return;
+      const cid = meta.conversation_id;
+      if (cid !== hostId && !cid?.startsWith(prefix)) return;
+      this.reconcileJob(meta.job_id);
+      const refreshed = this.activeJobs.get(meta.job_id)?.meta ?? this.store.getMeta(meta.job_id) ?? meta;
+      if (refreshed.status === "running" || this.activeJobs.has(refreshed.job_id) ||
+          this.orphanJobs.has(refreshed.job_id) || this.preparingDetachedJobs.has(refreshed.job_id)) {
+        seen.add(refreshed.job_id);
+        running.push(refreshed);
+      }
+    };
+    for (const active of this.activeJobs.values()) check(active.meta);
+    for (const meta of this.store.listRuns(Infinity)) {
+      if (meta.status === "running") check(meta);
+    }
+    return running;
+  }
+
+  private acquireConversationTransferLocks(
+    conversationIds: string[],
+    laneSlotHostIds: string[] = conversationIds,
+  ): FileLock[] {
+    const keys = new Set<string>();
+    for (const cid of conversationIds) {
+      if (cid?.trim()) keys.add(`conversation:${cid.trim()}`);
+    }
+    for (const hostId of laneSlotHostIds) {
+      if (!hostId?.trim()) continue;
+      const base = hostId.trim();
+      for (let n = 0; n < 4; n++) keys.add(`lane-slot:${n}:${base}`);
+    }
+    const sortedKeys = [...keys].sort();
+    const locks: FileLock[] = [];
+    try {
+      for (const key of sortedKeys) {
+        locks.push(this.acquireSlotLock(key));
+      }
+      return locks;
+    } catch (err) {
+      for (let i = locks.length - 1; i >= 0; i--) locks[i].release();
+      if (err instanceof Error && err.message.startsWith("Resource is busy")) {
+        throw new Error(`Cannot transfer conversation while another turn or transfer is active (${err.message})`);
+      }
+      throw err;
+    }
+  }
+
+  private maxTimelineSequenceForConversation(conversationId: string): number {
+    let max = 0;
+    for (const meta of this.store.queryRuns({ conversationId, limit: Infinity })) {
+      if (meta.timeline_sequence !== undefined && Number.isFinite(meta.timeline_sequence) && meta.timeline_sequence > max) {
+        max = meta.timeline_sequence;
+      }
+    }
+    return max;
+  }
+
+  private buildHandoffPacket(
+    binding: SessionBinding,
+    repoRoot: string | undefined,
+    untransferredLanes: string[],
+    overrides: Pick<SessionActionInput, "goal" | "nextSteps" | "decisions" | "constraints"> = {},
+    maxTimelineSequence?: number,
+  ): HandoffPacket {
+    const runs = this.store.queryRuns({ conversationId: binding.conversation_id, limit: Infinity });
+    const finished = runs.filter((m) => m.status !== "running" && (maxTimelineSequence === undefined || (m.timeline_sequence ?? 0) <= maxTimelineSequence));
+    const recentJobs = finished.slice(0, 3).map((meta) => {
+      const brief = this.briefForMeta(meta);
+      const changed = brief.git_evidence?.turn_changed_files ?? brief.git_evidence?.changed_files;
+      const summary = clipHandoffText(meta.review_result?.summary ?? brief.last_message, 300);
+      return {
+        job_id: meta.job_id,
+        kind: meta.kind,
+        status: meta.status,
+        ...(summary ? { summary } : {}),
+        ...(changed?.length ? { changed_files: changed.slice(0, 20) } : {}),
+      };
+    });
+
+    const latestReviewMeta = finished.find((meta) => meta.kind === "review" && (meta.review_result || this.store.getSummary(meta.job_id)?.review_result));
+    const latestReviewResult = latestReviewMeta
+      ? latestReviewMeta.review_result ?? this.store.getSummary(latestReviewMeta.job_id)?.review_result
+      : undefined;
+    let latestReview: HandoffReviewSummary | undefined;
+    if (latestReviewMeta && latestReviewResult) {
+      const blockingFindings = (latestReviewResult.findings ?? [])
+        .filter((f) => f.severity === "critical" || f.severity === "high")
+        .slice(0, 6)
+        .map((f) => ({
+          severity: f.severity,
+          ...(f.file ? { file: f.file } : {}),
+          ...(f.line !== undefined ? { line: f.line } : {}),
+          issue: clipHandoffText(f.issue, 240) ?? "",
+        }));
+      latestReview = {
+        job_id: latestReviewMeta.job_id,
+        verdict: latestReviewResult.verdict,
+        ...(latestReviewResult.blocking_count !== undefined ? { blocking_count: latestReviewResult.blocking_count } : {}),
+        ...(latestReviewResult.summary ? { summary: clipHandoffText(latestReviewResult.summary, 400) } : {}),
+        ...(blockingFindings.length ? { findings: blockingFindings } : {}),
+      };
+    }
+
+    const gitLive = readGitSummarySync(binding.cwd);
+    const gitFallback = finished[0] ? this.briefForMeta(finished[0]).git_evidence : undefined;
+    const git = gitLive ?? (gitFallback && (gitFallback.branch || gitFallback.repo_dirty_count !== undefined)
+      ? {
+          ...(gitFallback.branch ? { branch: gitFallback.branch } : {}),
+          ...(gitFallback.repo_dirty_count !== undefined ? { dirty_count: gitFallback.repo_dirty_count } : {}),
+        }
+      : undefined);
+
+    const raw: HandoffPacket = {
+      ...(overrides.goal?.trim() ? { goal: overrides.goal.trim() } : {}),
+      ...(overrides.nextSteps?.length ? { next_steps: overrides.nextSteps } : {}),
+      ...(overrides.decisions?.length ? { decisions: overrides.decisions } : {}),
+      ...(overrides.constraints?.length ? { constraints: overrides.constraints } : {}),
+      cwd: binding.cwd,
+      ...(repoRoot ? { repo_root: repoRoot } : {}),
+      ...(git ? { git } : {}),
+      worker: binding.worker,
+      session_id: binding.session_id,
+      ...(binding.review_worker ? { review_worker: binding.review_worker } : {}),
+      ...(binding.review_session_id ? { review_session_id: binding.review_session_id } : {}),
+      recent_jobs: recentJobs,
+      ...(latestReview ? { latest_review: latestReview } : {}),
+      ...(untransferredLanes.length ? { untransferred_lanes: untransferredLanes } : {}),
+    };
+    return fitHandoffPacket(raw, MAX_HANDOFF_PACKET_CHARS);
+  }
+
+  private handleHandoff(
+    input: SessionActionInput,
+    conversationId: string,
+    _cwd?: string,
+  ): Record<string, unknown> {
+    if (input.lane !== undefined) {
+      throw new Error("handoff must be called on the main conversation, not on a lane");
+    }
+    const locks = this.acquireConversationTransferLocks([conversationId]);
+    try {
+      const running = this.findRunningJobsForHost(conversationId);
+      if (running.length > 0) {
+        const ids = running.map((j) => j.job_id).join(", ");
+        throw new Error(`Cannot handoff conversation "${conversationId}" while job(s) are still running: ${ids}`);
+      }
+      const binding = this.bindingStore.get(conversationId);
+      if (!binding) {
+        throw new Error(`No session binding found for conversation "${conversationId}"`);
+      }
+      const maxTimelineSequence = this.maxTimelineSequenceForConversation(conversationId);
+      const repoRoot = resolveGitRootSync(binding.cwd);
+      const untransferredLanes = this.listConversationLanes(conversationId);
+      const packet = this.buildHandoffPacket(binding, repoRoot, untransferredLanes, {
+        goal: input.goal,
+        nextSteps: input.nextSteps,
+        decisions: input.decisions,
+        constraints: input.constraints,
+      });
+      const record = this.handoffStore.create({
+        from_conversation_id: conversationId,
+        cwd: binding.cwd,
+        ...(repoRoot ? { repo_root: repoRoot } : {}),
+        worker: binding.worker,
+        session_id: binding.session_id,
+        ...(binding.review_worker ? { review_worker: binding.review_worker } : {}),
+        ...(binding.review_session_id ? { review_session_id: binding.review_session_id } : {}),
+        ...(binding.latest_review_job_id ? { latest_review_job_id: binding.latest_review_job_id } : {}),
+        max_timeline_sequence: maxTimelineSequence,
+        ...(untransferredLanes.length ? { untransferred_lanes: untransferredLanes } : {}),
+        packet,
+      });
+      return {
+        handoff_id: record.handoff_id,
+        from_conversation_id: conversationId,
+        cwd: record.cwd,
+        repo_root: record.repo_root ?? null,
+        worker: record.worker,
+        session_id: record.session_id,
+        review_worker: record.review_worker ?? null,
+        review_session_id: record.review_session_id ?? null,
+        untransferred_lanes: untransferredLanes,
+        packet: record.packet,
+        expires_at: record.expires_at,
+        handoff_command: `ccx handoff --open ${record.handoff_id}`,
+        adopt_hint: `Call worker_session(action="adopt", handoff_id="${record.handoff_id}", conversation_id="<new_conversation_id>")`,
+      };
+    } finally {
+      for (let i = locks.length - 1; i >= 0; i--) locks[i].release();
+    }
+  }
+
+  private handleAdopt(
+    input: SessionActionInput,
+    conversationId: string,
+    cwd?: string,
+  ): Record<string, unknown> {
+    if (input.lane !== undefined) {
+      throw new Error("adopt must be called on the main conversation, not on a lane");
+    }
+
+    let handoff: HandoffRecord | undefined;
+    let fromId: string | undefined;
+
+    if (input.handoffId?.trim()) {
+      const requestedId = input.handoffId.trim();
+      handoff = this.handoffStore.get(requestedId);
+      if (!handoff) {
+        throw new Error(`Handoff "${requestedId}" not found`);
+      }
+      if (handoff.adopted_at !== undefined && handoff.adopted_by !== conversationId) {
+        throw new Error(`Handoff "${requestedId}" was already adopted by "${handoff.adopted_by}"`);
+      }
+      if (handoff.target_conversation_id && handoff.target_conversation_id !== conversationId) {
+        throw new Error(`Handoff "${requestedId}" is reserved for conversation "${handoff.target_conversation_id}"`);
+      }
+      fromId = handoff.from_conversation_id;
+    } else if (input.fromConversationId?.trim()) {
+      const rawFrom = input.fromConversationId.trim();
+      if (rawFrom.includes("#lane:")) {
+        throw new Error("from_conversation_id must refer to a main conversation, not a lane");
+      }
+      fromId = rawFrom;
+    } else if (cwd) {
+      const repoRoot = resolveGitRootSync(cwd);
+      handoff = this.handoffStore.findPendingForWorkspace(cwd, repoRoot, conversationId);
+      if (handoff) {
+        fromId = handoff.from_conversation_id;
+      } else {
+        const candidate = this.bindingStore.list().find((binding) => {
+          if (binding.conversation_id === conversationId) return false;
+          if (binding.conversation_id.includes("#lane:")) return false;
+          if (binding.active_job_id != null) return false;
+          if (this.handoffStore.hasActiveReservationForOther(binding.conversation_id, conversationId)) return false;
+          const bindingRoot = resolveGitRootSync(binding.cwd);
+          return matchesWorkspacePaths(binding.cwd, bindingRoot, cwd, repoRoot);
+        });
+        if (!candidate) {
+          throw new Error(`No pending handoff or idle session binding found for workspace "${cwd}"`);
+        }
+        fromId = candidate.conversation_id;
+      }
+    } else {
+      throw new Error("Specify handoff_id, from_conversation_id, or cwd for worker_session action 'adopt'");
+    }
+
+    if (fromId === conversationId) {
+      throw new Error("Cannot adopt a session from the same conversation");
+    }
+
+    const locks = this.acquireConversationTransferLocks([fromId, conversationId], [fromId, conversationId]);
+    try {
+      const targetRunning = this.findRunningJobsForHost(conversationId);
+      if (targetRunning.length > 0) {
+        const ids = targetRunning.map((j) => j.job_id).join(", ");
+        throw new Error(`Cannot adopt into conversation "${conversationId}" while job(s) are still running: ${ids}`);
+      }
+
+      const sourceBinding = this.bindingStore.get(fromId);
+      if (handoff) {
+        const fresh = this.handoffStore.get(handoff.handoff_id);
+        if (!fresh) throw new Error(`Handoff "${handoff.handoff_id}" not found`);
+        if (fresh.adopted_at !== undefined && fresh.adopted_by !== conversationId) {
+          throw new Error(`Handoff "${fresh.handoff_id}" was already adopted by "${fresh.adopted_by}"`);
+        }
+        if (fresh.target_conversation_id && fresh.target_conversation_id !== conversationId) {
+          throw new Error(`Handoff "${fresh.handoff_id}" is reserved for conversation "${fresh.target_conversation_id}"`);
+        }
+        handoff = fresh;
+      }
+
+      if (!sourceBinding || (handoff && (sourceBinding.worker !== handoff.worker || sourceBinding.session_id !== handoff.session_id))) {
+        const targetBinding = this.bindingStore.get(conversationId);
+        const lineageEntry = targetBinding?.adopted_lineage?.find((entry) => entry.conversation_id === fromId);
+        const alreadyAdoptedFromSource = Boolean(lineageEntry);
+        const matchesHandoff = !handoff || (
+          targetBinding?.worker === handoff.worker &&
+          targetBinding?.session_id === handoff.session_id
+        );
+        if (targetBinding && alreadyAdoptedFromSource && matchesHandoff) {
+          const alreadyFullyCommitted = Boolean(
+            handoff && handoff.adopted_at !== undefined && handoff.adopted_by === conversationId,
+          );
+          if (!alreadyFullyCommitted) {
+            const sourceGuard = !sourceBinding ? this.guardStore.get(fromId) : undefined;
+            if (sourceGuard && Date.parse(sourceGuard.updated_at) <= Date.parse(lineageEntry!.adopted_at)) {
+              this.guardStore.delete(fromId);
+            }
+            if (handoff && handoff.adopted_at === undefined) {
+              handoff = this.handoffStore.markAdopted(
+                handoff.handoff_id,
+                conversationId,
+                lineageEntry!.adopted_at,
+                { allowExpired: true },
+              );
+            }
+          }
+          const untransferredLanes = handoff?.untransferred_lanes ?? this.listConversationLanes(fromId);
+          const packetRefreshed = Boolean(handoff && handoff.max_timeline_sequence !== undefined && lineageEntry!.max_timeline_sequence > handoff.max_timeline_sequence);
+          const packet = handoff && !packetRefreshed
+            ? handoff.packet
+            : this.buildHandoffPacket({ ...targetBinding, conversation_id: fromId }, resolveGitRootSync(targetBinding.cwd), untransferredLanes,
+                handoff ? { goal: handoff.packet.goal, nextSteps: handoff.packet.next_steps, decisions: handoff.packet.decisions, constraints: handoff.packet.constraints } : undefined,
+                lineageEntry!.max_timeline_sequence);
+          const sessionRouting = this.guardStore.getEffectiveSessionRouting(conversationId);
+          return {
+            adopted: true,
+            recovered: true,
+            from_conversation_id: fromId,
+            handoff_id: handoff?.handoff_id ?? null,
+            binding: formatBindingView(targetBinding),
+            replaced_conversation_session_id: null,
+            effective_roles: buildEffectiveRoles(this.config, sessionRouting),
+            packet, ...(packetRefreshed ? { packet_refreshed: true } : {}),
+            untransferred_lanes: untransferredLanes,
+          };
+        }
+        if (!sourceBinding) throw new Error(`Source binding "${fromId}" not found`);
+      }
+
+      // Lock order: conversation slots -> source-handoff lock -> handoff file lock / guard locks / bindings.json.lock.
+      return this.handoffStore.withSourceLock(fromId, () => {
+        if (handoff) {
+          const fresh = this.handoffStore.get(handoff.handoff_id);
+          if (!fresh) throw new Error(`Handoff "${handoff.handoff_id}" not found`);
+          if (fresh.adopted_at !== undefined && fresh.adopted_by !== conversationId) {
+            throw new Error(`Handoff "${fresh.handoff_id}" was already adopted by "${fresh.adopted_by}"`);
+          }
+          if (fresh.adopted_at === undefined && Date.parse(fresh.expires_at) <= Date.now()) {
+            throw new Error(`Handoff "${fresh.handoff_id}" has expired`);
+          }
+          if (fresh.target_conversation_id && fresh.target_conversation_id !== conversationId) {
+            throw new Error(`Handoff "${fresh.handoff_id}" is reserved for conversation "${fresh.target_conversation_id}"`);
+          }
+          handoff = fresh;
+        }
+
+        const reserved = this.handoffStore.hasActiveReservationForOther(fromId, conversationId);
+        if (reserved) {
+          throw new Error(
+            `Source conversation "${fromId}" has an active handoff "${reserved.handoff_id}" reserved for "${reserved.target_conversation_id}"`,
+          );
+        }
+
+        const sourceRunning = this.findRunningJobsForHost(fromId);
+        if (sourceRunning.length > 0) {
+          const ids = sourceRunning.map((j) => j.job_id).join(", ");
+          throw new Error(`Cannot adopt from conversation "${fromId}" while job(s) are still running: ${ids}`);
+        }
+
+        if (handoff && (sourceBinding.worker !== handoff.worker || sourceBinding.session_id !== handoff.session_id)) {
+          throw new Error(
+            `Source binding "${fromId}" changed since handoff "${handoff.handoff_id}" was created ` +
+            `(expected ${handoff.worker}:${handoff.session_id}, got ${sourceBinding.worker}:${sourceBinding.session_id})`,
+          );
+        }
+
+        const wasReservedForSelf = Boolean(handoff && handoff.target_conversation_id === conversationId);
+        if (handoff && !wasReservedForSelf) {
+          handoff = this.handoffStore.reserveTargetUnderSourceLock(handoff.handoff_id, conversationId);
+        }
+
+        const now = new Date().toISOString();
+        const currentMaxTimelineSeq = this.maxTimelineSequenceForConversation(fromId);
+        const untransferredLanes = handoff?.untransferred_lanes ?? this.listConversationLanes(fromId);
+        const packetRefreshed = Boolean(
+          handoff &&
+          handoff.max_timeline_sequence !== undefined &&
+          currentMaxTimelineSeq > handoff.max_timeline_sequence,
+        );
+        const packet = handoff && !packetRefreshed
+          ? handoff.packet
+          : this.buildHandoffPacket(
+              { ...sourceBinding, conversation_id: fromId },
+              resolveGitRootSync(sourceBinding.cwd),
+              untransferredLanes,
+              handoff
+                ? {
+                    goal: handoff.packet.goal,
+                    nextSteps: handoff.packet.next_steps,
+                    decisions: handoff.packet.decisions,
+                    constraints: handoff.packet.constraints,
+                  }
+                : undefined,
+            );
+
+        // Step 2: Copy transferable guard state to target before the binding commit point.
+        let guardCopy: { copied: boolean; previousTarget?: ReturnType<GuardStore["get"]> };
+        try {
+          guardCopy = this.guardStore.copyForTransfer(fromId, conversationId);
+        } catch (err) {
+          if (handoff && !wasReservedForSelf) {
+            this.handoffStore.releaseTargetReservationUnlocked(handoff.handoff_id, conversationId);
+          }
+          throw err;
+        }
+
+        // Step 3 (Commit Point): Atomic binding transfer; rollback target guard and new reservation if it fails.
+        let transferResult: { binding: SessionBinding; replaced?: SessionBinding };
+        try {
+          transferResult = this.bindingStore.transfer(fromId, conversationId, {
+            force: input.force,
+            maxTimelineSequence: currentMaxTimelineSeq,
+            adoptedAt: now,
+          });
+        } catch (err) {
+          this.guardStore.restoreState(conversationId, guardCopy.previousTarget);
+          if (handoff && !wasReservedForSelf) {
+            this.handoffStore.releaseTargetReservationUnlocked(handoff.handoff_id, conversationId);
+          }
+          throw err;
+        }
+
+        // Step 4: Post-commit cleanup (idempotently recoverable if retried after partial failure).
+        this.guardStore.delete(fromId);
+        if (handoff) {
+          handoff = this.handoffStore.markAdopted(handoff.handoff_id, conversationId, now);
+        }
+
+        const sessionRouting = this.guardStore.getEffectiveSessionRouting(conversationId);
+        return {
+          adopted: true,
+          recovered: false,
+          from_conversation_id: fromId,
+          handoff_id: handoff?.handoff_id ?? null,
+          binding: formatBindingView(transferResult.binding),
+          replaced_conversation_session_id: transferResult.replaced?.session_id ?? null,
+          effective_roles: buildEffectiveRoles(this.config, sessionRouting),
+          packet,
+          ...(packetRefreshed ? { packet_refreshed: true } : {}),
+          untransferred_lanes: untransferredLanes,
+        };
+      });
+    } finally {
+      for (let i = locks.length - 1; i >= 0; i--) locks[i].release();
+    }
+  }
+
   private resolveJobIdForControl(
     explicitJobId?: string,
     conversationId?: string,
+    options?: { allowAdoptedHistory?: boolean },
   ): string {
     const trimmedConv = conversationId?.trim();
     if (conversationId !== undefined && !trimmedConv) throw new Error("conversation_id must not be empty");
@@ -2280,7 +2918,13 @@ export class JobManager {
       const id = explicitJobId.trim();
       const meta = this.activeJobs.get(id)?.meta ?? this.store.getMeta(id);
       if (meta && trimmedConv && meta.conversation_id !== trimmedConv) {
-        throw new Error(`Job "${id}" belongs to a different conversation`);
+        const allowAdopted = Boolean(
+          options?.allowAdoptedHistory &&
+          this.isAdoptedHistoricalMeta(meta, this.bindingStore.get(trimmedConv)),
+        );
+        if (!allowAdopted) {
+          throw new Error(`Job "${id}" belongs to a different conversation`);
+        }
       }
       return id;
     }
@@ -2491,6 +3135,7 @@ export class JobManager {
     }
     const now = new Date().toISOString();
     const prev = this.bindingStore.get(active.meta.conversation_id);
+    const sameSession = Boolean(prev && prev.worker === active.meta.worker && prev.session_id === active.meta.session_id);
     const defaultExecuteWorker = resolveRoleRouting("send", "execute", this.config, this.guardStore.getEffectiveSessionRouting(active.meta.conversation_id)).worker ?? this.config.defaultWorker;
     const seedSeparateReviewer = !prev && active.meta.kind === "review" && active.meta.worker !== defaultExecuteWorker;
     const binding: SessionBinding = {
@@ -2518,6 +3163,7 @@ export class JobManager {
       last_git_fingerprint: fp?.fingerprint ?? (active.resumedSession ? prev?.last_git_fingerprint : undefined),
       last_git_head: fp?.head ?? (active.resumedSession ? prev?.last_git_head : undefined),
       last_git_files: fp?.files ?? (active.resumedSession ? prev?.last_git_files : undefined),
+      adopted_lineage: sameSession ? prev?.adopted_lineage : undefined,
       created_at: active.existingCreatedAt ?? (active.resumedSession ? prev?.created_at : undefined) ?? now,
       updated_at: now,
     };
@@ -2583,7 +3229,7 @@ export class JobManager {
           ? binding.latest_review_job_id && this.store.getMeta(binding.latest_review_job_id)
           : this.store.queryRuns({ conversationId: params.conversationId, worker: driver.name, limit: Infinity })
               .find(job => job.review_session_mode === "isolated" && job.status === "completed");
-        if (prior && prior.session_id && prior.conversation_id === params.conversationId &&
+        if (prior && prior.session_id && this.isOwnedOrAdoptedHistory(prior, params.conversationId, binding) &&
             prior.kind === "review" && prior.review_session_mode === "isolated" && prior.status === "completed" &&
             prior.worker === driver.name && prior.cwd === params.cwd &&
             (!binding || (binding.review_worker === prior.worker && binding.review_session_id === prior.session_id &&
@@ -2595,7 +3241,7 @@ export class JobManager {
           binding && binding.worker !== driver.name && binding.review_worker === driver.name && binding.review_session_id) {
         const prior = binding.latest_review_job_id ? this.store.getMeta(binding.latest_review_job_id) : undefined;
         if (prior && prior.session_id === binding.review_session_id && prior.worker === driver.name &&
-            prior.conversation_id === params.conversationId && prior.kind === "review" && prior.status === "completed") {
+            this.isOwnedOrAdoptedHistory(prior, params.conversationId, binding) && prior.kind === "review" && prior.status === "completed") {
           if (driver.name === "codex" && prior.cwd !== params.cwd) {
             throw new Error(`Paired review session "${binding.review_session_id}" is bound to "${prior.cwd}", but cwd is "${params.cwd}". ` +
               `Codex resume stays in its original cwd; pass cwd="${prior.cwd}", or pass fresh_session=true to start a new session.`);
@@ -3542,7 +4188,7 @@ export class JobManager {
     if (boundedWait <= 0 || !isPending()) {
       const meta = this.store.getMeta(jobId);
       if (!meta) throw new Error(`Job "${jobId}" not found.`);
-      return this.briefForMeta(meta);
+      return this.withContextHygiene(this.briefForMeta(meta));
     }
 
     const deadline = Date.now() + boundedWait * 1000;
@@ -3582,7 +4228,7 @@ export class JobManager {
     }
     const finalMeta = this.store.getMeta(jobId);
     if (!finalMeta) throw new Error(`Job "${jobId}" not found.`);
-    return this.briefForMeta(finalMeta);
+    return this.withContextHygiene(this.briefForMeta(finalMeta));
   }
 
   private async waitForCompletionOrDefer(
@@ -3603,7 +4249,7 @@ export class JobManager {
           timer.unref();
         }),
       ]);
-      return result === sentinel ? this.buildRunningBrief(active) : result;
+      return result === sentinel ? this.buildRunningBrief(active) : this.withContextHygiene(result);
     } finally {
       clearTimeout(timer);
     }
@@ -4055,6 +4701,7 @@ export class JobManager {
         hint: withFallbackHint(resumeHint, active.meta),
       };
 
+      brief = this.withContextHygiene(brief);
       if (artifactErrors.length) brief.error = boundError([active.meta.error, ...artifactErrors].filter(Boolean).join("; "));
       try {
         this.store.writeSummary(active.meta.job_id, brief);
@@ -4113,7 +4760,7 @@ export class JobManager {
         try { this.updateLatestJob(active); }
         catch (err) { console.error("[commandcodex] latest job persistence failed:", err); }
       }
-      const terminal = brief ?? this.briefFromStoredMeta(active.meta);
+      const terminal = this.withContextHygiene(brief ?? this.briefFromStoredMeta(active.meta));
       if (!bridgeTerminalWritten) {
         try { this.store.writeMeta(active.meta); } catch {}
         this.waitBridge.writeTerminal(terminal);
@@ -4222,7 +4869,7 @@ export class JobManager {
             ? binding.latest_review_job_id && this.store.getMeta(binding.latest_review_job_id)
             : this.store.queryRuns({ conversationId: convId, worker: fbDriver.name, limit: Infinity })
                 .find((job) => job.review_session_mode === "isolated" && job.status === "completed");
-          if (prior && prior.session_id && prior.conversation_id === convId &&
+          if (prior && prior.session_id && this.isOwnedOrAdoptedHistory(prior, convId, binding) &&
               prior.kind === "review" && prior.review_session_mode === "isolated" && prior.status === "completed" &&
               prior.worker === fbDriver.name && prior.cwd === active.meta.cwd &&
               (!binding || (binding.review_worker === prior.worker && binding.review_session_id === prior.session_id &&
@@ -4234,7 +4881,7 @@ export class JobManager {
             binding && binding.worker !== fbDriver.name && binding.review_worker === fbDriver.name && binding.review_session_id) {
           const prior = binding.latest_review_job_id ? this.store.getMeta(binding.latest_review_job_id) : undefined;
           if (prior && prior.session_id === binding.review_session_id && prior.worker === fbDriver.name &&
-              prior.conversation_id === convId && prior.kind === "review" && prior.status === "completed" &&
+              this.isOwnedOrAdoptedHistory(prior, convId, binding) && prior.kind === "review" && prior.status === "completed" &&
               !(fbDriver.name === "codex" && prior.cwd !== active.meta.cwd)) {
             nextPreviousReview = prior;
             nextTurnNumber = prior.turn_number + 1;

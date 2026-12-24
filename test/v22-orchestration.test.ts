@@ -39,6 +39,8 @@ function setupFixture(t: TestContext, opts: { gitRepo?: boolean } = {}) {
   const bindings = new BindingStore(config.bindingsFile);
   const registry = new DriverRegistry();
   const requests: WorkerRunRequest[] = [];
+  const prevGuardDir = process.env.COMMANDCODEX_GUARD_DIR;
+  delete process.env.COMMANDCODEX_GUARD_DIR;
   let replyFactory = (req: WorkerRunRequest): string =>
     req.kind === "review" ? '```json\n{"verdict":"APPROVE","summary":"ok","findings":[]}\n```' : "done";
 
@@ -63,6 +65,8 @@ function setupFixture(t: TestContext, opts: { gitRepo?: boolean } = {}) {
   const manager = new JobManager(config, store, bindings, registry);
   t.after(async () => {
     await manager.shutdown(100);
+    if (prevGuardDir === undefined) delete process.env.COMMANDCODEX_GUARD_DIR;
+    else process.env.COMMANDCODEX_GUARD_DIR = prevGuardDir;
     fs.rmSync(dir, { recursive: true, force: true });
   });
   return {
@@ -686,7 +690,7 @@ test("review diff digest handles subdir cwd, staged/branch/untracked changes, an
   assert.doesNotMatch(followupPrompt, /Changed hunks map/);
 });
 
-test("closeout_window separates test quota (<=4 files, <=80 lines) and enforces require_review on repeated stop hooks", (t) => {
+test("closeout_window separates tightened test quota (<=2 files, <=25 lines) from source quota (<=2 files, <=20 lines), marks exhausted, and enforces require_review", (t) => {
   const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "cc-v22-cw-")));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const guardDir = path.join(dir, "guards");
@@ -703,13 +707,6 @@ test("closeout_window separates test quota (<=4 files, <=80 lines) and enforces 
     COMMANDCODEX_GUARD_MODE: "",
   };
   const guardStore = new GuardStore(guardDir);
-  const convId = "conv-cw-test-quota";
-  guardStore.recordSendCompleted(convId, {
-    sendJobId: "job-send-1",
-    cwd: repoCwd,
-    changedSourceFiles: [`${repoCwd}/src/base.ts`],
-  });
-
   const runHook = (mode: "pre-tool" | "stop", payload: Record<string, unknown>) => {
     const res = spawnSync(process.execPath, [hookScript, mode], {
       input: JSON.stringify(payload),
@@ -719,54 +716,95 @@ test("closeout_window separates test quota (<=4 files, <=80 lines) and enforces 
     assert.equal(res.status, 0, res.stderr);
     return JSON.parse(res.stdout) as { decision: string; reason?: string };
   };
+  const seedCloseout = (convId: string) => guardStore.recordSendCompleted(convId, {
+    sendJobId: `job-${convId}`,
+    cwd: repoCwd,
+    changedSourceFiles: [`${repoCwd}/src/base.ts`],
+  });
 
-  // 4 test files allowed without consuming non-test source quota
-  for (let i = 1; i <= 4; i++) {
+  // 2 test files allowed without consuming non-test source quota; 3rd rejected and marks exhausted.
+  const convTests = "conv-cw-test-quota";
+  seedCloseout(convTests);
+  for (let i = 1; i <= 2; i++) {
     const out = runHook("pre-tool", {
-      conversationId: convId,
+      conversationId: convTests,
       cwd: repoCwd,
       toolName: "edit_file",
       args: { Path: `${repoCwd}/test/t${i}.test.ts`, Target: "old", Replacement: "new" },
     });
     assert.equal(out.decision, "allow", `test file ${i} should be allowed`);
   }
-  // 5th test file denied
-  const fifthTest = runHook("pre-tool", {
-    conversationId: convId,
+  const thirdTest = runHook("pre-tool", {
+    conversationId: convTests,
     cwd: repoCwd,
     toolName: "edit_file",
-    args: { Path: `${repoCwd}/test/t5.test.ts`, Target: "old", Replacement: "new" },
+    args: { Path: `${repoCwd}/test/t3.test.ts`, Target: "old", Replacement: "new" },
   });
-  assert.equal(fifthTest.decision, "deny");
+  assert.equal(thirdTest.decision, "deny");
+  assert.match(String(thirdTest.reason), /3\/2.*25\+5 buffer/);
+  assert.equal(guardStore.get(convTests)?.closeout_window?.exhausted, true);
 
-  // Still has full 2 non-test source file quota
+  // Test lines >25+5 buffer rejected and marks exhausted.
+  const convTestLines = "conv-cw-test-lines";
+  seedCloseout(convTestLines);
+  const overTestLines = runHook("pre-tool", {
+    conversationId: convTestLines,
+    cwd: repoCwd,
+    toolName: "write_file",
+    args: {
+      Path: `${repoCwd}/test/big.test.ts`,
+      Content: Array.from({ length: 31 }, (_, i) => `line ${i}`).join("\n"),
+    },
+  });
+  assert.equal(overTestLines.decision, "deny");
+  assert.equal(guardStore.get(convTestLines)?.closeout_window?.exhausted, true);
+
+  // 2 non-test source files allowed; 3rd rejected and marks exhausted.
+  const convSrc = "conv-cw-source-quota";
+  seedCloseout(convSrc);
   for (let i = 1; i <= 2; i++) {
     const out = runHook("pre-tool", {
-      conversationId: convId,
+      conversationId: convSrc,
       cwd: repoCwd,
       toolName: "edit_file",
       args: { Path: `${repoCwd}/src/s${i}.ts`, Target: "old", Replacement: "new" },
     });
     assert.equal(out.decision, "allow", `source file ${i} should be allowed`);
   }
-  // 3rd source file denied
   const thirdSrc = runHook("pre-tool", {
-    conversationId: convId,
+    conversationId: convSrc,
     cwd: repoCwd,
     toolName: "edit_file",
     args: { Path: `${repoCwd}/src/s3.ts`, Target: "old", Replacement: "new" },
   });
   assert.equal(thirdSrc.decision, "deny");
+  assert.match(String(thirdSrc.reason), /3\/2.*20\+5 buffer/);
+  assert.equal(guardStore.get(convSrc)?.closeout_window?.exhausted, true);
 
-  // Repeated Stop hooks MUST continue blocking until code_review_gate is cleared
-  const stop1 = runHook("stop", { conversationId: convId, terminationReason: "NO_TOOL_CALL", fullyIdle: true });
-  const stop2 = runHook("stop", { conversationId: convId, terminationReason: "NO_TOOL_CALL", fullyIdle: true });
+  // Non-test source lines >20+5 buffer rejected and marks exhausted.
+  const convSrcLines = "conv-cw-source-lines";
+  seedCloseout(convSrcLines);
+  const overSrcLines = runHook("pre-tool", {
+    conversationId: convSrcLines,
+    cwd: repoCwd,
+    toolName: "write_file",
+    args: {
+      Path: `${repoCwd}/src/big.ts`,
+      Content: Array.from({ length: 26 }, (_, i) => `line ${i}`).join("\n"),
+    },
+  });
+  assert.equal(overSrcLines.decision, "deny");
+  assert.equal(guardStore.get(convSrcLines)?.closeout_window?.exhausted, true);
+
+  // Repeated Stop hooks MUST continue blocking until code_review_gate is cleared.
+  const stop1 = runHook("stop", { conversationId: convTests, terminationReason: "NO_TOOL_CALL", fullyIdle: true });
+  const stop2 = runHook("stop", { conversationId: convTests, terminationReason: "NO_TOOL_CALL", fullyIdle: true });
   assert.equal(stop1.decision, "continue");
   assert.equal(stop2.decision, "continue");
 
-  // Once cleared by completed code review, Stop allows ending
-  guardStore.clearCodeReviewGate(convId, { cwd: repoCwd, coversAll: true });
-  const stopAfterClear = runHook("stop", { conversationId: convId, terminationReason: "NO_TOOL_CALL", fullyIdle: true });
+  // Once cleared by completed code review, Stop allows ending.
+  guardStore.clearCodeReviewGate(convTests, { cwd: repoCwd, coversAll: true });
+  const stopAfterClear = runHook("stop", { conversationId: convTests, terminationReason: "NO_TOOL_CALL", fullyIdle: true });
   assert.equal(stopAfterClear.decision, "allow");
 });
 
@@ -1229,4 +1267,217 @@ test("projectBriefForMcp preserves running hint on non-list compact and reduced 
   assert.equal(reducedListRow.await_command, runningBrief.await_command);
   assert.equal(reducedListRow.hint, undefined);
   assert.ok(Buffer.byteLength(JSON.stringify(reducedListRow)) <= COMPACT_BRIEF_MAX_BYTES);
+});
+
+test("review_rework_required clears bidirectionally across host and #lane for recordSendCompleted and clearReviewRework", (t) => {
+  const base = path.join(path.resolve(import.meta.dirname, "../.."), "dist-test");
+  fs.mkdirSync(base, { recursive: true });
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(base, "cc-rework-clear-")));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const cwd = path.join(dir, "repo");
+  fs.mkdirSync(path.join(cwd, "src"), { recursive: true });
+  fs.writeFileSync(path.join(cwd, "src", "a.ts"), "export const a = 1;\n");
+  const store = new GuardStore(path.join(dir, "guards"));
+  const host = "conv-rework-host";
+  const lane = "conv-rework-host#lane:w1";
+  const seed = (convId: string, jobId: string, updatedAt: string) => {
+    const file = store.fileFor(convId);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, JSON.stringify({
+      conversation_id: convId,
+      review_rework_required: {
+        review_job_id: jobId,
+        cwd,
+        repo_root: cwd,
+        blocking_count: 1,
+        updated_at: updatedAt,
+      },
+      updated_at: updatedAt,
+    }, null, 2));
+  };
+
+  // recordSendCompleted(host) clears lane sibling.
+  seed(host, "rev-h1", new Date().toISOString());
+  seed(lane, "rev-l1", new Date().toISOString());
+  store.recordSendCompleted(host, {
+    sendJobId: "send-host-1",
+    cwd,
+    repoRoot: cwd,
+    changedSourceFiles: [path.join(cwd, "src", "a.ts")],
+  });
+  assert.equal(store.get(host)?.review_rework_required, undefined);
+  assert.equal(store.get(lane)?.review_rework_required, undefined);
+
+  // recordSendCompleted(lane) clears host sibling.
+  seed(host, "rev-h2", new Date().toISOString());
+  seed(lane, "rev-l2", new Date().toISOString());
+  store.recordSendCompleted(lane, {
+    sendJobId: "send-lane-2",
+    cwd,
+    repoRoot: cwd,
+    changedSourceFiles: [path.join(cwd, "src", "a.ts")],
+  });
+  assert.equal(store.get(host)?.review_rework_required, undefined);
+  assert.equal(store.get(lane)?.review_rework_required, undefined);
+
+  // clearReviewRework(host) clears lane sibling.
+  seed(host, "rev-h3", new Date().toISOString());
+  seed(lane, "rev-l3", new Date().toISOString());
+  store.clearReviewRework(host, { cwd, repoRoot: cwd });
+  assert.equal(store.get(host)?.review_rework_required, undefined);
+  assert.equal(store.get(lane)?.review_rework_required, undefined);
+
+  // clearReviewRework(lane) clears host sibling.
+  seed(host, "rev-h4", new Date().toISOString());
+  seed(lane, "rev-l4", new Date().toISOString());
+  store.clearReviewRework(lane, { cwd, repoRoot: cwd });
+  assert.equal(store.get(host)?.review_rework_required, undefined);
+  assert.equal(store.get(lane)?.review_rework_required, undefined);
+});
+
+test("GuardStore ignores mismatched lane guard files during host rework clearing and send recording", (t) => {
+  const base = path.join(path.resolve(import.meta.dirname, "../.."), "dist-test");
+  fs.mkdirSync(base, { recursive: true });
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(base, "cc-rework-mismatch-")));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const cwd = path.join(dir, "repo");
+  fs.mkdirSync(path.join(cwd, "src"), { recursive: true });
+  const sourceFile = path.join(cwd, "src", "a.ts");
+  fs.writeFileSync(sourceFile, "export const a = 1;\n");
+  const store = new GuardStore(path.join(dir, "guards"));
+  const host = "conv-rework-mismatch-host";
+  const laneW1 = `${host}#lane:w1`;
+  const mismatchedFile = store.fileFor(laneW1);
+  const updatedAt = new Date().toISOString();
+  const raw = JSON.stringify({
+    conversation_id: `${host}#lane:w2`,
+    review_rework_required: {
+      review_job_id: "rev-w2",
+      cwd,
+      repo_root: cwd,
+      blocking_count: 1,
+      updated_at: updatedAt,
+    },
+    updated_at: updatedAt,
+  }, null, 2);
+  fs.mkdirSync(path.dirname(mismatchedFile), { recursive: true });
+  fs.writeFileSync(mismatchedFile, raw);
+  const before = fs.readFileSync(mismatchedFile, "utf8");
+
+  store.clearReviewRework(host, { cwd, repoRoot: cwd });
+  assert.equal(fs.readFileSync(mismatchedFile, "utf8"), before);
+
+  const state = store.recordSendCompleted(host, {
+    sendJobId: "send-mismatch-1",
+    cwd,
+    repoRoot: cwd,
+    changedSourceFiles: [sourceFile],
+  });
+  assert.equal(state?.review_rework_required, undefined);
+  assert.equal(fs.readFileSync(mismatchedFile, "utf8"), before);
+
+  const granted = store.grantDirectPatch(host, cwd, [sourceFile], "worker_session", 50);
+  assert.deepEqual(granted.direct_patch?.allowed_files, [sourceFile]);
+  assert.equal(fs.readFileSync(mismatchedFile, "utf8"), before);
+});
+
+test("review_rework_required sibling concurrent REQUEST_CHANGES between CAS phases is preserved", async (t) => {
+  const base = path.join(path.resolve(import.meta.dirname, "../.."), "dist-test");
+  fs.mkdirSync(base, { recursive: true });
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(base, "cc-rework-cas-")));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const cwd = path.join(dir, "repo");
+  fs.mkdirSync(path.join(cwd, "src"), { recursive: true });
+  fs.writeFileSync(path.join(cwd, "src", "a.ts"), "export const a = 1;\n");
+  const store = new GuardStore(path.join(dir, "guards"));
+  const fileLockModule = path.resolve(import.meta.dirname, "../src/store/file-lock.js");
+
+  const waitForFile = async (file: string, timeoutMs = 4000) => {
+    const deadline = Date.now() + timeoutMs;
+    while (!fs.existsSync(file)) {
+      if (Date.now() > deadline) throw new Error(`Timed out waiting for ${file}`);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+  };
+
+  const spawnContender = (convId: string, nextJobId: string, readyFile: string) => {
+    const siblingFile = store.fileFor(convId);
+    const lockFile = `${siblingFile}.lock`;
+    const nextState = {
+      conversation_id: convId,
+      review_rework_required: {
+        review_job_id: nextJobId,
+        cwd,
+        repo_root: cwd,
+        blocking_count: 2,
+        updated_at: new Date().toISOString(),
+      },
+      updated_at: new Date().toISOString(),
+    };
+    const script = `
+      import fs from "node:fs";
+      import { acquireFileLock } from ${JSON.stringify(fileLockModule)};
+      const lock = acquireFileLock(${JSON.stringify(lockFile)}, 5000);
+      fs.writeFileSync(${JSON.stringify(readyFile)}, "1");
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 300);
+      fs.writeFileSync(${JSON.stringify(siblingFile)}, JSON.stringify(${JSON.stringify(nextState)}, null, 2));
+      lock.release();
+    `;
+    const child = spawn(process.execPath, ["--input-type=module", "-e", script], {
+      stdio: ["ignore", "ignore", "pipe"],
+    });
+    let stderr = "";
+    child.stderr.on("data", (chunk) => { stderr += String(chunk); });
+    const done = new Promise<number | null>((resolve) => child.on("close", (code) => resolve(code)));
+    t.after(() => { if (child.exitCode === null) child.kill("SIGKILL"); });
+    return { readyFile, done, stderr: () => stderr };
+  };
+
+  const seed = (convId: string, jobId: string) => {
+    const file = store.fileFor(convId);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, JSON.stringify({
+      conversation_id: convId,
+      review_rework_required: {
+        review_job_id: jobId,
+        cwd,
+        repo_root: cwd,
+        blocking_count: 1,
+        updated_at: new Date().toISOString(),
+      },
+      updated_at: new Date().toISOString(),
+    }, null, 2));
+  };
+
+  // clearReviewRework: host clears itself, sibling lane gets a newer REQUEST_CHANGES during CAS.
+  const host1 = "conv-cas-host-1";
+  const lane1 = "conv-cas-host-1#lane:w1";
+  seed(host1, "rev-host-old");
+  seed(lane1, "rev-lane-old");
+  const ready1 = path.join(dir, "cas-ready-1");
+  const contender1 = spawnContender(lane1, "rev-lane-new", ready1);
+  await waitForFile(ready1);
+  store.clearReviewRework(host1, { cwd, repoRoot: cwd });
+  assert.equal(await contender1.done, 0, contender1.stderr());
+  assert.equal(store.get(host1)?.review_rework_required, undefined);
+  assert.equal(store.get(lane1)?.review_rework_required?.review_job_id, "rev-lane-new");
+  assert.equal(store.get(lane1)?.review_rework_required?.blocking_count, 2);
+
+  // recordSendCompleted: sibling lane gets a newer REQUEST_CHANGES during CAS.
+  const host2 = "conv-cas-host-2";
+  const lane2 = "conv-cas-host-2#lane:w1";
+  seed(host2, "rev-host-old-2");
+  seed(lane2, "rev-lane-old-2");
+  const ready2 = path.join(dir, "cas-ready-2");
+  const contender2 = spawnContender(lane2, "rev-lane-new-2", ready2);
+  await waitForFile(ready2);
+  store.recordSendCompleted(host2, {
+    sendJobId: "send-cas-2",
+    cwd,
+    repoRoot: cwd,
+    changedSourceFiles: [path.join(cwd, "src", "a.ts")],
+  });
+  assert.equal(await contender2.done, 0, contender2.stderr());
+  assert.equal(store.get(host2)?.review_rework_required, undefined);
+  assert.equal(store.get(lane2)?.review_rework_required?.review_job_id, "rev-lane-new-2");
 });

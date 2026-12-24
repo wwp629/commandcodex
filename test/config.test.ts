@@ -5,7 +5,11 @@ import path from "node:path";
 import test from "node:test";
 import { DEFAULT_EXECUTOR_CHARTER, loadConfig, loadGenericWorkerConfigs } from "../src/config.js";
 import { CodexExecDriver } from "../src/drivers/codex.js";
+import { DriverRegistry } from "../src/drivers/driver.js";
 import { createDriverRegistry } from "../src/drivers/registry.js";
+import { JobManager } from "../src/jobs/manager.js";
+import { BindingStore } from "../src/store/binding-store.js";
+import { RunStore } from "../src/store/run-store.js";
 
 test("loadConfig supplies bounded log limits and worker configuration sources", () => {
   const defaults = loadConfig({});
@@ -142,6 +146,7 @@ test("v0.6 charter, maxBriefChars, and maxWaitSeconds (up to 300s) bounds", () =
   assert.match(defaults.executorCharter!, /Keep the final reply concise \(target <=1500 chars\)/);
   assert.equal(defaults.maxBriefChars, 3000);
   assert.equal(defaults.contextWarnTokens, 180_000);
+  assert.equal(defaults.workerContextWarnTokens, 220_000);
   assert.equal(defaults.defaultDetail, "compact");
   assert.equal(defaults.waitQuietHb, false);
   assert.equal(defaults.detachJobs, true);
@@ -199,6 +204,10 @@ test("Wave 3 config flags, lean brief projection, and wait.mjs --quiet-hb combin
   assert.equal(loadConfig({ COMMANDCODEX_CONTEXT_WARN_TOKENS: "off" }).contextWarnTokens, 0);
   assert.equal(loadConfig({ COMMANDCODEX_CONTEXT_WARN_TOKENS: "false" }).contextWarnTokens, 0);
   assert.equal(loadConfig({ COMMANDCODEX_CONTEXT_WARN_TOKENS: "240000" }).contextWarnTokens, 240_000);
+  assert.equal(loadConfig({ COMMANDCODEX_WORKER_CONTEXT_WARN_TOKENS: "0" }).workerContextWarnTokens, 0);
+  assert.equal(loadConfig({ COMMANDCODEX_WORKER_CONTEXT_WARN_TOKENS: "off" }).workerContextWarnTokens, 0);
+  assert.equal(loadConfig({ COMMANDCODEX_WORKER_CONTEXT_WARN_TOKENS: "false" }).workerContextWarnTokens, 0);
+  assert.equal(loadConfig({ COMMANDCODEX_WORKER_CONTEXT_WARN_TOKENS: "260000" }).workerContextWarnTokens, 260_000);
   assert.equal(loadConfig({ COMMANDCODEX_DEFAULT_DETAIL: "lean" }).defaultDetail, "lean");
   assert.equal(loadConfig({ COMMANDCODEX_DEFAULT_DETAIL: "FULL" }).defaultDetail, "full");
   assert.equal(loadConfig({ COMMANDCODEX_DEFAULT_DETAIL: "invalid" }).defaultDetail, "compact");
@@ -388,4 +397,68 @@ test("Wave 3 config flags, lean brief projection, and wait.mjs --quiet-hb combin
   });
   assert.equal(quietStall.code, 0, quietStall.stderr);
   assert.match(quietStall.stderr, /\[hb\] .*possible stall/);
+});
+
+test("loadConfig guardDir ignores ambient COMMANDCODEX_GUARD_DIR and isolates JobManager guard writes", (t) => {
+  const homeDir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "cc-config-guard-")));
+  const externalDir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "cc-config-external-")));
+  t.after(() => {
+    fs.rmSync(homeDir, { recursive: true, force: true });
+    fs.rmSync(externalDir, { recursive: true, force: true });
+  });
+  const prevGuardDir = process.env.COMMANDCODEX_GUARD_DIR;
+  process.env.COMMANDCODEX_GUARD_DIR = externalDir;
+  t.after(() => {
+    if (prevGuardDir === undefined) delete process.env.COMMANDCODEX_GUARD_DIR;
+    else process.env.COMMANDCODEX_GUARD_DIR = prevGuardDir;
+  });
+
+  const config = loadConfig({ COMMANDCODEX_HOME: homeDir });
+  assert.equal(config.guardDir, path.join(homeDir, "guards"));
+
+  const workspaceBase = path.join(path.resolve(import.meta.dirname, "../.."), "dist-test");
+  fs.mkdirSync(workspaceBase, { recursive: true });
+  const workspace = fs.realpathSync.native(
+    fs.mkdtempSync(path.join(workspaceBase, "cc-config-guard-ws-")),
+  );
+  t.after(() => fs.rmSync(workspace, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(workspace, "src"), { recursive: true });
+  fs.writeFileSync(path.join(workspace, "src", "a.ts"), "export const a = 1;\n");
+  const store = new RunStore(config.runsDir, config.maxLogBytes);
+  const bindingStore = new BindingStore(config.bindingsFile);
+  const manager = new JobManager(config, store, bindingStore, new DriverRegistry(), { skipOrphanScan: true });
+  manager.session({
+    action: "direct_patch",
+    conversationId: "conv-guard-isolation",
+    cwd: workspace,
+    paths: ["src/a.ts"],
+  });
+  const localGuardFile = path.join(homeDir, "guards", "conv-guard-isolation.json");
+  assert.equal(fs.existsSync(localGuardFile), true);
+  assert.deepEqual(fs.readdirSync(externalDir), []);
+
+  const customDir = path.join(homeDir, "custom-guards");
+  const customConfig = loadConfig({ COMMANDCODEX_HOME: homeDir, COMMANDCODEX_GUARD_DIR: customDir });
+  assert.equal(customConfig.guardDir, customDir);
+  assert.equal(
+    loadConfig({ COMMANDCODEX_HOME: homeDir, COMMANDCODEX_GUARD_DIR: "~/custom-guards" }).guardDir,
+    path.join(os.homedir(), "custom-guards"),
+  );
+  const customStore = new RunStore(customConfig.runsDir, customConfig.maxLogBytes);
+  const customBindings = new BindingStore(customConfig.bindingsFile);
+  const customManager = new JobManager(
+    customConfig,
+    customStore,
+    customBindings,
+    new DriverRegistry(),
+    { skipOrphanScan: true },
+  );
+  customManager.session({
+    action: "direct_patch",
+    conversationId: "conv-guard-custom",
+    cwd: workspace,
+    paths: ["src/a.ts"],
+  });
+  assert.equal(fs.existsSync(path.join(customDir, "conv-guard-custom.json")), true);
+  assert.equal(fs.existsSync(path.join(homeDir, "guards", "conv-guard-custom.json")), false);
 });

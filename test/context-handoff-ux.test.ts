@@ -8,18 +8,39 @@ import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { runHandoffCli } from "../src/cli/handoff.js";
 import { loadConfig } from "../src/config.js";
+import { CodeBuddyExecDriver } from "../src/drivers/codebuddy.js";
 import { DriverRegistry } from "../src/drivers/driver.js";
+import { JsonlStreamParser } from "../src/drivers/jsonl-parser.js";
 import {
   ContextHygieneTracker,
+  DEFAULT_REVIEW_WARN_TURNS,
+  DEFAULT_REVIEW_WARN_TURN_INPUT_TOKENS,
+  DEFAULT_WORKER_CONTEXT_WARN_TOKENS,
+  buildReviewTurnContextHint,
+  buildWorkerContextHygieneHint,
+  filterContextHygieneHint,
   parseContextWarnTokens,
+  parseReviewWarnTurns,
+  parseReviewWarnTurnInputTokens,
+  parseWorkerContextWarnTokens,
+  readAgyTranscriptWatermark,
   readHostTranscriptWatermark,
+  resolveWorkerContextTokens,
 } from "../src/jobs/context-watermark.js";
 import { JobManager } from "../src/jobs/manager.js";
 import { projectBriefForMcp, projectStatusList } from "../src/jobs/projection.js";
 import { BindingStore } from "../src/store/binding-store.js";
+import { GuardStore, resolveGuardDir } from "../src/store/guard-store.js";
 import { HandoffStore } from "../src/store/handoff-store.js";
 import { RunStore } from "../src/store/run-store.js";
-import type { DriverCallbacks, JobBrief, WorkerDriver, WorkerRunRequest } from "../src/types.js";
+import type {
+  ContextHygieneHint,
+  DriverCallbacks,
+  JobBrief,
+  WorkerContextHygieneHint,
+  WorkerDriver,
+  WorkerRunRequest,
+} from "../src/types.js";
 
 const SESSION_START_HOOK = path.resolve(import.meta.dirname, "../..", "plugin/hooks/session-start.mjs");
 
@@ -955,4 +976,1746 @@ test("review 725ecd regressions: expired post-commit recovery, source-lock reser
   const dualEnv = { COMMANDCODEX_HOME: dir, COMMANDCODEX_HANDOFFS_DIR: path.join(dir, "dual-handoffs") };
   assert.deepEqual(runSessionStart({ conversationId: "conv-b", cwd: dualDir }, dualEnv), {});
   assert.deepEqual(runSessionStart({ conversationId: "conv-c", cwd: dualDir }, dualEnv), {});
+});
+
+test("context hygiene cooldown persists across independent JobManager instances and resets after compact", async (t) => {
+  const prevGuardDir = process.env.COMMANDCODEX_GUARD_DIR;
+  const prevAppData = process.env.ANTIGRAVITY_APP_DATA_DIR;
+  const prevWarn = process.env.COMMANDCODEX_CONTEXT_WARN_TOKENS;
+  const prevWorkerWarn = process.env.COMMANDCODEX_WORKER_CONTEXT_WARN_TOKENS;
+  const dir = makeTempWorkspace(t, "cc-hygiene-shared-");
+  const cwd = path.join(dir, "repo");
+  fs.mkdirSync(cwd, { recursive: true });
+  delete process.env.COMMANDCODEX_GUARD_DIR;
+  delete process.env.COMMANDCODEX_CONTEXT_WARN_TOKENS;
+  delete process.env.COMMANDCODEX_WORKER_CONTEXT_WARN_TOKENS;
+  process.env.ANTIGRAVITY_APP_DATA_DIR = dir;
+
+  const config = loadConfig({
+    COMMANDCODEX_HOME: dir,
+    COMMANDCODEX_WAIT_DIR: path.join(dir, "wait"),
+    COMMANDCODEX_DEFAULT_WAIT_SECONDS: "5",
+    COMMANDCODEX_DETACH_JOBS: "false",
+  });
+  const registry = new DriverRegistry();
+  registry.register(makeFakeDriver("codex", () => "ok"));
+  const managers: JobManager[] = [];
+  const createManager = () => {
+    const manager = new JobManager(
+      config,
+      new RunStore(config.runsDir),
+      new BindingStore(config.bindingsFile),
+      registry,
+    );
+    managers.push(manager);
+    return manager;
+  };
+  t.after(async () => {
+    for (const manager of managers) await manager.shutdown(100);
+    if (prevGuardDir === undefined) delete process.env.COMMANDCODEX_GUARD_DIR;
+    else process.env.COMMANDCODEX_GUARD_DIR = prevGuardDir;
+    if (prevAppData === undefined) delete process.env.ANTIGRAVITY_APP_DATA_DIR;
+    else process.env.ANTIGRAVITY_APP_DATA_DIR = prevAppData;
+    if (prevWarn === undefined) delete process.env.COMMANDCODEX_CONTEXT_WARN_TOKENS;
+    else process.env.COMMANDCODEX_CONTEXT_WARN_TOKENS = prevWarn;
+    if (prevWorkerWarn === undefined) delete process.env.COMMANDCODEX_WORKER_CONTEXT_WARN_TOKENS;
+    else process.env.COMMANDCODEX_WORKER_CONTEXT_WARN_TOKENS = prevWorkerWarn;
+  });
+
+  const convId = "hygiene-shared-conv";
+  const transcript = (input: number, cache: number) =>
+    JSON.stringify({ type: "PLANNER_RESPONSE", input_tokens: input, cache_read_tokens: cache });
+  writeTranscript(dir, convId, [transcript(150_000, 40_000)]); // 190k
+
+  const first = await createManager().send({ cwd, conversationId: convId, message: "first", worker: "codex" });
+  assert.equal(first.context_hygiene?.host_input_tokens, 190_000);
+  assert.equal(first.context_hygiene?.recommended_action, "handoff");
+
+  const guardDir = resolveGuardDir(config.bindingsFile);
+  const stateAfterFirst = new GuardStore(guardDir).get(convId)?.context_hygiene;
+  assert.equal(stateAfterFirst?.last_warned_host_tokens, 190_000);
+  assert.ok(stateAfterFirst?.evaluated_job_ids?.includes(first.job_id));
+
+  // Another independent process/instance reading the same job_id is idempotent and preserves cooldown state.
+  const otherTracker = new ContextHygieneTracker();
+  const replay = otherTracker.evaluate(
+    { ...first, context_hygiene: undefined },
+    { warnTokens: 180_000, guardStore: new GuardStore(guardDir), env: { ANTIGRAVITY_APP_DATA_DIR: dir } },
+  );
+  assert.equal(replay, undefined);
+  const stateAfterReplay = new GuardStore(guardDir).get(convId)?.context_hygiene;
+  assert.equal(stateAfterReplay?.last_warned_host_tokens, 190_000);
+  assert.ok(stateAfterReplay?.evaluated_job_ids?.includes(first.job_id));
+
+  // 205k is within the 60k cooldown delta -> suppressed.
+  writeTranscript(dir, convId, [transcript(140_000, 65_000)]);
+  const second = await createManager().send({ cwd, conversationId: convId, message: "second", worker: "codex" });
+  assert.equal(second.context_hygiene, undefined);
+  assert.equal(new GuardStore(guardDir).get(convId)?.context_hygiene?.last_warned_host_tokens, 190_000);
+  assert.ok(new GuardStore(guardDir).get(convId)?.context_hygiene?.evaluated_job_ids?.includes(second.job_id));
+
+  // 255k (+65k from 190k) re-triggers across another instance.
+  writeTranscript(dir, convId, [transcript(180_000, 75_000)]);
+  const third = await createManager().send({ cwd, conversationId: convId, message: "third", worker: "codex" });
+  assert.equal(third.context_hygiene?.host_input_tokens, 255_000);
+  assert.equal(new GuardStore(guardDir).get(convId)?.context_hygiene?.last_warned_host_tokens, 255_000);
+
+  // Drop below threshold (simulated /compact to 40k) clears cooldown; 195k triggers again.
+  writeTranscript(dir, convId, [transcript(40_000, 0)]);
+  const fourth = await createManager().send({ cwd, conversationId: convId, message: "compact", worker: "codex" });
+  assert.equal(fourth.context_hygiene, undefined);
+  assert.equal(new GuardStore(guardDir).get(convId)?.context_hygiene?.last_warned_host_tokens, undefined);
+  writeTranscript(dir, convId, [transcript(120_000, 75_000)]);
+  const fifth = await createManager().send({ cwd, conversationId: convId, message: "after compact", worker: "codex" });
+  assert.equal(fifth.context_hygiene?.host_input_tokens, 195_000);
+});
+
+test("GuardStore preserves context_hygiene on direct_patch and send_completed and omits it on transfer", (t) => {
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(process.cwd(), ".cc-guard-hygiene-")));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const cwd = path.join(dir, "repo");
+  fs.mkdirSync(path.join(cwd, "src"), { recursive: true });
+  const store = new GuardStore(path.join(dir, "guards"));
+  const convId = "guard-hygiene-conv";
+  store.updateContextHygiene(convId, () => ({
+    next: {
+      last_warned_host_tokens: 190_000,
+      last_warned_host_job_id: "job-h1",
+      last_warned_worker_tokens: { "codebuddy:s1": 230_000 },
+      last_warned_worker_job_id: { "codebuddy:s1": "job-h1" },
+      evaluated_job_ids: ["job-h1"],
+      updated_at: new Date().toISOString(),
+    },
+    result: undefined,
+  }));
+  const sourceFile = path.join(cwd, "src/a.ts");
+  const afterPatch = store.grantDirectPatch(convId, cwd, [sourceFile], "worker_session", 50);
+  assert.equal(afterPatch.context_hygiene?.last_warned_host_tokens, 190_000);
+  assert.equal(afterPatch.context_hygiene?.last_warned_worker_tokens?.["codebuddy:s1"], 230_000);
+  const afterSend = store.recordSendCompleted(convId, {
+    sendJobId: "job-h2",
+    cwd,
+    changedSourceFiles: [sourceFile],
+  });
+  assert.equal(afterSend?.context_hygiene?.last_warned_host_tokens, 190_000);
+  assert.deepEqual(afterSend?.context_hygiene?.evaluated_job_ids, ["job-h1"]);
+  const copied = store.copyForTransfer(convId, "guard-hygiene-target");
+  assert.equal(copied.copied, true);
+  assert.equal(store.get("guard-hygiene-target")?.context_hygiene, undefined);
+  assert.equal(store.get(convId)?.context_hygiene?.last_warned_host_tokens, 190_000);
+});
+
+test("withContextHygiene falls back without blocking finalize when guard persistence throws", async (t) => {
+  const prevGuardDir = process.env.COMMANDCODEX_GUARD_DIR;
+  const prevAppData = process.env.ANTIGRAVITY_APP_DATA_DIR;
+  const prevWarn = process.env.COMMANDCODEX_CONTEXT_WARN_TOKENS;
+  const prevWorkerWarn = process.env.COMMANDCODEX_WORKER_CONTEXT_WARN_TOKENS;
+  const dir = makeTempWorkspace(t, "cc-hygiene-throw-");
+  const cwd = path.join(dir, "repo");
+  fs.mkdirSync(cwd, { recursive: true });
+  delete process.env.COMMANDCODEX_GUARD_DIR;
+  delete process.env.COMMANDCODEX_CONTEXT_WARN_TOKENS;
+  delete process.env.COMMANDCODEX_WORKER_CONTEXT_WARN_TOKENS;
+  process.env.ANTIGRAVITY_APP_DATA_DIR = dir;
+  const config = loadConfig({
+    COMMANDCODEX_HOME: dir,
+    COMMANDCODEX_WAIT_DIR: path.join(dir, "wait"),
+    COMMANDCODEX_DEFAULT_WAIT_SECONDS: "5",
+    COMMANDCODEX_DETACH_JOBS: "false",
+  });
+  const registry = new DriverRegistry();
+  registry.register(makeFakeDriver("codex", () => "ok"));
+  const manager = new JobManager(
+    config,
+    new RunStore(config.runsDir),
+    new BindingStore(config.bindingsFile),
+    registry,
+  );
+  t.after(async () => {
+    await manager.shutdown(100);
+    if (prevGuardDir === undefined) delete process.env.COMMANDCODEX_GUARD_DIR;
+    else process.env.COMMANDCODEX_GUARD_DIR = prevGuardDir;
+    if (prevAppData === undefined) delete process.env.ANTIGRAVITY_APP_DATA_DIR;
+    else process.env.ANTIGRAVITY_APP_DATA_DIR = prevAppData;
+    if (prevWarn === undefined) delete process.env.COMMANDCODEX_CONTEXT_WARN_TOKENS;
+    else process.env.COMMANDCODEX_CONTEXT_WARN_TOKENS = prevWarn;
+    if (prevWorkerWarn === undefined) delete process.env.COMMANDCODEX_WORKER_CONTEXT_WARN_TOKENS;
+    else process.env.COMMANDCODEX_WORKER_CONTEXT_WARN_TOKENS = prevWorkerWarn;
+  });
+
+  const convId = "hygiene-throw-conv";
+  writeTranscript(dir, convId, [
+    JSON.stringify({ type: "PLANNER_RESPONSE", input_tokens: 150_000, cache_read_tokens: 40_000 }),
+  ]);
+  const original = GuardStore.prototype.updateContextHygiene;
+  GuardStore.prototype.updateContextHygiene = (() => {
+    throw new Error("simulated guard lock failure");
+  }) as typeof original;
+  let brief: JobBrief;
+  try {
+    brief = await manager.send({ cwd, conversationId: convId, message: "run with failure", worker: "codex" });
+  } finally {
+    GuardStore.prototype.updateContextHygiene = original;
+  }
+  assert.equal(brief.status, "completed");
+  assert.equal(brief.context_hygiene, undefined);
+  const summary = new RunStore(config.runsDir).getSummary(brief.job_id);
+  assert.equal(summary?.status, "completed");
+  // Slot lock and finalize cleanup completed: the next turn on the same conversation still runs.
+  const next = await manager.send({ cwd, conversationId: convId, message: "next turn", worker: "codex" });
+  assert.equal(next.status, "completed");
+  assert.equal(next.context_hygiene?.host_input_tokens, 190_000);
+});
+
+test("JsonlStreamParser extracts per-step AGY and CodeBuddy context tokens without Codex cumulative misattribution", () => {
+  const agy = new JsonlStreamParser();
+  agy.parseLine(JSON.stringify({
+    event: "step_update",
+    step_update: {
+      conversation_id: "agy-context-1",
+      step_type: "agent_response",
+      state: "RUNNING",
+      usage: { input_tokens: 100_000, cache_read_tokens: 50_000 },
+    },
+  }));
+  assert.equal(agy.getSnapshot().contextTokens, 150_000);
+  agy.parseLine(JSON.stringify({
+    event: "result",
+    result: {
+      conversation_id: "agy-context-1",
+      status: "SUCCESS",
+      response: "done",
+      usage: { input_tokens: 900_000, cache_read_tokens: 100_000 },
+    },
+  }));
+  assert.equal(agy.getSnapshot().contextTokens, 150_000);
+
+  const agyResultOnly = new JsonlStreamParser();
+  agyResultOnly.parseLine(JSON.stringify({
+    event: "result",
+    result: { conversation_id: "agy-context-2", status: "SUCCESS", response: "done", usage: { input_tokens: 500_000 } },
+  }));
+  assert.equal(agyResultOnly.getSnapshot().contextTokens, undefined);
+
+  const cb = new JsonlStreamParser();
+  cb.parseLine(JSON.stringify({
+    type: "system",
+    subtype: "usage_update",
+    _meta: { "codebuddy.ai/contextUsed": 180_500 },
+  }));
+  assert.equal(cb.getSnapshot().contextTokens, 180_500);
+  cb.parseLine(JSON.stringify({
+    type: "system",
+    subtype: "usage_update",
+    _meta: { "codebuddy.ai/turnUsage": { stage: { usage: { input_tokens: 170_000 } } } },
+  }));
+  assert.equal(cb.getSnapshot().contextTokens, 170_000);
+  cb.parseLine(JSON.stringify({
+    type: "system",
+    subtype: "usage_update",
+    _meta: { "codebuddy.ai/contextUsed": 0 },
+  }));
+  assert.equal(cb.getSnapshot().contextTokens, 170_000);
+
+  const codex = new JsonlStreamParser();
+  codex.parseLine(JSON.stringify({
+    type: "turn.completed",
+    usage: { input_tokens: 500_000, cached_input_tokens: 100_000, output_tokens: 10 },
+  }));
+  codex.parseLine(JSON.stringify({ type: "turn.completed", usage: { input_tokens: 800_000 } }));
+  assert.equal(codex.getSnapshot().contextTokens, undefined);
+});
+
+test("CodeBuddy worker high-water warning fires on first finalize before writeMeta and persistBindingRecord keeps prior watermark", async (t) => {
+  const prevGuardDir = process.env.COMMANDCODEX_GUARD_DIR;
+  const prevAppData = process.env.ANTIGRAVITY_APP_DATA_DIR;
+  const prevWarn = process.env.COMMANDCODEX_CONTEXT_WARN_TOKENS;
+  const prevWorkerWarn = process.env.COMMANDCODEX_WORKER_CONTEXT_WARN_TOKENS;
+  const dir = makeTempWorkspace(t, "cc-cb-watermark-");
+  const cwd = path.join(dir, "repo");
+  fs.mkdirSync(cwd, { recursive: true });
+  delete process.env.COMMANDCODEX_GUARD_DIR;
+  delete process.env.COMMANDCODEX_CONTEXT_WARN_TOKENS;
+  delete process.env.COMMANDCODEX_WORKER_CONTEXT_WARN_TOKENS;
+  process.env.ANTIGRAVITY_APP_DATA_DIR = dir;
+  const config = loadConfig({
+    COMMANDCODEX_HOME: dir,
+    COMMANDCODEX_WAIT_DIR: path.join(dir, "wait"),
+    COMMANDCODEX_DEFAULT_WAIT_SECONDS: "5",
+    COMMANDCODEX_DETACH_JOBS: "false",
+  });
+  let round = 0;
+  const driver: WorkerDriver = {
+    name: "codebuddy",
+    capabilities: {
+      resume: true, readOnly: true, images: false, model: true, reasoningEffort: true,
+      requireTurnCompleted: true, usageMode: "turn",
+    },
+    checkHealth: async () => ({ ok: true, worker: "codebuddy" }),
+    takeoverCommand: (id) => `codebuddy resume ${id}`,
+    start(req, cb) {
+      const call = ++round;
+      const sid = req.sessionId ?? "cb-watermark-sess-1";
+      queueMicrotask(() => {
+        cb.onStdoutLine(JSON.stringify({ type: "system", subtype: "init", session_id: sid }));
+        if (call === 1) {
+          cb.onStdoutLine(JSON.stringify({
+            type: "system",
+            subtype: "usage_update",
+            _meta: { "codebuddy.ai/contextUsed": 230_000 },
+          }));
+        }
+        cb.onStdoutLine(JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: `round ${call}` } }));
+        cb.onStdoutLine(JSON.stringify({
+          type: "turn.completed",
+          usage: { input_tokens: 100, cached_input_tokens: 50, output_tokens: 10 },
+        }));
+        cb.onExit({ exitCode: 0, signal: null });
+      });
+      return { pid: undefined, cancel() {} };
+    },
+  };
+  const registry = new DriverRegistry();
+  registry.register(driver);
+  const store = new RunStore(config.runsDir);
+  const bindings = new BindingStore(config.bindingsFile);
+  const manager = new JobManager(config, store, bindings, registry);
+  t.after(async () => {
+    await manager.shutdown(100);
+    if (prevGuardDir === undefined) delete process.env.COMMANDCODEX_GUARD_DIR;
+    else process.env.COMMANDCODEX_GUARD_DIR = prevGuardDir;
+    if (prevAppData === undefined) delete process.env.ANTIGRAVITY_APP_DATA_DIR;
+    else process.env.ANTIGRAVITY_APP_DATA_DIR = prevAppData;
+    if (prevWarn === undefined) delete process.env.COMMANDCODEX_CONTEXT_WARN_TOKENS;
+    else process.env.COMMANDCODEX_CONTEXT_WARN_TOKENS = prevWarn;
+    if (prevWorkerWarn === undefined) delete process.env.COMMANDCODEX_WORKER_CONTEXT_WARN_TOKENS;
+    else process.env.COMMANDCODEX_WORKER_CONTEXT_WARN_TOKENS = prevWorkerWarn;
+  });
+
+  const convId = "cb-watermark-conv";
+  const first = await manager.send({ cwd, conversationId: convId, message: "first", worker: "codebuddy" });
+  assert.equal(first.status, "completed");
+  assert.equal(first.context_hygiene?.recommended_action, "new_worker_session");
+  assert.equal(first.context_hygiene?.worker_context?.worker, "codebuddy");
+  assert.equal(first.context_hygiene?.worker_context?.session_id, "cb-watermark-sess-1");
+  assert.equal(first.context_hygiene?.worker_context?.context_tokens, 230_000);
+  assert.equal(first.context_hygiene?.host_input_tokens, undefined);
+  assert.equal(store.getMeta(first.job_id)?.worker_context_tokens, 230_000);
+  const firstBinding = bindings.get(convId);
+  assert.equal(firstBinding?.last_worker_context_tokens, 230_000);
+  assert.equal(firstBinding?.last_worker_context_session_id, "cb-watermark-sess-1");
+
+  const second = await manager.send({ cwd, conversationId: convId, message: "second", worker: "codebuddy" });
+  assert.equal(second.status, "completed");
+  assert.equal(second.context_hygiene, undefined);
+  assert.equal(store.getMeta(second.job_id)?.worker_context_tokens, undefined);
+  const secondBinding = bindings.get(convId);
+  assert.equal(secondBinding?.last_worker_context_tokens, 230_000);
+  assert.equal(secondBinding?.last_worker_context_session_id, "cb-watermark-sess-1");
+});
+
+test("detached CodeBuddy finalize persists worker_context warning before writeMeta and in waitRecord", async (t) => {
+  const prevGuardDir = process.env.COMMANDCODEX_GUARD_DIR;
+  const prevAppData = process.env.ANTIGRAVITY_APP_DATA_DIR;
+  const prevWarn = process.env.COMMANDCODEX_CONTEXT_WARN_TOKENS;
+  const prevWorkerWarn = process.env.COMMANDCODEX_WORKER_CONTEXT_WARN_TOKENS;
+  const dir = makeTempWorkspace(t, "cc-cb-detached-");
+  const cwd = path.join(dir, "repo");
+  fs.mkdirSync(cwd, { recursive: true });
+  delete process.env.COMMANDCODEX_GUARD_DIR;
+  delete process.env.COMMANDCODEX_CONTEXT_WARN_TOKENS;
+  delete process.env.COMMANDCODEX_WORKER_CONTEXT_WARN_TOKENS;
+  process.env.ANTIGRAVITY_APP_DATA_DIR = dir;
+  const scriptPath = path.join(dir, "fake-codebuddy.mjs");
+  fs.writeFileSync(scriptPath, `#!/usr/bin/env node
+for await (const _ of process.stdin) {}
+console.log(JSON.stringify({ type: "system", subtype: "init", session_id: "cb-detached-sess-1" }));
+console.log(JSON.stringify({ type: "system", subtype: "usage_update", _meta: { "codebuddy.ai/contextUsed": 235000 } }));
+console.log(JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: "detached done" } }));
+console.log(JSON.stringify({ type: "turn.completed" }));
+`, { mode: 0o755 });
+  const waitDir = path.join(dir, "wait");
+  const config = loadConfig({
+    COMMANDCODEX_HOME: dir,
+    COMMANDCODEX_WAIT_DIR: waitDir,
+    COMMANDCODEX_DEFAULT_WAIT_SECONDS: "15",
+    COMMANDCODEX_DETACH_JOBS: "true",
+    COMMANDCODEX_DEFAULT_WORKER: "codebuddy",
+    COMMANDCODEX_CODEBUDDY_BIN: scriptPath,
+  });
+  const registry = new DriverRegistry();
+  registry.register(new CodeBuddyExecDriver(scriptPath));
+  const store = new RunStore(config.runsDir);
+  const bindings = new BindingStore(config.bindingsFile);
+  const manager = new JobManager(config, store, bindings, registry, {
+    detachedRunnerEntry: path.resolve(import.meta.dirname, "../..", "dist/index.js"),
+  });
+  t.after(async () => {
+    await manager.shutdown(200);
+    if (prevGuardDir === undefined) delete process.env.COMMANDCODEX_GUARD_DIR;
+    else process.env.COMMANDCODEX_GUARD_DIR = prevGuardDir;
+    if (prevAppData === undefined) delete process.env.ANTIGRAVITY_APP_DATA_DIR;
+    else process.env.ANTIGRAVITY_APP_DATA_DIR = prevAppData;
+    if (prevWarn === undefined) delete process.env.COMMANDCODEX_CONTEXT_WARN_TOKENS;
+    else process.env.COMMANDCODEX_CONTEXT_WARN_TOKENS = prevWarn;
+    if (prevWorkerWarn === undefined) delete process.env.COMMANDCODEX_WORKER_CONTEXT_WARN_TOKENS;
+    else process.env.COMMANDCODEX_WORKER_CONTEXT_WARN_TOKENS = prevWorkerWarn;
+  });
+
+  const convId = "cb-detached-conv";
+  const brief = await manager.send({ cwd, conversationId: convId, message: "detached", worker: "codebuddy" });
+  assert.equal(brief.status, "completed");
+  assert.equal(brief.session_id, "cb-detached-sess-1");
+  assert.equal(brief.context_hygiene?.recommended_action, "new_worker_session");
+  assert.equal(brief.context_hygiene?.worker_context?.context_tokens, 235_000);
+  assert.equal(brief.context_hygiene?.worker_context?.session_id, "cb-detached-sess-1");
+  assert.equal(store.getMeta(brief.job_id)?.worker_context_tokens, 235_000);
+  const waitRecord = JSON.parse(fs.readFileSync(path.join(waitDir, "jobs", `${brief.job_id}.json`), "utf8"));
+  assert.equal(waitRecord.brief.context_hygiene?.worker_context?.context_tokens, 235_000);
+  assert.equal(waitRecord.brief.context_hygiene?.recommended_action, "new_worker_session");
+});
+
+test("host and worker context hygiene switches filter independently and isolated send skips worker warning", (t) => {
+  const dir = makeTempWorkspace(t, "cc-hygiene-switches-");
+  const env = { ANTIGRAVITY_APP_DATA_DIR: dir };
+  assert.equal(DEFAULT_WORKER_CONTEXT_WARN_TOKENS, 220_000);
+  assert.equal(parseWorkerContextWarnTokens(undefined), 220_000);
+  assert.equal(parseWorkerContextWarnTokens("0"), 0);
+  assert.equal(parseWorkerContextWarnTokens("off"), 0);
+  assert.equal(parseWorkerContextWarnTokens("false"), 0);
+  assert.equal(parseWorkerContextWarnTokens("260000"), 260_000);
+  assert.equal(parseWorkerContextWarnTokens("50"), 1_000);
+  assert.equal(readAgyTranscriptWatermark("../escape", env), undefined);
+  assert.equal(resolveWorkerContextTokens({ worker: "codex", recordedContextTokens: 0, env }), undefined);
+  assert.equal(resolveWorkerContextTokens({ worker: "codex", recordedContextTokens: 225_000, env }), 225_000);
+  assert.equal(buildWorkerContextHygieneHint({
+    worker: "codex", sessionId: "s", contextTokens: 225_000, warnTokens: 220_000,
+  })?.recommended_action, "new_session");
+  assert.equal(buildWorkerContextHygieneHint({
+    worker: "codex", sessionId: "s", contextTokens: 200_000, warnTokens: 220_000,
+  }), undefined);
+
+  const cases = [
+    { host: 180_000, worker: 220_000, expected: "handoff_and_new_worker_session" },
+    { host: 180_000, worker: 0, expected: "handoff" },
+    { host: 0, worker: 220_000, expected: "new_worker_session" },
+    { host: 0, worker: 0, expected: undefined },
+  ] as const;
+  cases.forEach((item, idx) => {
+    const hostId = `switch-conv-${idx}`;
+    writeTranscript(dir, hostId, [
+      JSON.stringify({ type: "PLANNER_RESPONSE", input_tokens: 140_000, cache_read_tokens: 50_000 }),
+    ]);
+    const guardStore = new GuardStore(path.join(dir, "guards", String(idx)));
+    const tracker = new ContextHygieneTracker();
+    const brief: JobBrief = {
+      job_id: `switch-job-${idx}`,
+      worker: "codebuddy",
+      kind: "send",
+      status: "completed",
+      cwd: dir,
+      conversation_id: hostId,
+      session_id: "switch-sess",
+      turn_number: 1,
+      duration_ms: 1,
+      watch_command: `ccx watch switch-job-${idx}`,
+      artifacts_dir: dir,
+    };
+    const hint = tracker.evaluate(brief, {
+      warnTokens: item.host,
+      workerWarnTokens: item.worker,
+      workerContextTokens: 230_000,
+      guardStore,
+      env,
+    });
+    assert.equal(hint?.recommended_action, item.expected);
+    if (item.host > 0) {
+      assert.equal(hint?.host_input_tokens, 190_000);
+      assert.equal(hint?.threshold_tokens, 180_000);
+    } else {
+      assert.equal(hint?.host_input_tokens, undefined);
+      assert.equal(hint?.threshold_tokens, undefined);
+    }
+    if (item.worker > 0) {
+      assert.equal(hint?.worker_context?.context_tokens, 230_000);
+      assert.equal(hint?.worker_context?.threshold_tokens, 220_000);
+    } else {
+      assert.equal(hint?.worker_context, undefined);
+    }
+  });
+
+  // Isolated send never triggers worker warning, but host warning remains active.
+  const isoHost = "switch-isolated-host";
+  writeTranscript(dir, isoHost, [
+    JSON.stringify({ type: "PLANNER_RESPONSE", input_tokens: 140_000, cache_read_tokens: 50_000 }),
+  ]);
+  const isolatedHint = new ContextHygieneTracker().evaluate({
+    job_id: "switch-isolated-job",
+    worker: "codebuddy",
+    kind: "send",
+    status: "completed",
+    cwd: dir,
+    conversation_id: isoHost,
+    session_id: "switch-sess",
+    turn_number: 1,
+    duration_ms: 1,
+    watch_command: "ccx watch switch-isolated-job",
+    artifacts_dir: dir,
+  }, {
+    warnTokens: 180_000,
+    workerWarnTokens: 220_000,
+    workerContextTokens: 230_000,
+    isolated: true,
+    guardStore: new GuardStore(path.join(dir, "guards", "isolated")),
+    env,
+  });
+  assert.equal(isolatedHint?.recommended_action, "handoff");
+  assert.equal(isolatedHint?.host_input_tokens, 190_000);
+  assert.equal(isolatedHint?.worker_context, undefined);
+
+  const merged: ContextHygieneHint = {
+    host_input_tokens: 190_000,
+    threshold_tokens: 180_000,
+    recommended_action: "handoff_and_new_worker_session",
+    message: "host and worker",
+    worker_context: {
+      worker: "codebuddy",
+      session_id: "switch-sess",
+      context_tokens: 230_000,
+      threshold_tokens: 220_000,
+      recommended_action: "new_session",
+      message: "worker",
+    },
+  };
+  const onOn = filterContextHygieneHint(merged, { hostEnabled: true, workerEnabled: true });
+  assert.equal(onOn?.recommended_action, "handoff_and_new_worker_session");
+  assert.deepEqual(onOn?.worker_context, merged.worker_context);
+  const hostOnly = filterContextHygieneHint(merged, { hostEnabled: true, workerEnabled: false });
+  assert.equal(hostOnly?.recommended_action, "handoff");
+  assert.equal(hostOnly?.host_input_tokens, 190_000);
+  assert.equal(hostOnly?.threshold_tokens, 180_000);
+  assert.equal("worker_context" in (hostOnly ?? {}), false);
+  const workerOnly = filterContextHygieneHint(merged, { hostEnabled: false, workerEnabled: true });
+  assert.equal(workerOnly?.recommended_action, "new_worker_session");
+  assert.equal("host_input_tokens" in (workerOnly ?? {}), false);
+  assert.equal("threshold_tokens" in (workerOnly ?? {}), false);
+  assert.deepEqual(workerOnly?.worker_context, merged.worker_context);
+  assert.equal(filterContextHygieneHint(merged, { hostEnabled: false, workerEnabled: false }), undefined);
+});
+
+test("handleAdopt returns worker_context_warning for high-watermark agy transcripts and codebuddy bindings only", async (t) => {
+  const prevGuardDir = process.env.COMMANDCODEX_GUARD_DIR;
+  const prevAppData = process.env.ANTIGRAVITY_APP_DATA_DIR;
+  const prevWarn = process.env.COMMANDCODEX_CONTEXT_WARN_TOKENS;
+  const prevWorkerWarn = process.env.COMMANDCODEX_WORKER_CONTEXT_WARN_TOKENS;
+  const dir = makeTempWorkspace(t, "cc-adopt-worker-");
+  const cwd = path.join(dir, "repo");
+  fs.mkdirSync(cwd, { recursive: true });
+  delete process.env.COMMANDCODEX_GUARD_DIR;
+  delete process.env.COMMANDCODEX_CONTEXT_WARN_TOKENS;
+  delete process.env.COMMANDCODEX_WORKER_CONTEXT_WARN_TOKENS;
+  process.env.ANTIGRAVITY_APP_DATA_DIR = dir;
+  const config = loadConfig({
+    COMMANDCODEX_HOME: dir,
+    COMMANDCODEX_WAIT_DIR: path.join(dir, "wait"),
+    COMMANDCODEX_DEFAULT_WAIT_SECONDS: "5",
+    COMMANDCODEX_DETACH_JOBS: "false",
+  });
+  const registry = new DriverRegistry();
+  registry.register(makeFakeDriver("codex", () => "ok"));
+  const bindings = new BindingStore(config.bindingsFile);
+  const manager = new JobManager(config, new RunStore(config.runsDir), bindings, registry, { skipOrphanScan: true });
+  t.after(async () => {
+    await manager.shutdown(100);
+    if (prevGuardDir === undefined) delete process.env.COMMANDCODEX_GUARD_DIR;
+    else process.env.COMMANDCODEX_GUARD_DIR = prevGuardDir;
+    if (prevAppData === undefined) delete process.env.ANTIGRAVITY_APP_DATA_DIR;
+    else process.env.ANTIGRAVITY_APP_DATA_DIR = prevAppData;
+    if (prevWarn === undefined) delete process.env.COMMANDCODEX_CONTEXT_WARN_TOKENS;
+    else process.env.COMMANDCODEX_CONTEXT_WARN_TOKENS = prevWarn;
+    if (prevWorkerWarn === undefined) delete process.env.COMMANDCODEX_WORKER_CONTEXT_WARN_TOKENS;
+    else process.env.COMMANDCODEX_WORKER_CONTEXT_WARN_TOKENS = prevWorkerWarn;
+  });
+  const seedBinding = (conversationId: string, worker: string, sessionId: string, extra: Record<string, unknown> = {}) => {
+    const now = new Date().toISOString();
+    bindings.set({
+      conversation_id: conversationId,
+      worker,
+      session_id: sessionId,
+      cwd,
+      turn_count: 1,
+      last_job_id: "",
+      created_at: now,
+      updated_at: now,
+      ...extra,
+    });
+  };
+
+  // High-water agy transcript.
+  writeTranscript(dir, "agy-adopt-high", [
+    JSON.stringify({ type: "PLANNER_RESPONSE", input_tokens: 150_000, cache_read_tokens: 80_000 }),
+  ]);
+  seedBinding("adopt-src-agy-hi", "agy", "agy-adopt-high");
+  const agyHigh = manager.session({
+    action: "adopt",
+    conversationId: "adopt-dst-agy-hi",
+    fromConversationId: "adopt-src-agy-hi",
+  }) as Record<string, unknown>;
+  const agyWarning = agyHigh.worker_context_warning as WorkerContextHygieneHint | undefined;
+  assert.equal(agyWarning?.worker, "agy");
+  assert.equal(agyWarning?.session_id, "agy-adopt-high");
+  assert.equal(agyWarning?.context_tokens, 230_000);
+  assert.equal(agyWarning?.threshold_tokens, 220_000);
+  assert.equal(agyWarning?.recommended_action, "new_session");
+
+  // Low-water agy transcript omits warning.
+  writeTranscript(dir, "agy-adopt-low", [
+    JSON.stringify({ type: "PLANNER_RESPONSE", input_tokens: 60_000, cache_read_tokens: 40_000 }),
+  ]);
+  seedBinding("adopt-src-agy-lo", "agy", "agy-adopt-low");
+  const agyLow = manager.session({
+    action: "adopt",
+    conversationId: "adopt-dst-agy-lo",
+    fromConversationId: "adopt-src-agy-lo",
+  }) as Record<string, unknown>;
+  assert.equal(agyLow.worker_context_warning, undefined);
+
+  // High-water codebuddy binding migrates last_worker_context_* and returns warning.
+  seedBinding("adopt-src-cb-hi", "codebuddy", "cb-adopt-high", {
+    last_worker_context_tokens: 240_000,
+    last_worker_context_session_id: "cb-adopt-high",
+  });
+  const cbHigh = manager.session({
+    action: "adopt",
+    conversationId: "adopt-dst-cb-hi",
+    fromConversationId: "adopt-src-cb-hi",
+  }) as Record<string, unknown>;
+  const cbWarning = cbHigh.worker_context_warning as WorkerContextHygieneHint | undefined;
+  assert.equal(cbWarning?.worker, "codebuddy");
+  assert.equal(cbWarning?.session_id, "cb-adopt-high");
+  assert.equal(cbWarning?.context_tokens, 240_000);
+  assert.equal(cbWarning?.recommended_action, "new_session");
+  assert.equal(bindings.get("adopt-dst-cb-hi")?.last_worker_context_tokens, 240_000);
+  assert.equal(bindings.get("adopt-dst-cb-hi")?.last_worker_context_session_id, "cb-adopt-high");
+
+  // Low-water codebuddy binding omits warning.
+  seedBinding("adopt-src-cb-lo", "codebuddy", "cb-adopt-low", {
+    last_worker_context_tokens: 150_000,
+    last_worker_context_session_id: "cb-adopt-low",
+  });
+  const cbLow = manager.session({
+    action: "adopt",
+    conversationId: "adopt-dst-cb-lo",
+    fromConversationId: "adopt-src-cb-lo",
+  }) as Record<string, unknown>;
+  assert.equal(cbLow.worker_context_warning, undefined);
+});
+
+test("review e1cc31 regressions: corrupt guard preserved, fallback clears worker watermark, status filters persisted hints", async (t) => {
+  const prevGuardDir = process.env.COMMANDCODEX_GUARD_DIR;
+  const prevAppData = process.env.ANTIGRAVITY_APP_DATA_DIR;
+  const prevHost = process.env.COMMANDCODEX_CONTEXT_WARN_TOKENS;
+  const prevWorker = process.env.COMMANDCODEX_WORKER_CONTEXT_WARN_TOKENS;
+  const dir = makeTempWorkspace(t, "cc-rev-e1cc31-");
+  const cwd = path.join(dir, "repo");
+  fs.mkdirSync(cwd, { recursive: true });
+  spawnSync("git", ["init"], { cwd, stdio: "ignore" });
+  spawnSync("git", ["config", "user.email", "t@example.com"], { cwd, stdio: "ignore" });
+  spawnSync("git", ["config", "user.name", "t"], { cwd, stdio: "ignore" });
+  fs.writeFileSync(path.join(cwd, "README.md"), "init\n", "utf8");
+  spawnSync("git", ["add", "."], { cwd, stdio: "ignore" });
+  spawnSync("git", ["commit", "-m", "init"], { cwd, stdio: "ignore" });
+  delete process.env.COMMANDCODEX_GUARD_DIR;
+  process.env.ANTIGRAVITY_APP_DATA_DIR = dir;
+  delete process.env.COMMANDCODEX_CONTEXT_WARN_TOKENS;
+  delete process.env.COMMANDCODEX_WORKER_CONTEXT_WARN_TOKENS;
+  t.after(() => {
+    if (prevGuardDir === undefined) delete process.env.COMMANDCODEX_GUARD_DIR; else process.env.COMMANDCODEX_GUARD_DIR = prevGuardDir;
+    if (prevAppData === undefined) delete process.env.ANTIGRAVITY_APP_DATA_DIR; else process.env.ANTIGRAVITY_APP_DATA_DIR = prevAppData;
+    if (prevHost === undefined) delete process.env.COMMANDCODEX_CONTEXT_WARN_TOKENS; else process.env.COMMANDCODEX_CONTEXT_WARN_TOKENS = prevHost;
+    if (prevWorker === undefined) delete process.env.COMMANDCODEX_WORKER_CONTEXT_WARN_TOKENS; else process.env.COMMANDCODEX_WORKER_CONTEXT_WARN_TOKENS = prevWorker;
+  });
+
+  // 1) Corrupt/unreadable or mismatched guard must abort updateContextHygiene without overwriting.
+  const guardStore = new GuardStore(path.join(dir, "guards"));
+  const corruptFile = guardStore.fileFor("guard-corrupt");
+  fs.mkdirSync(path.dirname(corruptFile), { recursive: true });
+  fs.writeFileSync(corruptFile, "{broken-json", "utf8");
+  assert.throws(() => guardStore.updateContextHygiene("guard-corrupt", () => ({ next: { evaluated_job_ids: ["j1"], updated_at: new Date().toISOString() }, result: true })));
+  assert.equal(fs.readFileSync(corruptFile, "utf8"), "{broken-json");
+  const mismatchRaw = JSON.stringify({ conversation_id: "other-host", code_review_gate: { needs_review: true } });
+  fs.writeFileSync(corruptFile, mismatchRaw, "utf8");
+  assert.throws(() => guardStore.updateContextHygiene("guard-corrupt", () => ({ next: { evaluated_job_ids: ["j2"], updated_at: new Date().toISOString() }, result: true })));
+  assert.equal(fs.readFileSync(corruptFile, "utf8"), mismatchRaw);
+
+  // 2) Fallback from high-water primary to codex (no step contextTokens) clears stale worker_context_tokens.
+  const rolesFile = path.join(dir, "config.json");
+  fs.writeFileSync(rolesFile, JSON.stringify({
+    roles: {
+      execute: { worker: "codebuddy", fallback: { worker: "codex" } },
+      review: { worker: "codex" },
+    },
+  }), "utf8");
+  const config = loadConfig({ COMMANDCODEX_HOME: dir, COMMANDCODEX_CONFIG_FILE: rolesFile, COMMANDCODEX_WAIT_DIR: path.join(dir, "wait"), COMMANDCODEX_DEFAULT_WAIT_SECONDS: "5", COMMANDCODEX_DETACH_JOBS: "false" });
+  const runs = new RunStore(config.runsDir);
+  const bindings = new BindingStore(config.bindingsFile);
+  const registry = new DriverRegistry();
+  const rawDriver = (name: string, lines: string[], exitCode: number): WorkerDriver => ({
+    name,
+    capabilities: { resume: true, readOnly: true },
+    checkHealth: async () => ({ ok: true, worker: name }),
+    takeoverCommand: (id) => `${name} resume ${id}`,
+    start(_req, cb: DriverCallbacks) {
+      queueMicrotask(() => {
+        for (const line of lines) cb.onStdoutLine(line);
+        cb.onExit({ exitCode, signal: null });
+      });
+      return { pid: undefined, cancel() {} };
+    },
+  });
+  registry.register(rawDriver("codebuddy", [
+    JSON.stringify({ type: "system", subtype: "init", session_id: "cb-rl" }),
+    JSON.stringify({ type: "system", subtype: "usage_update", _meta: { "codebuddy.ai/contextUsed": 260_000 } }),
+    JSON.stringify({ type: "result", subtype: "error", is_error: true, result: "429 rate limit exceeded" }),
+  ], 1));
+  registry.register(rawDriver("codex", [
+    JSON.stringify({ type: "thread.started", thread_id: "cx-fb" }),
+    JSON.stringify({ type: "item.completed", item: { id: "i1", type: "agent_message", text: "fb done" } }),
+    JSON.stringify({ type: "turn.completed", usage: { input_tokens: 900_000, cached_input_tokens: 0, output_tokens: 100 } }),
+  ], 0));
+  const manager = new JobManager(config, runs, bindings, registry);
+  t.after(async () => { await manager.shutdown(100); });
+  const fbBrief = await manager.send({ cwd, conversationId: "fb-conv", message: "try primary" });
+  assert.equal(fbBrief.worker, "codex");
+  assert.equal(runs.getMeta(fbBrief.job_id)?.worker_context_tokens, undefined);
+  assert.equal(fbBrief.context_hygiene, undefined);
+
+  // 3) status() and wait() apply identical filtering to a persisted combined summary across 4 switch combos.
+  writeTranscript(dir, "filter-conv", [JSON.stringify({ type: "PLANNER_RESPONSE", input_tokens: 150_000, cache_read_tokens: 50_000 })]);
+  const both = await manager.send({ cwd, conversationId: "filter-conv", message: "ok", worker: "codebuddy" });
+  const saved = runs.getSummary(both.job_id)!;
+  runs.writeSummary(both.job_id, { ...saved, context_hygiene: {
+    host_input_tokens: 200_000, threshold_tokens: 180_000, recommended_action: "handoff_and_new_worker_session", message: "both",
+    worker_context: { worker: "codebuddy", session_id: "cb-1", context_tokens: 250_000, threshold_tokens: 220_000, recommended_action: "new_session", message: "w" },
+  } });
+  for (const [h, w, expected] of [
+    ["180000", "220000", "handoff_and_new_worker_session"],
+    ["180000", "0", "handoff"],
+    ["0", "220000", "new_worker_session"],
+    ["0", "0", undefined],
+  ] as const) {
+    process.env.COMMANDCODEX_CONTEXT_WARN_TOKENS = h;
+    process.env.COMMANDCODEX_WORKER_CONTEXT_WARN_TOKENS = w;
+    const st = manager.status(both.job_id, 1, "filter-conv") as JobBrief;
+    const wt = await manager.wait(both.job_id, 1, "filter-conv");
+    assert.equal(st.context_hygiene?.recommended_action, expected);
+    assert.equal(wt.context_hygiene?.recommended_action, expected);
+  }
+});
+
+test("copyForTransfer preserves target ephemeral state, drops stale authorizations, and migrates source review/routing fields", (t) => {
+  const dir = makeTempWorkspace(t, "cc-copy-transfer-");
+  const store = new GuardStore(path.join(dir, "guards"));
+  const srcConv = "copy-transfer-src";
+  const dstConv = "copy-transfer-dst";
+  const now = Date.now();
+  const nowIso = new Date(now).toISOString();
+  const futureIso = new Date(now + 60 * 60_000).toISOString();
+  const srcDir = path.join(dir, "src");
+  const dstDir = path.join(dir, "dst");
+  fs.mkdirSync(srcDir, { recursive: true });
+  fs.mkdirSync(dstDir, { recursive: true });
+  const srcState = {
+    conversation_id: srcConv,
+    turn_key: "src-turn",
+    read_budget: { turn_key: "src-turn", calls: 2, lines: 30, unique_files: ["src.ts"], updated_at: nowIso },
+    turn_context_guard: { turn_key: "src-turn", turn_start_tokens: 100_000, warned_delta: true, updated_at: nowIso },
+    context_hygiene: { last_warned_host_tokens: 220_000, last_warned_host_job_id: "job-src", updated_at: nowIso },
+    direct_patch: {
+      turn_key: "src-turn",
+      cwd: srcDir,
+      allowed_files: ["src.ts"],
+      used_lines: 0,
+      max_lines: 50,
+      granted_by: "worker_session",
+      updated_at: nowIso,
+    },
+    closeout_window: {
+      send_job_id: "send-src",
+      turn_key: "src-turn",
+      cwd: srcDir,
+      touched_files: ["src.ts"],
+      used_lines: 0,
+      max_lines: 50,
+      opened_at: nowIso,
+    },
+    session_routing: { preset: "review", roles: { execute: { worker: "codex" } }, updated_at: nowIso },
+    review_rework_required: {
+      review_job_id: "rev-src",
+      cwd: srcDir,
+      repo_root: srcDir,
+      blocking_count: 2,
+      updated_at: nowIso,
+    },
+    code_review_gate: {
+      needs_review: true,
+      send_job_id: "send-src",
+      cwd: srcDir,
+      changed_source_files: ["src.ts"],
+      stop_reminded_job_id: "send-src",
+      updated_at: nowIso,
+    },
+    rate_limit_cooldowns: {
+      "codex::*": { worker: "codex", hit_at: nowIso, expires_at: futureIso },
+      "expired::*": { worker: "expired", hit_at: nowIso, expires_at: new Date(now - 60_000).toISOString() },
+    },
+    updated_at: nowIso,
+  };
+  const dstState = {
+    conversation_id: dstConv,
+    turn_key: "dst-turn",
+    read_budget: { turn_key: "dst-turn", calls: 4, lines: 80, unique_files: ["dst.ts"], updated_at: nowIso },
+    turn_context_guard: { turn_key: "dst-turn", turn_start_tokens: 50_000, warned_delta: false, updated_at: nowIso },
+    context_hygiene: { last_warned_host_tokens: 180_000, last_warned_host_job_id: "job-dst", updated_at: nowIso },
+    direct_patch: {
+      turn_key: "dst-turn",
+      cwd: dstDir,
+      allowed_files: ["dst.ts"],
+      used_lines: 0,
+      max_lines: 50,
+      granted_by: "worker_session",
+      updated_at: nowIso,
+    },
+    closeout_window: {
+      send_job_id: "send-dst",
+      turn_key: "dst-turn",
+      cwd: dstDir,
+      touched_files: ["dst.ts"],
+      used_lines: 0,
+      max_lines: 50,
+      opened_at: nowIso,
+    },
+    updated_at: nowIso,
+  };
+  for (const [conv, state] of [[srcConv, srcState], [dstConv, dstState]] as const) {
+    const file = store.fileFor(conv);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, JSON.stringify(state, null, 2));
+  }
+
+  const result = store.copyForTransfer(srcConv, dstConv, now);
+  assert.equal(result.copied, true);
+  const next = store.get(dstConv)!;
+  assert.equal(next.turn_key, dstState.turn_key);
+  assert.deepEqual(next.read_budget, dstState.read_budget);
+  assert.deepEqual(next.turn_context_guard, dstState.turn_context_guard);
+  assert.deepEqual(next.context_hygiene, dstState.context_hygiene);
+  assert.equal(next.direct_patch, undefined);
+  assert.equal(next.closeout_window, undefined);
+  assert.deepEqual(next.session_routing, srcState.session_routing);
+  assert.deepEqual(next.review_rework_required, srcState.review_rework_required);
+  assert.deepEqual(next.code_review_gate, {
+    needs_review: true,
+    send_job_id: "send-src",
+    cwd: srcDir,
+    changed_source_files: ["src.ts"],
+    updated_at: nowIso,
+  });
+  assert.deepEqual(next.rate_limit_cooldowns, { "codex::*": srcState.rate_limit_cooldowns["codex::*"] });
+});
+
+test("copyForTransfer clears target direct_patch/closeout_window when source is absent and keeps rollback snapshot", (t) => {
+  const dir = makeTempWorkspace(t, "cc-copy-transfer-clear-");
+  const store = new GuardStore(path.join(dir, "guards"));
+  const dstConv = "copy-transfer-cleared";
+  const now = Date.now();
+  const nowIso = new Date(now).toISOString();
+  const dstDir = path.join(dir, "dst");
+  fs.mkdirSync(dstDir, { recursive: true });
+  const targetState = {
+    conversation_id: dstConv,
+    turn_key: "dst-turn",
+    read_budget: { turn_key: "dst-turn", calls: 3, lines: 60, unique_files: ["dst.ts"], updated_at: nowIso },
+    turn_context_guard: { turn_key: "dst-turn", turn_start_tokens: 40_000, warned_delta: false, updated_at: nowIso },
+    context_hygiene: { last_warned_host_tokens: 170_000, updated_at: nowIso },
+    direct_patch: {
+      turn_key: "dst-turn",
+      cwd: dstDir,
+      allowed_files: ["dst.ts"],
+      used_lines: 0,
+      max_lines: 50,
+      granted_by: "worker_session",
+      updated_at: nowIso,
+    },
+    closeout_window: {
+      send_job_id: "send-dst",
+      turn_key: "dst-turn",
+      cwd: dstDir,
+      touched_files: ["dst.ts"],
+      used_lines: 0,
+      max_lines: 50,
+      opened_at: nowIso,
+    },
+    session_routing: { preset: "fast", updated_at: nowIso },
+    code_review_gate: {
+      needs_review: true,
+      send_job_id: "send-keep",
+      cwd: dstDir,
+      changed_source_files: ["dst.ts"],
+      updated_at: nowIso,
+    },
+    rate_limit_cooldowns: {
+      "codex::*": { worker: "codex", hit_at: nowIso, expires_at: new Date(now + 60_000).toISOString() },
+    },
+    updated_at: nowIso,
+  };
+  const targetFile = store.fileFor(dstConv);
+  fs.mkdirSync(path.dirname(targetFile), { recursive: true });
+  fs.writeFileSync(targetFile, JSON.stringify(targetState, null, 2));
+
+  const result = store.copyForTransfer("copy-transfer-missing-src", dstConv, now);
+  assert.equal(result.copied, true);
+  assert.deepEqual(result.previousTarget, targetState);
+  const next = store.get(dstConv)!;
+  assert.equal(next.direct_patch, undefined);
+  assert.equal(next.closeout_window, undefined);
+  assert.equal(next.turn_key, targetState.turn_key);
+  assert.deepEqual(next.read_budget, targetState.read_budget);
+  assert.deepEqual(next.turn_context_guard, targetState.turn_context_guard);
+  assert.deepEqual(next.context_hygiene, targetState.context_hygiene);
+  assert.deepEqual(next.session_routing, targetState.session_routing);
+  assert.deepEqual(next.code_review_gate, targetState.code_review_gate);
+  assert.deepEqual(next.rate_limit_cooldowns, targetState.rate_limit_cooldowns);
+
+  store.restoreState(dstConv, result.previousTarget);
+  assert.deepEqual(store.get(dstConv), targetState);
+
+  const noAuthConv = "copy-transfer-no-auth";
+  const noAuthState = {
+    conversation_id: noAuthConv,
+    turn_key: "no-auth-turn",
+    read_budget: targetState.read_budget,
+    turn_context_guard: targetState.turn_context_guard,
+    context_hygiene: targetState.context_hygiene,
+    updated_at: nowIso,
+  };
+  const noAuthFile = store.fileFor(noAuthConv);
+  fs.writeFileSync(noAuthFile, JSON.stringify(noAuthState, null, 2));
+  const beforeNoAuth = fs.readFileSync(noAuthFile, "utf8");
+  const noOp = store.copyForTransfer("copy-transfer-missing-src", noAuthConv, now);
+  assert.equal(noOp.copied, false);
+  assert.equal(fs.readFileSync(noAuthFile, "utf8"), beforeNoAuth);
+});
+
+test("copyForTransfer aborts without overwriting when source or target guard is corrupt or mismatched", (t) => {
+  const dir = makeTempWorkspace(t, "cc-copy-transfer-strict-");
+  const store = new GuardStore(path.join(dir, "guards"));
+  const now = Date.now();
+  const nowIso = new Date(now).toISOString();
+  const valid = (id: string) => ({ conversation_id: id, updated_at: nowIso });
+  const writeRaw = (id: string, raw: string) => {
+    const file = store.fileFor(id);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, raw);
+    return file;
+  };
+  const cases = [
+    {
+      name: "corrupt target",
+      srcId: "strict-src-1",
+      srcRaw: JSON.stringify(valid("strict-src-1")),
+      dstId: "strict-dst-1",
+      dstRaw: "{broken-target",
+    },
+    {
+      name: "mismatched target",
+      srcId: "strict-src-2",
+      srcRaw: JSON.stringify(valid("strict-src-2")),
+      dstId: "strict-dst-2",
+      dstRaw: JSON.stringify({ ...valid("other-target"), turn_key: "keep" }),
+    },
+    {
+      name: "corrupt source",
+      srcId: "strict-src-3",
+      srcRaw: "{broken-source",
+      dstId: "strict-dst-3",
+      dstRaw: JSON.stringify(valid("strict-dst-3")),
+    },
+    {
+      name: "mismatched source",
+      srcId: "strict-src-4",
+      srcRaw: JSON.stringify(valid("other-source")),
+      dstId: "strict-dst-4",
+      dstRaw: JSON.stringify(valid("strict-dst-4")),
+    },
+  ];
+  for (const item of cases) {
+    writeRaw(item.srcId, item.srcRaw);
+    const targetFile = writeRaw(item.dstId, item.dstRaw);
+    assert.throws(
+      () => store.copyForTransfer(item.srcId, item.dstId, now),
+      /Invalid guard state|JSON/,
+      item.name,
+    );
+    assert.equal(fs.readFileSync(targetFile, "utf8"), item.dstRaw, `${item.name} leaves target untouched`);
+  }
+});
+
+function setupContextReviewManager(
+  t: TestContext,
+  replyFactory: (req: WorkerRunRequest) => string,
+  options: {
+    usageFactory?: (req: WorkerRunRequest, call: number) => Record<string, number>;
+    env?: Record<string, string>;
+  } = {},
+) {
+  const envKeys = [
+    "COMMANDCODEX_GUARD_DIR",
+    "ANTIGRAVITY_APP_DATA_DIR",
+    "COMMANDCODEX_CONTEXT_WARN_TOKENS",
+    "COMMANDCODEX_WORKER_CONTEXT_WARN_TOKENS",
+    "COMMANDCODEX_REVIEW_WARN_TURNS",
+    "COMMANDCODEX_REVIEW_WARN_TURN_INPUT_TOKENS",
+  ] as const;
+  const prev = Object.fromEntries(envKeys.map((key) => [key, process.env[key]])) as Record<string, string | undefined>;
+  const dir = makeTempWorkspace(t, "cc-review-hygiene-");
+  const cwd = path.join(dir, "repo");
+  fs.mkdirSync(cwd, { recursive: true });
+  delete process.env.COMMANDCODEX_GUARD_DIR;
+  delete process.env.COMMANDCODEX_CONTEXT_WARN_TOKENS;
+  delete process.env.COMMANDCODEX_WORKER_CONTEXT_WARN_TOKENS;
+  delete process.env.COMMANDCODEX_REVIEW_WARN_TURNS;
+  delete process.env.COMMANDCODEX_REVIEW_WARN_TURN_INPUT_TOKENS;
+  process.env.ANTIGRAVITY_APP_DATA_DIR = dir;
+  for (const [key, value] of Object.entries(options.env ?? {})) process.env[key] = value;
+  const config = loadConfig({
+    COMMANDCODEX_HOME: dir,
+    COMMANDCODEX_WAIT_DIR: path.join(dir, "wait"),
+    COMMANDCODEX_DEFAULT_WAIT_SECONDS: "5",
+    COMMANDCODEX_DETACH_JOBS: "false",
+    ...(process.env.COMMANDCODEX_CONTEXT_WARN_TOKENS !== undefined
+      ? { COMMANDCODEX_CONTEXT_WARN_TOKENS: process.env.COMMANDCODEX_CONTEXT_WARN_TOKENS }
+      : {}),
+    ...(process.env.COMMANDCODEX_WORKER_CONTEXT_WARN_TOKENS !== undefined
+      ? { COMMANDCODEX_WORKER_CONTEXT_WARN_TOKENS: process.env.COMMANDCODEX_WORKER_CONTEXT_WARN_TOKENS }
+      : {}),
+    ...(process.env.COMMANDCODEX_REVIEW_WARN_TURNS !== undefined
+      ? { COMMANDCODEX_REVIEW_WARN_TURNS: process.env.COMMANDCODEX_REVIEW_WARN_TURNS }
+      : {}),
+    ...(process.env.COMMANDCODEX_REVIEW_WARN_TURN_INPUT_TOKENS !== undefined
+      ? { COMMANDCODEX_REVIEW_WARN_TURN_INPUT_TOKENS: process.env.COMMANDCODEX_REVIEW_WARN_TURN_INPUT_TOKENS }
+      : {}),
+  });
+  let call = 0;
+  const driver: WorkerDriver = {
+    name: "codex",
+    capabilities: { resume: true, readOnly: true, images: true, model: true, reasoningEffort: true },
+    checkHealth: async () => ({ ok: true, worker: "codex" }),
+    takeoverCommand: (id) => `codex resume ${id}`,
+    start(req, cb) {
+      call++;
+      const sid = req.sessionId ?? `codex-review-sess-${call}`;
+      queueMicrotask(() => {
+        cb.onStdoutLine(JSON.stringify({ type: "thread.started", thread_id: sid }));
+        cb.onStdoutLine(JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: replyFactory(req) } }));
+        const usage = options.usageFactory
+          ? options.usageFactory(req, call)
+          : { input_tokens: 100, cached_input_tokens: 50, output_tokens: 10 };
+        cb.onStdoutLine(JSON.stringify({ type: "turn.completed", usage }));
+        cb.onExit({ exitCode: 0, signal: null });
+      });
+      return { pid: undefined, cancel() {} };
+    },
+  };
+  const registry = new DriverRegistry();
+  registry.register(driver);
+  const store = new RunStore(config.runsDir);
+  const bindings = new BindingStore(config.bindingsFile);
+  const manager = new JobManager(config, store, bindings, registry, { skipOrphanScan: true });
+  t.after(async () => {
+    await manager.shutdown(100);
+    for (const key of envKeys) {
+      if (prev[key] === undefined) delete process.env[key];
+      else process.env[key] = prev[key];
+    }
+  });
+  return { dir, cwd, config, store, bindings, manager, registry };
+}
+
+test("codex review slot warns on 8th turn including blocking REQUEST_CHANGES, honors +4 turn cooldown and new review_session_id reset", async (t) => {
+  assert.equal(DEFAULT_REVIEW_WARN_TURNS, 8);
+  assert.equal(DEFAULT_REVIEW_WARN_TURN_INPUT_TOKENS, 1_000_000);
+  assert.equal(parseReviewWarnTurns(undefined), 8);
+  assert.equal(parseReviewWarnTurns("0"), 0);
+  assert.equal(parseReviewWarnTurns("off"), 0);
+  assert.equal(parseReviewWarnTurns("false"), 0);
+  assert.equal(parseReviewWarnTurns("3"), 3);
+  assert.equal(parseReviewWarnTurnInputTokens(undefined), 1_000_000);
+  assert.equal(parseReviewWarnTurnInputTokens("0"), 0);
+  assert.equal(parseReviewWarnTurnInputTokens("off"), 0);
+  assert.equal(parseReviewWarnTurnInputTokens("1500000"), 1_500_000);
+  assert.equal(parseReviewWarnTurnInputTokens("50"), 1_000);
+  const envConfig = loadConfig({
+    COMMANDCODEX_REVIEW_WARN_TURNS: "5",
+    COMMANDCODEX_REVIEW_WARN_TURN_INPUT_TOKENS: "2000000",
+  });
+  assert.equal(envConfig.reviewWarnTurns, 5);
+  assert.equal(envConfig.reviewWarnTurnInputTokens, 2_000_000);
+
+  let reviewCalls = 0;
+  const f = setupContextReviewManager(t, (req) => {
+    if (req.kind !== "review") return "seed done";
+    reviewCalls++;
+    if (reviewCalls === 8) {
+      return '```json\n{"verdict":"REQUEST_CHANGES","summary":"fix bug","findings":[{"severity":"high","file":"a.ts","line":1,"issue":"bug"}]}\n```';
+    }
+    return '```json\n{"verdict":"APPROVE","summary":"ok","findings":[]}\n```';
+  });
+  const convId = "review-warn-turns";
+  await f.manager.send({ cwd: f.cwd, conversationId: convId, message: "seed execute", worker: "codex" });
+  for (let turn = 1; turn <= 7; turn++) {
+    const brief = await f.manager.review({ cwd: f.cwd, conversationId: convId, worker: "codex", sessionMode: "isolated" });
+    assert.equal(brief.status, "completed");
+    assert.equal(brief.context_hygiene, undefined, `review ${turn}`);
+  }
+  const eighth = await f.manager.review({ cwd: f.cwd, conversationId: convId, worker: "codex", sessionMode: "isolated" });
+  assert.equal(eighth.status, "completed");
+  assert.equal(eighth.context_hygiene?.recommended_action, "fresh_session");
+  const reviewContext = eighth.context_hygiene?.review_context;
+  assert.equal(reviewContext?.slot, "review");
+  assert.equal(reviewContext?.recommended_action, "fresh_session");
+  assert.equal(reviewContext?.review_turn_count, 8);
+  assert.equal(reviewContext?.review_threshold_turns, 8);
+  assert.match(reviewContext?.message ?? "", /fresh_session: true/);
+  assert.match(reviewContext?.message ?? "", /保留原配对会话/);
+  assert.match(reviewContext?.message ?? "", /worker_session\(action:"reset"\)/);
+  const bindingAfterEight = f.bindings.get(convId);
+  assert.equal(bindingAfterEight?.review_worker, "codex");
+  assert.equal(bindingAfterEight?.review_session_id, eighth.session_id);
+  assert.equal(bindingAfterEight?.review_turn_count, 8);
+  assert.equal(bindingAfterEight?.last_review_turn_input_tokens, 100);
+
+  for (let turn = 9; turn <= 11; turn++) {
+    const cooldown = await f.manager.review({ cwd: f.cwd, conversationId: convId, worker: "codex", sessionMode: "isolated" });
+    assert.equal(cooldown.context_hygiene, undefined, `cooldown review ${turn}`);
+  }
+  const twelfth = await f.manager.review({ cwd: f.cwd, conversationId: convId, worker: "codex", sessionMode: "isolated" });
+  assert.equal(twelfth.context_hygiene?.review_context?.review_turn_count, 12);
+
+  // A fresh review_session_id does not inherit the old session's cooldown entry.
+  const guardDir = resolveGuardDir(f.config.bindingsFile);
+  const resetHint = new ContextHygieneTracker().evaluate({
+    job_id: "job-new-review-session",
+    worker: "codex",
+    kind: "review",
+    status: "completed",
+    cwd: f.cwd,
+    conversation_id: convId,
+    session_id: "codex-new-review-session",
+    turn_number: 8,
+    turn_usage: { input_tokens: 100 },
+    duration_ms: 10,
+    watch_command: "ccx watch job-new-review-session",
+    artifacts_dir: f.dir,
+  }, {
+    warnTokens: 180_000,
+    workerWarnTokens: 220_000,
+    reviewWarnTurns: 8,
+    reviewWarnTurnInputTokens: 1_000_000,
+    guardStore: new GuardStore(guardDir),
+    env: { ANTIGRAVITY_APP_DATA_DIR: f.dir },
+  });
+  assert.equal(resetHint?.review_context?.session_id, "codex-new-review-session");
+  assert.equal(resetHint?.review_context?.review_turn_count, 8);
+});
+
+test("codex review token threshold triggers at >=1M input tokens, honors +500k cooldown, and persists metrics", async (t) => {
+  let reviewIndex = 0;
+  const reviewUsages = [1_000_000, 1_200_000, 1_500_000];
+  const f = setupContextReviewManager(t, (req) =>
+    req.kind === "review"
+      ? '```json\n{"verdict":"APPROVE","summary":"ok","findings":[]}\n```'
+      : "seed done", {
+    usageFactory: (req) => {
+      if (req.kind !== "review") return { input_tokens: 100, cached_input_tokens: 0, output_tokens: 10 };
+      const input = reviewUsages[Math.min(reviewIndex++, reviewUsages.length - 1)];
+      return { input_tokens: input, cached_input_tokens: 0, output_tokens: 10 };
+    },
+  });
+  const convId = "review-warn-tokens";
+  await f.manager.send({ cwd: f.cwd, conversationId: convId, message: "seed execute", worker: "codex" });
+  const first = await f.manager.review({ cwd: f.cwd, conversationId: convId, worker: "codex", sessionMode: "isolated" });
+  const rc = first.context_hygiene?.review_context;
+  assert.equal(rc?.slot, "review");
+  assert.equal(rc?.recommended_action, "fresh_session");
+  assert.equal(rc?.review_turn_count, 1);
+  assert.equal(rc?.review_turn_input_tokens, 1_000_000);
+  assert.equal(rc?.review_threshold_turn_input_tokens, 1_000_000);
+  assert.match(rc?.message ?? "", /fresh_session: true/);
+  assert.match(rc?.message ?? "", /保留原配对会话/);
+  const bindingAfterFirst = f.bindings.get(convId);
+  assert.equal(bindingAfterFirst?.review_turn_count, 1);
+  assert.equal(bindingAfterFirst?.last_review_turn_input_tokens, 1_000_000);
+
+  const suppressed = await f.manager.review({ cwd: f.cwd, conversationId: convId, worker: "codex", sessionMode: "isolated" });
+  assert.equal(suppressed.context_hygiene, undefined);
+  assert.equal(f.bindings.get(convId)?.last_review_turn_input_tokens, 1_200_000);
+
+  const retrigger = await f.manager.review({ cwd: f.cwd, conversationId: convId, worker: "codex", sessionMode: "isolated" });
+  assert.equal(retrigger.context_hygiene?.review_context?.review_turn_input_tokens, 1_500_000);
+  assert.equal(retrigger.context_hygiene?.review_context?.review_turn_count, 3);
+});
+
+test("review warn turns and token switches work when host and worker warnings are disabled", async (t) => {
+  const f = setupContextReviewManager(t, (req) =>
+    req.kind === "review"
+      ? '```json\n{"verdict":"APPROVE","summary":"ok","findings":[]}\n```'
+      : "done", {
+    env: {
+      COMMANDCODEX_CONTEXT_WARN_TOKENS: "0",
+      COMMANDCODEX_WORKER_CONTEXT_WARN_TOKENS: "0",
+      COMMANDCODEX_REVIEW_WARN_TURNS: "1",
+      COMMANDCODEX_REVIEW_WARN_TURN_INPUT_TOKENS: "0",
+    },
+  });
+  const convId = "review-independent";
+  await f.manager.send({ cwd: f.cwd, conversationId: convId, message: "seed", worker: "codex" });
+  const first = await f.manager.review({ cwd: f.cwd, conversationId: convId, worker: "codex", sessionMode: "isolated" });
+  assert.equal(first.context_hygiene?.recommended_action, "fresh_session");
+  assert.equal(first.context_hygiene?.review_context?.review_turn_count, 1);
+  assert.equal(first.context_hygiene?.host_input_tokens, undefined);
+  assert.equal(first.context_hygiene?.worker_context, undefined);
+  const status = f.manager.status(first.job_id, 1, convId) as JobBrief;
+  assert.equal(status.context_hygiene?.review_context?.slot, "review");
+
+  // Fresh review_session_id resets the turn cooldown at threshold=1.
+  const fresh = await f.manager.review({
+    cwd: f.cwd,
+    conversationId: convId,
+    worker: "codex",
+    freshSession: true,
+  });
+  assert.equal(fresh.session_id !== first.session_id, true);
+  assert.equal(fresh.context_hygiene?.review_context?.session_id, fresh.session_id);
+  assert.equal(fresh.context_hygiene?.review_context?.review_turn_count, 1);
+
+  // Token-only review warning stays active with host/worker disabled.
+  const tracker = new ContextHygieneTracker();
+  const tokenHint = tracker.evaluate({
+    job_id: "job-review-token-only",
+    worker: "codex",
+    kind: "review",
+    status: "completed",
+    cwd: f.cwd,
+    conversation_id: convId,
+    session_id: "review-token-only-session",
+    turn_number: 1,
+    turn_usage: { input_tokens: 5_000 },
+    duration_ms: 10,
+    watch_command: "ccx watch job-review-token-only",
+    artifacts_dir: f.dir,
+  }, {
+    warnTokens: 0,
+    workerWarnTokens: 0,
+    reviewWarnTurns: 0,
+    reviewWarnTurnInputTokens: 1_000,
+    guardStore: new GuardStore(resolveGuardDir(f.config.bindingsFile)),
+    env: { ANTIGRAVITY_APP_DATA_DIR: f.dir },
+  });
+  assert.equal(tokenHint?.review_context?.review_turn_input_tokens, 5_000);
+  assert.equal(tokenHint?.review_context?.review_threshold_turn_input_tokens, 1_000);
+  const tokenOnlyHint: ContextHygieneHint = {
+    recommended_action: "fresh_session",
+    message: tokenHint!.review_context!.message,
+    review_context: tokenHint!.review_context,
+  };
+  assert.equal(
+    filterContextHygieneHint(tokenOnlyHint, {
+      hostEnabled: false,
+      workerEnabled: false,
+      reviewTurnsEnabled: false,
+      reviewTurnInputEnabled: true,
+    })?.review_context?.slot,
+    "review",
+  );
+  assert.equal(
+    filterContextHygieneHint(tokenOnlyHint, {
+      hostEnabled: false,
+      workerEnabled: false,
+      reviewTurnsEnabled: false,
+      reviewTurnInputEnabled: false,
+    }),
+    undefined,
+  );
+  const built = buildReviewTurnContextHint({
+    worker: "codex",
+    sessionId: "review-session",
+    reviewTurnCount: 8,
+    reviewTurnInputTokens: 100,
+    thresholdTurns: 8,
+    thresholdTurnInputTokens: 1_000_000,
+  });
+  assert.match(built?.message ?? "", /fresh_session: true/);
+  assert.match(built?.message ?? "", /保留原配对会话/);
+
+  // Review workers with direct per-step context tokens use workerWarnTokens with fresh_session copy.
+  const directReviewHint = new ContextHygieneTracker().evaluate({
+    job_id: "job-review-direct-context",
+    worker: "codebuddy",
+    kind: "review",
+    status: "completed",
+    cwd: f.cwd,
+    conversation_id: "review-direct-context-conv",
+    session_id: "cb-review-session",
+    turn_number: 1,
+    turn_usage: { input_tokens: 100 },
+    duration_ms: 10,
+    watch_command: "ccx watch job-review-direct-context",
+    artifacts_dir: f.dir,
+  }, {
+    warnTokens: 0,
+    workerWarnTokens: 220_000,
+    reviewWarnTurns: 0,
+    reviewWarnTurnInputTokens: 0,
+    workerContextTokens: 230_000,
+    guardStore: new GuardStore(resolveGuardDir(f.config.bindingsFile)),
+    env: { ANTIGRAVITY_APP_DATA_DIR: f.dir },
+  });
+  assert.equal(directReviewHint?.recommended_action, "fresh_session");
+  assert.equal(directReviewHint?.review_context?.slot, "review");
+  assert.equal(directReviewHint?.review_context?.recommended_action, "fresh_session");
+  assert.equal(directReviewHint?.review_context?.context_tokens, 230_000);
+  assert.match(directReviewHint?.review_context?.message ?? "", /fresh_session: true/);
+  assert.match(directReviewHint?.review_context?.message ?? "", /保留原配对会话/);
+});
+
+test("manual bind and persistBindingRecord preserve review slot metrics only when review_worker and review_session_id both match", async (t) => {
+  const f = setupContextReviewManager(t, () => "done");
+  const now = new Date().toISOString();
+  const convId = "conv-bind-review";
+  f.bindings.set({
+    conversation_id: convId,
+    worker: "codex",
+    session_id: "exec-sess-1",
+    cwd: f.cwd,
+    turn_count: 1,
+    last_job_id: "send-1",
+    review_worker: "codex",
+    review_session_id: "review-sess-1",
+    latest_review_job_id: "review-1",
+    review_turn_count: 3,
+    last_review_context_tokens: 250_000,
+    last_review_turn_input_tokens: 900_000,
+    created_at: now,
+    updated_at: now,
+  });
+  f.manager.session({ action: "bind", conversationId: convId, cwd: f.cwd, worker: "codex", sessionId: "exec-sess-1" });
+  const afterBind = f.bindings.get(convId);
+  assert.equal(afterBind?.review_worker, "codex");
+  assert.equal(afterBind?.review_session_id, "review-sess-1");
+  assert.equal(afterBind?.review_turn_count, 3);
+  assert.equal(afterBind?.last_review_context_tokens, 250_000);
+  assert.equal(afterBind?.last_review_turn_input_tokens, 900_000);
+
+  await f.manager.send({ cwd: f.cwd, conversationId: convId, message: "persist binding", worker: "codex" });
+  const afterPersist = f.bindings.get(convId);
+  assert.equal(afterPersist?.review_worker, "codex");
+  assert.equal(afterPersist?.review_session_id, "review-sess-1");
+  assert.equal(afterPersist?.review_turn_count, 3);
+  assert.equal(afterPersist?.last_review_context_tokens, 250_000);
+  assert.equal(afterPersist?.last_review_turn_input_tokens, 900_000);
+
+  // Missing review_session_id breaks the joint slot identity and drops the metrics.
+  const partialConv = "conv-bind-review-partial";
+  f.bindings.set({
+    conversation_id: partialConv,
+    worker: "codex",
+    session_id: "exec-sess-2",
+    cwd: f.cwd,
+    turn_count: 1,
+    last_job_id: "send-2",
+    review_worker: "codex",
+    review_turn_count: 5,
+    last_review_context_tokens: 250_000,
+    last_review_turn_input_tokens: 900_000,
+    created_at: now,
+    updated_at: now,
+  });
+  f.manager.session({ action: "bind", conversationId: partialConv, cwd: f.cwd, worker: "codex", sessionId: "exec-sess-2" });
+  const partial = f.bindings.get(partialConv);
+  assert.equal(partial?.review_turn_count, undefined);
+  assert.equal(partial?.last_review_context_tokens, undefined);
+  assert.equal(partial?.last_review_turn_input_tokens, undefined);
+});
+
+test("adopt detects review slot warning, persists cooldown to target guard state, and avoids duplicate warning", async (t) => {
+  const f = setupContextReviewManager(t, (req) =>
+    req.kind === "review"
+      ? '```json\n{"verdict":"APPROVE","summary":"ok","findings":[]}\n```'
+      : "done", {
+    env: { COMMANDCODEX_REVIEW_WARN_TURNS: "2" },
+  });
+  const src = "adopt-review-src";
+  const dst = "adopt-review-dst";
+  await f.manager.send({ cwd: f.cwd, conversationId: src, message: "seed", worker: "codex" });
+  const priorReview = await f.manager.review({ cwd: f.cwd, conversationId: src, worker: "codex", sessionMode: "isolated" });
+  assert.equal(priorReview.context_hygiene, undefined);
+  const reviewSessionId = priorReview.session_id!;
+  const execSessionId = f.bindings.get(src)!.session_id;
+  f.bindings.update(src, (binding) => ({
+    ...binding,
+    review_turn_count: 8,
+    last_review_turn_input_tokens: 1_000_000,
+    last_worker_context_tokens: 240_000,
+    last_worker_context_session_id: binding.session_id,
+  }));
+
+  const handoff = f.manager.session({ action: "handoff", conversationId: src }) as Record<string, unknown>;
+  assert.equal(handoff.review_turn_count, 8);
+  assert.equal(handoff.last_review_turn_input_tokens, 1_000_000);
+  const packet = handoff.packet as { review_turn_count?: number; last_review_turn_input_tokens?: number };
+  assert.equal(packet.review_turn_count, 8);
+  assert.equal(packet.last_review_turn_input_tokens, 1_000_000);
+
+  const adopted = f.manager.session({
+    action: "adopt",
+    conversationId: dst,
+    handoffId: handoff.handoff_id as string,
+  }) as Record<string, unknown>;
+  assert.equal(adopted.adopted, true);
+  const reviewWarning = adopted.review_context_warning as WorkerContextHygieneHint | undefined;
+  assert.equal(reviewWarning?.slot, "review");
+  assert.equal(reviewWarning?.recommended_action, "fresh_session");
+  assert.equal(reviewWarning?.review_turn_count, 8);
+  assert.match(reviewWarning?.message ?? "", /fresh_session: true/);
+  assert.match(reviewWarning?.message ?? "", /保留原配对会话/);
+  const workerWarning = adopted.worker_context_warning as WorkerContextHygieneHint | undefined;
+  assert.equal(workerWarning?.slot, "execute");
+  assert.equal(workerWarning?.context_tokens, 240_000);
+
+  const dstBinding = f.bindings.get(dst)!;
+  assert.equal(dstBinding.review_worker, "codex");
+  assert.equal(dstBinding.review_session_id, reviewSessionId);
+  assert.equal(dstBinding.review_turn_count, 8);
+  assert.equal(dstBinding.last_review_turn_input_tokens, 1_000_000);
+  const guardDir = resolveGuardDir(f.config.bindingsFile);
+  const targetHygiene = new GuardStore(guardDir).get(dst)?.context_hygiene;
+  const reviewKey = `codex:${reviewSessionId}`;
+  assert.equal(targetHygiene?.last_warned_review_turns?.[reviewKey], 8);
+  assert.equal(targetHygiene?.last_warned_review_turn_input_tokens?.[reviewKey], 1_000_000);
+  assert.equal(targetHygiene?.last_warned_worker_tokens?.[`codex:${execSessionId}`], 240_000);
+
+  // First review in the new conversation resumes the same review slot but does not re-warn.
+  const nextReview = await f.manager.review({ cwd: f.cwd, conversationId: dst, worker: "codex", sessionMode: "isolated" });
+  assert.equal(nextReview.context_hygiene, undefined);
+  // First send in the new conversation is also suppressed by the adopt cooldown watermark.
+  const suppressedSend = new ContextHygieneTracker().evaluate({
+    job_id: "job-dst-send",
+    worker: "codex",
+    kind: "send",
+    status: "completed",
+    cwd: f.cwd,
+    conversation_id: dst,
+    session_id: execSessionId,
+    turn_number: 2,
+    duration_ms: 10,
+    watch_command: "ccx watch job-dst-send",
+    artifacts_dir: f.dir,
+  }, {
+    warnTokens: 0,
+    workerWarnTokens: 220_000,
+    workerContextTokens: 240_000,
+    guardStore: new GuardStore(guardDir),
+    env: { ANTIGRAVITY_APP_DATA_DIR: f.dir },
+  });
+  assert.equal(suppressedSend, undefined);
+});
+
+test("switching reviewer slot clears stale review watermarks and avoids adopt review warning", async (t) => {
+  const f = setupContextReviewManager(
+    t,
+    (req) =>
+      req.kind === "review"
+        ? '```json\n{"verdict":"APPROVE","summary":"ok","findings":[]}\n```'
+        : "seed done",
+    {
+      usageFactory: (req): Record<string, number> =>
+        req.kind === "review"
+          ? { cached_input_tokens: 0, output_tokens: 10 }
+          : { input_tokens: 100, cached_input_tokens: 0, output_tokens: 10 },
+    },
+  );
+  const convId = "switch-reviewer-slot";
+  await f.manager.send({ cwd: f.cwd, conversationId: convId, message: "seed", worker: "codex" });
+  f.bindings.update(convId, (binding) => ({
+    ...binding,
+    review_worker: "codebuddy",
+    review_session_id: "old-codebuddy-review-session",
+    review_turn_count: 5,
+    last_review_context_tokens: 250_000,
+    last_review_turn_input_tokens: 1_200_000,
+  }));
+  const brief = await f.manager.review({
+    cwd: f.cwd,
+    conversationId: convId,
+    worker: "codex",
+    sessionMode: "isolated",
+  });
+  assert.equal(brief.status, "completed");
+  const after = f.bindings.get(convId);
+  assert.equal(after?.review_worker, "codex");
+  assert.equal(after?.review_turn_count, 1);
+  assert.equal(after?.last_review_context_tokens, undefined);
+  assert.equal(after?.last_review_turn_input_tokens, undefined);
+
+  const handoff = f.manager.session({ action: "handoff", conversationId: convId }) as Record<string, unknown>;
+  const adopted = f.manager.session({
+    action: "adopt",
+    conversationId: "switch-reviewer-slot-adopt",
+    handoffId: handoff.handoff_id as string,
+  }) as Record<string, unknown>;
+  assert.equal(adopted.adopted, true);
+  assert.equal(adopted.review_context_warning, undefined);
+});
+
+test("filterContextHygieneHint keeps only jointly triggered and enabled host/worker/review dimensions", (t) => {
+  const dir = makeTempWorkspace(t, "cc-filter-hygiene-");
+  const tokenOnlyReview = buildReviewTurnContextHint({
+    worker: "codex",
+    sessionId: "review-token-only",
+    reviewTurnCount: 8,
+    reviewTurnInputTokens: 1_200_000,
+    thresholdTurns: 8,
+    thresholdTurnInputTokens: 1_000_000,
+    turnsTriggered: false,
+    turnInputTriggered: true,
+  });
+  assert.deepEqual(tokenOnlyReview?.review_triggered_by, ["turn_input_tokens"]);
+  const turnOnlyReview = buildReviewTurnContextHint({
+    worker: "codex",
+    sessionId: "review-turn-only",
+    reviewTurnCount: 8,
+    reviewTurnInputTokens: 100,
+    thresholdTurns: 8,
+    thresholdTurnInputTokens: 1_000_000,
+    turnsTriggered: true,
+    turnInputTriggered: false,
+  });
+  assert.deepEqual(turnOnlyReview?.review_triggered_by, ["turns"]);
+
+  // host + review(tokenOnly): disabling token dimension leaves pure host hint.
+  const hostTokenHint: ContextHygieneHint = {
+    host_input_tokens: 190_000,
+    threshold_tokens: 180_000,
+    recommended_action: "handoff_and_fresh_session",
+    message: "host token",
+    review_context: tokenOnlyReview,
+  };
+  const hostOnly = filterContextHygieneHint(hostTokenHint, {
+    hostEnabled: true,
+    workerEnabled: false,
+    reviewTurnsEnabled: true,
+    reviewTurnInputEnabled: false,
+  });
+  assert.equal(hostOnly?.recommended_action, "handoff");
+  assert.equal(hostOnly?.host_input_tokens, 190_000);
+  assert.equal(hostOnly?.threshold_tokens, 180_000);
+  assert.equal(hostOnly?.review_context, undefined);
+
+  // worker + review(turnOnly): disabling either dimension leaves only the other enabled part.
+  const workerContext: WorkerContextHygieneHint = {
+    worker: "codex",
+    session_id: "worker-turn-only",
+    context_tokens: 230_000,
+    threshold_tokens: 220_000,
+    recommended_action: "new_session",
+    message: "worker",
+  };
+  const workerTurnHint: ContextHygieneHint = {
+    recommended_action: "fresh_session",
+    message: "worker turn",
+    worker_context: workerContext,
+    review_context: turnOnlyReview,
+  };
+  const workerKept = filterContextHygieneHint(workerTurnHint, {
+    hostEnabled: false,
+    workerEnabled: true,
+    reviewTurnsEnabled: false,
+    reviewTurnInputEnabled: true,
+  });
+  assert.equal(workerKept?.recommended_action, "new_worker_session");
+  assert.deepEqual(workerKept?.worker_context, workerContext);
+  assert.equal(workerKept?.review_context, undefined);
+  const reviewKept = filterContextHygieneHint(workerTurnHint, {
+    hostEnabled: false,
+    workerEnabled: false,
+    reviewTurnsEnabled: true,
+    reviewTurnInputEnabled: false,
+  });
+  assert.equal(reviewKept?.recommended_action, "fresh_session");
+  assert.deepEqual(reviewKept?.review_context, turnOnlyReview);
+  assert.equal(reviewKept?.worker_context, undefined);
+
+  // Single-dimension review hints disappear when their own trigger dimension is disabled.
+  const turnOnlyHint: ContextHygieneHint = {
+    recommended_action: "fresh_session",
+    message: turnOnlyReview!.message,
+    review_context: turnOnlyReview,
+  };
+  assert.equal(
+    filterContextHygieneHint(turnOnlyHint, {
+      hostEnabled: false,
+      workerEnabled: false,
+      reviewTurnsEnabled: false,
+      reviewTurnInputEnabled: true,
+    }),
+    undefined,
+  );
+  assert.equal(
+    filterContextHygieneHint(turnOnlyHint, {
+      hostEnabled: false,
+      workerEnabled: false,
+      reviewTurnsEnabled: true,
+      reviewTurnInputEnabled: false,
+    })?.review_context?.slot,
+    "review",
+  );
+  const tokenOnlyHint: ContextHygieneHint = {
+    recommended_action: "fresh_session",
+    message: tokenOnlyReview!.message,
+    review_context: tokenOnlyReview,
+  };
+  assert.equal(
+    filterContextHygieneHint(tokenOnlyHint, {
+      hostEnabled: false,
+      workerEnabled: false,
+      reviewTurnsEnabled: true,
+      reviewTurnInputEnabled: false,
+    }),
+    undefined,
+  );
+  assert.equal(
+    filterContextHygieneHint(tokenOnlyHint, {
+      hostEnabled: false,
+      workerEnabled: false,
+      reviewTurnsEnabled: false,
+      reviewTurnInputEnabled: true,
+    })?.review_context?.slot,
+    "review",
+  );
+
+  // Both metrics exceed thresholds, but turn dimension is in cooldown: only token dimension is recorded.
+  const tracker = new ContextHygieneTracker();
+  const baseBrief = {
+    worker: "codex",
+    kind: "review" as const,
+    status: "completed" as const,
+    cwd: dir,
+    conversation_id: "review-filter-conv",
+    session_id: "review-filter-session",
+    duration_ms: 10,
+    watch_command: "ccx watch review-filter",
+    artifacts_dir: dir,
+  };
+  const seeded = tracker.evaluate({
+    ...baseBrief,
+    job_id: "job-filter-seed-turns",
+    turn_number: 8,
+    turn_usage: { input_tokens: 100 },
+  }, {
+    warnTokens: 0,
+    workerWarnTokens: 0,
+    reviewWarnTurns: 8,
+    reviewWarnTurnInputTokens: 1_000_000,
+    reviewTurnCount: 8,
+    reviewTurnInputTokens: 100,
+    env: { ANTIGRAVITY_APP_DATA_DIR: dir },
+  });
+  assert.deepEqual(seeded?.review_context?.review_triggered_by, ["turns"]);
+  const cooldownTriggered = tracker.evaluate({
+    ...baseBrief,
+    job_id: "job-filter-token-during-turn-cooldown",
+    turn_number: 8,
+    turn_usage: { input_tokens: 1_000_000 },
+  }, {
+    warnTokens: 0,
+    workerWarnTokens: 0,
+    reviewWarnTurns: 8,
+    reviewWarnTurnInputTokens: 1_000_000,
+    reviewTurnCount: 8,
+    reviewTurnInputTokens: 1_000_000,
+    env: { ANTIGRAVITY_APP_DATA_DIR: dir },
+  });
+  assert.deepEqual(
+    cooldownTriggered?.review_context?.review_triggered_by,
+    ["turn_input_tokens"],
+  );
+  const cooldownHint: ContextHygieneHint = {
+    recommended_action: "fresh_session",
+    message: cooldownTriggered!.review_context!.message,
+    review_context: cooldownTriggered!.review_context,
+  };
+  assert.equal(
+    filterContextHygieneHint(cooldownHint, {
+      hostEnabled: false,
+      workerEnabled: false,
+      reviewTurnsEnabled: true,
+      reviewTurnInputEnabled: false,
+    }),
+    undefined,
+  );
+  assert.equal(
+    filterContextHygieneHint(cooldownHint, {
+      hostEnabled: false,
+      workerEnabled: false,
+      reviewTurnsEnabled: false,
+      reviewTurnInputEnabled: true,
+    })?.review_context?.slot,
+    "review",
+  );
+
+  // Both dimensions actually triggered: disabling only one keeps the hint; disabling both drops it.
+  const bothTriggered = buildReviewTurnContextHint({
+    worker: "codex",
+    sessionId: "review-both",
+    reviewTurnCount: 8,
+    reviewTurnInputTokens: 1_200_000,
+    thresholdTurns: 8,
+    thresholdTurnInputTokens: 1_000_000,
+    turnsTriggered: true,
+    turnInputTriggered: true,
+  });
+  assert.deepEqual(bothTriggered?.review_triggered_by, ["turns", "turn_input_tokens"]);
+  const bothHint: ContextHygieneHint = {
+    recommended_action: "fresh_session",
+    message: bothTriggered!.message,
+    review_context: bothTriggered,
+  };
+  assert.deepEqual(
+    filterContextHygieneHint(bothHint, {
+      hostEnabled: false,
+      workerEnabled: false,
+      reviewTurnsEnabled: true,
+      reviewTurnInputEnabled: false,
+    })?.review_context,
+    bothTriggered,
+  );
+  assert.deepEqual(
+    filterContextHygieneHint(bothHint, {
+      hostEnabled: false,
+      workerEnabled: false,
+      reviewTurnsEnabled: false,
+      reviewTurnInputEnabled: true,
+    })?.review_context,
+    bothTriggered,
+  );
+  assert.equal(
+    filterContextHygieneHint(bothHint, {
+      hostEnabled: false,
+      workerEnabled: false,
+      reviewTurnsEnabled: false,
+      reviewTurnInputEnabled: false,
+    }),
+    undefined,
+  );
 });

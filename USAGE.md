@@ -42,8 +42,9 @@
 - **默认分级自动流水线**：平时直接说业务需求即可。轻量小修（`≤50 行`、`1～2 个文件`）由 AGY 本地直改闭环；中大型任务（`>50 行` 或 `≥3 个文件`）默认自动按「AGY 出方案 → 预审方案（`worker_review(target="plan")`）→ 编码与定向测试（`worker_send`）→ 收敛审代码（`worker_review(target="code")`）→ AGY 裁决与收尾验证」四步闭环推进。
 - **第 0 刀事前门禁（`orchestration-guard.mjs`）**：
   - 规划轮 `exit_plan_mode` 预检方案：仅 `≤2` 个源码文件、`≤50` 行的小修须标注 `[DIRECT_PATCH: pathA, pathB]`；纯文档/分析方案标注 `[NO_SOURCE_EDIT]`；其余源码改动须包含 `worker_review` / `worker_send`。
-  - 非规划轮直接改源码须先调用 `worker_session(action="direct_patch", paths=[...], cwd="...")` 申领白名单票据（设 `COMMANDCODEX_GUARD_MODE=off` 或用户口头明确豁免可旁路）。
-- **`Stop` Hook 防漏审守卫与尾盘测试独立配额**：`worker_send` 实际改动源码后，若尚未通过 `worker_review(target="code")` 覆盖全部修改文件（包含 `#lane:*` 通道及部分 `paths` 复核后遗留的文件），`Stop` Hook 会在 `NO_TOOL_CALL` 且会话完全空闲时按 `send_job_id` 拦截收尾并提醒 1 次。存在活跃后台任务但漏挂 `await_command` 尝试结束回合时，`Stop` Hook 会通过 `wait.mjs` 存活监听表（`waiters/`）在 `NO_TOOL_CALL` 时将 `await_command` 塞回模型补挂（单 `job_id` 最多 2 次熔断），防止假卡死。尾盘直收窗口（`closeout_window`）对测试文件（`*.test.*` / `*.spec.*`）提供独立配额（**≤4 文件、≤80 行**，含 5 行缓冲，不占用非测试源码 `≤2 文件、≤30 行` 配额）；任何经 `closeout_window` 放行的改动都会强制并入 `code_review_gate`（标记 `require_review: true`），在通过 `worker_review(target="code")` 清除前持续拦截收尾。
+  - 非规划轮直接改源码须先调用 `worker_session(action="direct_patch", paths=[...], cwd="...")` 申领白名单票据（测试文件直改上限 80 行，非测试源码 50 行；设 `COMMANDCODEX_GUARD_MODE=off` 或用户口头明确豁免可旁路）；结构化代码审查返回 `REQUEST_CHANGES` 且存在阻断项时会写入 30 分钟 `review_rework_required` 并清除同工作区 `closeout_window`，阻断当前会话及所有 `#lane` 在主会话/子会话上的本地编辑、`direct_patch` 与 `exit_plan_mode` 绕过，直到有效 `APPROVE`/0 阻断审查或同工作区 `worker_send` 经跨 host/`#lane` 两阶段 CAS 对称清除。
+- **审查槽位上下文膨胀预警（含 `codex`）**：审查会话累计轮次或单轮输入达到阈值时，普通审查终态通过 `context_hygiene.review_context` 返回提醒，`worker_session(action="adopt")` 返回顶层 `review_context_warning`，均写入 GuardStore 冷却（跨进程生效）；`COMMANDCODEX_REVIEW_WARN_TURNS` 默认 `8`（冷却 `+4` 轮），`COMMANDCODEX_REVIEW_WARN_TURN_INPUT_TOKENS` 默认 `1_000_000`（冷却 `+500k`），带阻塞项的 `REQUEST_CHANGES` 也参与评估。`fresh_session: true` 仅执行单次冷审查并保留原配对会话；如需彻底更换配对审查槽位请用 `worker_session(action:"reset")` 或开新会话。
+- **`Stop` Hook 防漏审守卫与尾盘测试独立配额**：`worker_send` 实际改动源码后，若尚未通过 `worker_review(target="code")` 覆盖全部修改文件（包含 `#lane:*` 通道及部分 `paths` 复核后遗留的文件），`Stop` Hook 会在 `NO_TOOL_CALL` 且会话完全空闲时按 `send_job_id` 拦截收尾并提醒 1 次。存在活跃后台任务但漏挂 `await_command` 尝试结束回合时，`Stop` Hook 会通过 `wait.mjs` 存活监听表（`waiters/`）在 `NO_TOOL_CALL` 时将 `await_command` 塞回模型补挂（单 `job_id` 最多 2 次熔断），防止假卡死。尾盘直收窗口（`closeout_window`）对测试文件（`*.test.*` / `*.spec.*`）提供独立配额（**≤2 文件、≤25 行**，含 5 行缓冲，不占用非测试源码 `≤2 文件、≤20 行` 配额）；超限会标记 `exhausted: true` 并持久化阻断证据（即使跨 `turn_key`/跨 lane 也持续拒绝 `direct_patch` 与 `exit_plan_mode` 绕过，直到 30 分钟 TTL 到期或 `code_review_gate` 闭环），文案引导改用 `worker_send` 复用暖会话；任何经 `closeout_window` 放行的改动都会强制并入 `code_review_gate`（标记 `require_review: true`），在通过 `worker_review(target="code")` 清除前持续拦截收尾。`PreToolUse` 读护栏会拦截 `>10KB` 的历史 `transcript*.jsonl`（须 `≤120` 行切片或委托 `research(Model:"flash")`）、`>10KB` 的 `.system_generated/steps/*/output.txt`、`>20KB` 宽读及单轮超 8 次/1600 行；`run_command` 同步拦截无界只读输出（如 `git diff`/`git log -p`/`sed` 等）。只读子代理自动豁免主控防暴涨护栏（`read_file`/`run_command`/`PreInvocation`，可用 `COMMANDCODEX_SUBAGENT_READ_GUARD=strict` 关闭，源码写门禁不豁免）；`research` 子代理缺省 `Model` 自动降档 `flash`；`PreInvocation` 基于 `turn_context_guard.user_step_index` 区分同文案新回合与同轮子代理唤醒（`invocationNum === 0` 不误重置），对单轮上下文暴涨 ≥35k 注入一次提醒。
 - **角色级显式 `permission_mode` 与无头 `agy` 驱动**：
   - `agy` 驱动通过 `agy --print ... --output-format stream-json --no-server` 运行，自动注入 `COMMANDCODEX_GUARD_MODE=off` 防止子代理触发递归门禁。
   - 严格保持权限隔离语义：仅当 `permission_mode="bypass"` 时才追加 `--dangerously-skip-permissions`；`inherit` 保持 CLI 默认权限，`read-only` 强制 `--mode plan`，`workspace-write` 会显式拒绝（因 `agy` 无法强制工作区写入隔离）。
@@ -308,7 +309,7 @@ ccx takeover
 
 ### 4.2 `worker_review` —— 只读结构化方案/代码审查
 
-强制以 `read-only` 沙箱执行审查，默认保持 `session_mode: "paired"` 复用独立 `review_session_id` 缓存，输出单份结构化 JSON 裁决（`APPROVE` / `REQUEST_CHANGES` / `INCOMPLETE`），并自动将计算后的 `blocking_count` 持久化写入 `meta.json` 与 `summary.json`。当 `status === "completed"` 且（`verdict === "APPROVE"` 或 `blocking_count === 0`）时即可放行；若最新一次已完成的代码审查返回 `REQUEST_CHANGES` 且无 `parse_error`，下一波 `worker_send` 的 `[Review gate]` 提示会自动拼入 `previous_review_job="<id>"`。
+强制以 `read-only` 沙箱执行审查，默认保持 `session_mode: "paired"` 复用独立 `review_session_id` 缓存，输出单份结构化 JSON 裁决（`APPROVE` / `REQUEST_CHANGES` / `INCOMPLETE`），并自动将计算后的 `blocking_count` 持久化写入 `meta.json` 与 `summary.json`。当 `status === "completed"` 且（`verdict === "APPROVE"` 或 `blocking_count === 0`）时即可放行；若最新一次已完成的代码审查返回 `REQUEST_CHANGES` 且无 `parse_error`，下一波 `worker_send` 的 `[Review gate]` 提示会自动拼入 `previous_review_job="<id>"`。审查槽位（含 `codex`）累计轮次或单轮输入超阈值时普通终态通过 `context_hygiene.review_context` 返回提醒（`worker_session(action="adopt")` 则返回顶层 `review_context_warning`；带阻塞项的 `REQUEST_CHANGES` 同样参与评估）。
 
 | 参数 | 必填 | 默认值 | 说明 |
 | --- | --- | --- | --- |
@@ -320,7 +321,7 @@ ccx takeover
 | `base_ref` | 否 | — | Git 基线引用，审查该提交以来的分支更改及当前工作区脏文件 |
 | `session_mode` | 否 | `"paired"` | `"paired"`（复用缓存，默认）、`"isolated"`（独立审查会话）、`"fresh"`（单次冷盲审） |
 | `previous_review_job` | 否 | — | 上轮已完成审查的 `job_id`，构造闭卷核销清单（仅核查原阻断项及补丁直接回归，不扩范围） |
-| `fresh_session` | 否 | `false` | `true` 等价强制 `"fresh"`（不影响原绑定） |
+| `fresh_session` | 否 | `false` | `true` 仅执行单次冷审查并保留原配对会话（用于降膨胀/冷盲审）；如需彻底更换配对审查槽位请用 `worker_session(action="reset")` 或开新会话 |
 | `lane` | 否 | — | 对应并行通道 `lane` 下的审查，配合 `previous_review_job` 受同会话同 lane 校验 |
 | `mode` | 否 | `"pragmatic"` | `"pragmatic"`（默认务实收敛，先自我证伪臆测）、`"standard"` 或 `"adversarial"` |
 | `scope_hint` / `focus` | 否 | — | 审阅范围说明与重点关注的模块/不变量 |
@@ -338,7 +339,7 @@ ccx takeover
 | `worker_status` | 非阻塞查询单次作业状态（`job_id`），或列出当前绑定会话与最近作业摘要（`limit`、`detail`）。 |
 | `worker_inspect` | 按需定点读取完整产物：`summary` / `last_message`（支持 `offset` 与 `max_chars` 上限 `200000` 分页）/ `turn_diff` / `diff` / `failed_commands`（现已同时支持 Codex 与 **AGY `step_update` 失败命令与截断恢复**）/ `stderr` / `reasoning` / `events` / `prompt`。 |
 | `worker_cancel` | 安全终止运行中的 worker 进程组（含严格进程身份校验；若仍有跨进程组存活后代会拒绝误放行锁并保留 `surviving_workers` 租约）。 |
-| `worker_session` | 管理会话绑定、守卫票据、**跨会话无损接力**与**动态路由切换**：<br>• `action="get"`：返回绑定信息、`guard_state`、`session_routing`、`active_preset` 与当前 `effective_roles`；<br>• `action="handoff"`：校验无运行中任务（含 `#lane` 与 `isolated`）后，聚合近 2–3 个 job 与 Git 状态生成 `≤4500 chars` 紧凑交接包落盘至 `handoffs/`，返回 `handoff_id` 与 `ccx handoff --open <id>` 命令（支持可选 `goal` / `next_steps` / `decisions` / `constraints`）；<br>• `action="adopt"`：在新会话按 `handoff_id` → `from_conversation_id` → 同 `cwd`/`repo_root` 待接力快照 → 空闲绑定兜底的顺序，原子过户执行/审查 Worker 绑定、`session_routing`、`code_review_gate` 与有效冷却，同时记录 `adopted_lineage` 历史边界权限（支持 `force: true` 覆盖空闲目标绑定与崩溃后幂等重试）；<br>• `action="route"`：动态切换路由——<br>&nbsp;&nbsp;- `scope`: `"session"`（默认，仅当前对话并向子 `#lane` 继承）\| `"global"`（原子更新 `config.json`，免 `conversation_id`）；<br>&nbsp;&nbsp;- `preset`: 预设名或中英文别名（切换新预设时重置旧单槽位覆盖，可同次叠加 `target_role`）；<br>&nbsp;&nbsp;- `target_role`: `"review" \| "execute" \| "fast"`，配合 `worker` / `model` / `reasoning_effort` / `permission_mode` / `profile` / `fallback_worker` / `fallback_model` / `fallback_reasoning_effort` / `fallback_permission_mode` / `clear_fallback` 合并覆盖（自动继承现有有效配置）；<br>&nbsp;&nbsp;- `clear`: `true` 清空当前会话/lane 覆盖（子 `#lane` 会返回继承自宿主的路由）。<br>• `action="direct_patch"`：传入 `cwd` + `paths`（1～2 个源码文件）申领 `≤50` 行本地直改白名单票据；<br>• `action="history"`：分页看历史轮次及耗时/缓存趋势（`limit`、`offset`、`verbose`）；<br>• `action="list"`：列出全部绑定；<br>• `action="reset"`：解除当前绑定并清空守卫状态；<br>• `action="bind"`：传入 `session_id` + `cwd` 接管已有外部会话。 |
+| `worker_session` | 管理会话绑定、守卫票据、**跨会话无损接力**与**动态路由切换**：<br>• `action="get"`：返回绑定信息、`guard_state`、`session_routing`、`active_preset` 与当前 `effective_roles`；<br>• `action="handoff"`：校验无运行中任务（含 `#lane` 与 `isolated`）后，聚合近 2–3 个 job 与 Git 状态生成 `≤4500 chars` 紧凑交接包落盘至 `handoffs/`，返回 `handoff_id` 与 `ccx handoff --open <id>` 命令（支持可选 `goal` / `next_steps` / `decisions` / `constraints`）；<br>• `action="adopt"`：在新会话按 `handoff_id` → `from_conversation_id` → 同 `cwd`/`repo_root` 待接力快照 → 空闲绑定兜底的顺序，原子过户执行/审查 Worker 绑定、`session_routing`、`code_review_gate` 与有效冷却，同时记录 `adopted_lineage` 历史边界权限（支持 `force: true` 覆盖空闲目标绑定与崩溃后幂等重试）；接管高水位 Worker 绑定时返回可选 `worker_context_warning`，审查槽位膨胀时返回 `review_context_warning` 并写入冷却；<br>• `action="route"`：动态切换路由——<br>&nbsp;&nbsp;- `scope`: `"session"`（默认，仅当前对话并向子 `#lane` 继承）\| `"global"`（原子更新 `config.json`，免 `conversation_id`）；<br>&nbsp;&nbsp;- `preset`: 预设名或中英文别名（切换新预设时重置旧单槽位覆盖，可同次叠加 `target_role`）；<br>&nbsp;&nbsp;- `target_role`: `"review" \| "execute" \| "fast"`，配合 `worker` / `model` / `reasoning_effort` / `permission_mode` / `profile` / `fallback_worker` / `fallback_model` / `fallback_reasoning_effort` / `fallback_permission_mode` / `clear_fallback` 合并覆盖（自动继承现有有效配置）；<br>&nbsp;&nbsp;- `clear`: `true` 清空当前会话/lane 覆盖（子 `#lane` 会返回继承自宿主的路由）。<br>• `action="direct_patch"`：传入 `cwd` + `paths`（1～2 个源码文件）申领本地直改白名单票据（测试文件上限 80 行，非测试源码 50 行）；<br>• `action="history"`：分页看历史轮次及耗时/缓存趋势（`limit`、`offset`、`verbose`）；<br>• `action="list"`：列出全部绑定；<br>• `action="reset"`：解除当前绑定并清空守卫状态；<br>• `action="bind"`：传入 `session_id` + `cwd` 接管已有外部会话。 |
 
 ---
 
@@ -357,7 +358,7 @@ ccx takeover
    - 涉及已知需宿主机权限的探针/安装/跨进程信号命令按所需权限一次跑通，避免受限沙箱挂掉再重跑。
 4. **收敛审查 2 轮熔断与主控尾盘直收**
    - 审方案必传 `target="plan"` + `plan` + `non_goals`，审代码必传 `paths` 锁定本次改动路径（`code` 审查会自动注入 `Changed hunks map` 帮助直接定位改动行范围）。`APPROVE` 或 `blocking_count === 0` 即放行；仅在修复真实 Critical/High 阻断项后，才按 `[Review gate]` 提示传入 `previous_review_job` 做最多 1 次闭卷核销（同一任务链最多 2 轮）。
-   - Medium / Low / Info 或范围外建议由 AGY 裁决跳过或本地吸收；主体改动完成后仅剩 `≤30 行` 非测试源码（≤2 文件）或 `≤80 行` 尾盘测试文件（≤4 文件）微调时，由 AGY 本地修改并验证（但仍强制过审 `worker_review(target="code")`）。
+   - Medium / Low / Info 或范围外建议由 AGY 裁决跳过或本地吸收；主体改动完成后仅剩 `≤20 行` 非测试源码（≤2 文件）或 `≤25 行` 尾盘测试文件（≤2 文件）微调时，由 AGY 本地修改并验证（但仍强制过审 `worker_review(target="code")`）；`REQUEST_CHANGES` 阻断项必须经 `worker_send` 复用暖会话返修，禁止本地反复试错。
 
 ---
 
@@ -395,12 +396,20 @@ ccx takeover
 | `COMMANDCODEX_CONFIG_FILE` | `<HOME>/config.json` | 热加载角色模型与预设配置文件路径 |
 | `COMMANDCODEX_RUNS_DIR` | `<HOME>/runs` | 每次运行产物（`meta.json`、`events.jsonl`、`last-message.md`、patch 等）目录 |
 | `COMMANDCODEX_BINDINGS_FILE` | `<HOME>/bindings.json` | 1:1 会话绑定映射与高水位文件 |
-| `COMMANDCODEX_GUARD_DIR` | `<bindings 同级>/guards` | 会话门禁状态、`closeout_window` 与 `session_routing` 存储目录 |
+| `COMMANDCODEX_GUARD_DIR` | `<bindings 同级>/guards` | 会话门禁状态、`closeout_window` 与 `session_routing` 存储目录；宿主 `AppConfig.guardDir` 显式注入隔离测试目录后不再被全局环境变量穿透 |
 | `COMMANDCODEX_HANDOFFS_DIR` | `<HOME>/handoffs` | 跨会话接力紧凑快照（默认 TTL 24h）存储目录 |
-| `COMMANDCODEX_CONTEXT_WARN_TOKENS` | `180000` | 主控上下文高水位提醒阈值（设 `0`/`off`/`false` 关闭；同会话按每涨 60k 冷却去重） |
+| `COMMANDCODEX_CONTEXT_WARN_TOKENS` | `180000` | 主控上下文高水位提醒阈值（设 `0`/`off`/`false` 关闭；冷却与已评估 `job_id` 原子持久化在 GuardStore，跨进程生效，水位回落至阈值以下或回落 ≥60k 后重新提醒） |
+| `COMMANDCODEX_WORKER_CONTEXT_WARN_TOKENS` | `220000` | Worker 会话上下文高水位提醒阈值（`0`/`off`/`false` 独立关闭；`agy` 读 transcript、`codebuddy` 读单步 usage，`isolated` send 不触发，不对 Codex 累计 usage 误报） |
+| `COMMANDCODEX_REVIEW_WARN_TURNS` | `8` | 审查槽位（含 `codex`）累计轮次膨胀预警阈值（`0`/`off`/`false` 关闭；冷却 `+4` 轮并持久化在 GuardStore；带阻塞项的 `REQUEST_CHANGES` 也评估） |
+| `COMMANDCODEX_REVIEW_WARN_TURN_INPUT_TOKENS` | `1000000` | 审查槽位单轮输入 token 膨胀预警阈值（`0`/`off`/`false` 关闭；冷却 `+500000`） |
 | `COMMANDCODEX_DEFAULT_DETAIL` | `"compact"` | MCP 工具默认投影详细度（`compact` \| `lean` \| `full`；显式 `detail` 参数优先） |
 | `COMMANDCODEX_WAIT_QUIET_HB` | `false` | 设为 `true`/`1`/`on` 时自动给 `wait.mjs` 附加 `--quiet-hb`，隐藏无状态变化的纯 `[hb]` 心跳行 |
 | `COMMANDCODEX_GUARD_MODE` | 开启 | 设为 `"off"` 可全局关闭事前门禁与 `Stop` 防漏审守卫（`agy` 子进程会自动注入 `"off"`） |
+| `COMMANDCODEX_READ_GUARD` | 开启 | 设为 `"off"`/`"0"`/`"false"` 关闭 `read_file` 大文件/`transcript*.jsonl`/`output.txt`/预算护栏、`run_command` 无界只读输出拦截与 `invoke_subagent` 自动降档 |
+| `COMMANDCODEX_SUBAGENT_READ_GUARD` | 开启 | 只读子代理自动豁免主控防暴涨护栏（`read_file`/`run_command`/`PreInvocation`）；设为 `"strict"` 关闭豁免（源码写门禁始终不豁免） |
+| `COMMANDCODEX_READ_GUARD_MAX_CALLS` | `8` | 单轮 `read_file` 调用上限（设 `0`/`off`/`false` 关闭对应上限，换 `turn_key` 清零） |
+| `COMMANDCODEX_READ_GUARD_MAX_LINES` | `1600` | 单轮 `read_file` 估算总行数上限（设 `0`/`off`/`false` 关闭对应上限） |
+| `COMMANDCODEX_TURN_DELTA_WARN_TOKENS` | `35000` | `PreInvocation` 单轮上下文暴涨提醒阈值（设 `0`/`off`/`false` 关闭；按 `turn_context_guard.user_step_index` 区分同文案新回合与同轮子代理唤醒，同轮仅提醒 1 次） |
 | `COMMANDCODEX_WAIT_DIR` | `/tmp/commandcodex-<uid>`（Windows 用 `os.tmpdir()`） | `wait.mjs` 跨重启心跳与状态桥目录 |
 | `COMMANDCODEX_CODEX_BIN` | `"codex"` | Codex 可执行文件名或绝对路径 |
 | `COMMANDCODEX_CODEBUDDY_BIN` | `"codebuddy-lowmem"` | CodeBuddy 可执行文件名或绝对路径（默认找不到时自动回退 `codebuddy`） |
@@ -443,6 +452,7 @@ ccx takeover
 
 - **`warnings` 出现 `oversized_wave_scope`**：`worker_send` 的 `allowed_paths` 超过 8 个非豁免源码文件，建议后续拆分为 2～6 个文件的小波次。
 - **`warnings` 出现 `role_fallback_activated`**：主引擎触发 429 / 频率限制且确认零改动，已自动切换至 `roles.<role>.fallback` 执行 1 次；可在该次作业的 `meta.json` / `summary.json` 中查看 `fallback_from`（记录原 `worker`、`model` 与 `job_id`）及 `hint` 说明。
+- **终态出现 `context_hygiene.review_context` 或 `adopt` 返回 `review_context_warning`**：审查槽位（含 `codex`）累计轮次或单轮输入超过阈值（`COMMANDCODEX_REVIEW_WARN_TURNS` / `COMMANDCODEX_REVIEW_WARN_TURN_INPUT_TOKENS`）。普通审查终态（`JobBrief`）的字段路径为 `context_hygiene.review_context`；`worker_session(action="adopt")` 返回顶层 `review_context_warning` 并写入冷却。可传 `fresh_session: true` 执行单次冷审查（保留原配对会话）；如需彻底更换配对审查槽位请用 `worker_session(action:"reset")` 或开新会话。
 - **`warnings` 出现 `verify_commands_unverified`**：指定的 `verify_commands` 存在漏跑、返回非零退出码，或被 `||`/`|` 壳语法绕过真实退出状态。现已同时解析 Codex 与 **AGY `step_update` 工具事件**（含 `ACTIVE` 未截断完整命令回填），可用 `worker_inspect(section="failed_commands")` 排查失败原因后补跑。
 - **`warnings` 出现 `isolated_bwrap_run_detected`**：worker 使用了只读 `bwrap` / `tmpfs` 覆盖层跑构建或测试（仅启动且 `exit 127` 失败的命令不会误报）。此时宿主机真实 `dist/` 可能未更新，AGY 须在真实工作区重跑构建。
 - **AGY 子进程报找不到 JDK / Xcode 工具链或沙箱权限受阻**：无头 `--print` 模式无法弹窗批准提权，确认 `~/.commandcodex/config.json` 中使用 `agy` 的执行角色（`execute` / `fast`）已显式配置 `"permission_mode": "bypass"`（可通过 `ccx use 攻坚档` 或 `ccx config set ... --permission-mode bypass` 设置）。

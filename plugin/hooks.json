@@ -23,7 +23,7 @@
   "commandcodex-orchestration-guard": {
     "PreToolUse": [
       {
-        "matcher": "exit_plan_mode|edit_file|write_file|write_to_file|replace_file_content|multi_replace_file_content|sed_file|call_mcp_tool|(?:mcp_kettu_)?call_kettu_tool|(?:mcp_commandcodex(?:_commandcodex)?_)?worker_send",
+        "matcher": "exit_plan_mode|edit_file|write_file|write_to_file|replace_file_content|multi_replace_file_content|sed_file|read_file|invoke_subagent|call_mcp_tool|(?:mcp_kettu_)?call_kettu_tool|(?:mcp_commandcodex(?:_commandcodex)?_)?worker_send|run_command",
         "hooks": [
           {
             "type": "command",
@@ -37,6 +37,13 @@
       {
         "type": "command",
         "command": "node ./hooks/orchestration-guard.mjs stop",
+        "timeout": 5
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "node ./hooks/orchestration-guard.mjs pre-invocation",
         "timeout": 5
       }
     ]

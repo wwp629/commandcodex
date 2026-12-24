@@ -9,9 +9,10 @@ const SCOPED_LANE_RE = /^(.*)#lane:([a-z0-9][a-z0-9_-]{0,31})$/;
 const SAFE_HOST_KEY_RE = /^[a-zA-Z0-9_-]{1,64}$/;
 const DIRECT_PATCH_TTL_MS = 5 * 60_000;
 const CLOSEOUT_TTL_MS = 30 * 60_000;
-const CLOSEOUT_BUDGET_LIMIT = 35;
-const CLOSEOUT_TEST_FILE_LIMIT = 4;
-const CLOSEOUT_TEST_BUDGET_LIMIT = 85;
+const REVIEW_REWORK_TTL_MS = 30 * 60_000;
+const CLOSEOUT_BUDGET_LIMIT = 25;
+const CLOSEOUT_TEST_FILE_LIMIT = 2;
+const CLOSEOUT_TEST_BUDGET_LIMIT = 30;
 const LOCK_STALE_MS = 30_000;
 const LOCK_TIMEOUT_MS = 3_000;
 const MCP_SERVERS = new Set(["commandcodex", "commandcodex_commandcodex"]);
@@ -59,9 +60,12 @@ function applyCloseoutEdit(state, cw, cwCwd, canonTarget, changedLines, now) {
     const nextTestFiles = [...new Set([...(Array.isArray(cw.touched_test_files) ? cw.touched_test_files : []), canonTarget])];
     const nextTestLines = (Number(cw.used_test_lines) || 0) + changedLines;
     if (nextTestFiles.length > CLOSEOUT_TEST_FILE_LIMIT || nextTestLines > CLOSEOUT_TEST_BUDGET_LIMIT) {
+      state.closeout_window = { ...cw, exhausted: true };
+      state.updated_at = now;
       return {
         allowed: false,
-        exceededReason: `closeout test window exceeded (test files: ${nextTestFiles.length}/4, test lines: ${nextTestLines}/80+5 buffer)`,
+        exhausted: true,
+        exceededReason: `closeout test window exceeded (test files: ${nextTestFiles.length}/2, test lines: ${nextTestLines}/25+5 buffer)`,
       };
     }
     state.closeout_window = {
@@ -73,9 +77,12 @@ function applyCloseoutEdit(state, cw, cwCwd, canonTarget, changedLines, now) {
     const nextFiles = [...new Set([...(Array.isArray(cw.touched_files) ? cw.touched_files : []), canonTarget])];
     const nextLines = (Number(cw.used_lines) || 0) + changedLines;
     if (nextFiles.length > 2 || nextLines > CLOSEOUT_BUDGET_LIMIT) {
+      state.closeout_window = { ...cw, exhausted: true };
+      state.updated_at = now;
       return {
         allowed: false,
-        exceededReason: `closeout window exceeded (files: ${nextFiles.length}/2, lines: ${nextLines}/30+5 buffer)`,
+        exhausted: true,
+        exceededReason: `closeout window exceeded (files: ${nextFiles.length}/2, lines: ${nextLines}/20+5 buffer)`,
       };
     }
     state.closeout_window = {
@@ -194,6 +201,26 @@ function readJson(file) {
   } catch {
     return undefined;
   }
+}
+
+function readJsonStrict(filePath, expectedConversationId) {
+  let raw;
+  try {
+    raw = fs.readFileSync(filePath, "utf8");
+  } catch (err) {
+    if (err?.code === "ENOENT") return undefined;
+    throw err;
+  }
+  const parsed = JSON.parse(raw);
+  if (
+    !parsed ||
+    typeof parsed !== "object" ||
+    Array.isArray(parsed) ||
+    parsed.conversation_id !== expectedConversationId
+  ) {
+    throw new Error(`Invalid guard state for "${expectedConversationId}"`);
+  }
+  return parsed;
 }
 
 function writeJsonAtomic(filePath, value) {
@@ -521,6 +548,513 @@ function countChangedLines(toolName, args) {
   return 1;
 }
 
+function shouldKeepExhaustedCloseout(cw, state, nowMs) {
+  if (!cw || cw.exhausted !== true) return false;
+  const openedMs = Date.parse(cw.opened_at);
+  return Number.isFinite(openedMs) && nowMs - openedMs <= CLOSEOUT_TTL_MS &&
+    state?.code_review_gate?.needs_review === true;
+}
+
+function targetMatchesWorkspace(canonTarget, cwd, repoRoot) {
+  if (typeof cwd === "string" && cwd.trim() && isInsideDir(canonTarget, canonicalizeGuardPath(cwd))) return true;
+  if (typeof repoRoot === "string" && repoRoot.trim() &&
+      isInsideDir(canonTarget, canonicalizeGuardPath(repoRoot))) return true;
+  return false;
+}
+
+function activeReviewReworkForTarget(state, canonTarget, nowMs) {
+  const rr = state?.review_rework_required;
+  if (!rr || typeof rr !== "object") return undefined;
+  const updated = Date.parse(rr.updated_at);
+  if (!Number.isFinite(updated) || nowMs - updated > REVIEW_REWORK_TTL_MS) return undefined;
+  if (typeof rr.cwd !== "string" || !rr.cwd.trim()) return undefined;
+  if (!targetMatchesWorkspace(canonTarget, rr.cwd, rr.repo_root)) return undefined;
+  return rr;
+}
+
+function activeExhaustedCloseoutForTarget(state, canonTarget, nowMs) {
+  const cw = state?.closeout_window;
+  if (!cw || cw.exhausted !== true) return undefined;
+  if (state?.code_review_gate?.needs_review !== true) return undefined;
+  const opened = Date.parse(cw.opened_at);
+  if (!Number.isFinite(opened) || nowMs - opened > CLOSEOUT_TTL_MS) return undefined;
+  if (typeof cw.cwd !== "string" || !cw.cwd.trim()) return undefined;
+  const gateRoot = typeof state.code_review_gate?.repo_root === "string"
+    ? state.code_review_gate.repo_root
+    : undefined;
+  if (!targetMatchesWorkspace(canonTarget, cw.cwd, gateRoot)) return undefined;
+  return cw;
+}
+
+function collectGuardStatesForHost(conversationId, guardDir, extraStates = []) {
+  const { hostId } = splitScopedConversation(conversationId);
+  const hostKey = encodeHostKey(hostId);
+  const files = new Set([path.join(guardDir, `${hostKey}.json`)]);
+  try {
+    const laneFileRe = new RegExp(`^${escapeRegex(hostKey)}__lane_[a-z0-9][a-z0-9_-]{0,31}\.json$`);
+    for (const name of fs.readdirSync(guardDir)) {
+      if (laneFileRe.test(name)) files.add(path.join(guardDir, name));
+    }
+  } catch {
+    // Missing guard directory has no guard state.
+  }
+  const states = [];
+  for (const filePath of files) {
+    const state = readJson(filePath);
+    if (!state || typeof state !== "object" || typeof state.conversation_id !== "string") continue;
+    if (state.conversation_id !== hostId && !state.conversation_id.startsWith(`${hostId}#lane:`)) continue;
+    states.push(state);
+  }
+  for (const extra of extraStates) {
+    if (!extra || typeof extra !== "object" || typeof extra.conversation_id !== "string") continue;
+    const idx = states.findIndex((item) => item.conversation_id === extra.conversation_id);
+    if (idx >= 0) states[idx] = extra;
+    else states.push(extra);
+  }
+  return states;
+}
+
+function findBlockingReworkInStates(states, canonTarget, nowMs) {
+  for (const state of states) {
+    const rr = activeReviewReworkForTarget(state, canonTarget, nowMs);
+    if (rr) return rr;
+  }
+  return undefined;
+}
+
+function findBlockingExhaustedInStates(states, canonTarget, nowMs) {
+  for (const state of states) {
+    const cw = activeExhaustedCloseoutForTarget(state, canonTarget, nowMs);
+    if (cw) return cw;
+  }
+  return undefined;
+}
+
+function reworkDeny(rr) {
+  return {
+    decision: "deny",
+    reason: `[commandcodex Orchestration Guard] Code review "${rr.review_job_id}" requested changes (${rr.blocking_count} blocking). Delegate fixes and regression tests via worker_send (reusing the warm worker session) instead of local edits.`,
+  };
+}
+
+function exhaustedDeny(cw) {
+  return {
+    decision: "deny",
+    reason: `[commandcodex Orchestration Guard] Post-send closeout window was already exhausted for "${cw.send_job_id}". Delegate remaining work via worker_send (reuse the warm worker session) instead of local edits.`,
+  };
+}
+
+function postSendDeny(exceededReason) {
+  return {
+    decision: "deny",
+    reason: `[commandcodex Orchestration Guard] Post-send ${exceededReason}. Delegate remaining work via worker_send (reuse the warm worker session) instead of local edits.`,
+  };
+}
+
+function isReadGuardEnabled(mcpEnv) {
+  if (readEnv("COMMANDCODEX_GUARD_MODE", mcpEnv) === "off") return false;
+  const raw = readEnv("COMMANDCODEX_READ_GUARD", mcpEnv);
+  return !(raw && /^(?:off|0|false)$/i.test(raw.trim()));
+}
+
+const READ_MEDIA_EXTS = new Set([
+  ".png", ".jpg", ".jpeg", ".webp", ".heic", ".heif", ".gif", ".bmp", ".ico",
+  ".pdf", ".docx", ".doc", ".pptx", ".ppt", ".odt", ".odp", ".xlsx", ".xls", ".ods",
+  ".mp3", ".wav", ".m4a", ".aac", ".ogg", ".opus", ".flac", ".mp4", ".webm",
+]);
+
+function parsePositiveLine(value) {
+  const num = typeof value === "number" ? value : Number(value);
+  return Number.isInteger(num) && num > 0 ? num : undefined;
+}
+
+function parseReadBudgetLimit(raw, fallback) {
+  if (raw === undefined) return fallback;
+  const trimmed = String(raw).trim();
+  if (!trimmed) return fallback;
+  if (/^(?:0|off|false)$/i.test(trimmed)) return Infinity;
+  if (!/^\d+$/.test(trimmed)) return fallback;
+  const value = Number.parseInt(trimmed, 10);
+  if (!Number.isSafeInteger(value)) return fallback;
+  return value <= 0 ? Infinity : value;
+}
+
+function formatBudgetLimit(limit) {
+  return Number.isFinite(limit) ? String(limit) : "off";
+}
+
+function isReadExemptPath(normalized, canonTarget, artifactDir) {
+  const base = path.posix.basename(normalized);
+  if (base === "SKILL.md" || base === "AGENTS.md") return true;
+  if (normalized.includes("/.gemini/config/plugins/")) return true;
+  if (normalized.includes("/.commandcodex/config.json")) return true;
+  if (typeof artifactDir === "string" && artifactDir.trim()) {
+    const canonArtifact = canonicalizeGuardPath(artifactDir.trim());
+    if (isInsideDir(canonTarget, canonArtifact) && !normalized.includes("/.system_generated/")) return true;
+  }
+  return false;
+}
+
+function handleReadFileGuard(input, args, ctx) {
+  const { mcpEnv, guardDir, conversationId, cwd, artifactDir, currentTurnKey, lastUserInput } = ctx;
+  if (!isReadGuardEnabled(mcpEnv)) return { decision: "allow" };
+  const subagentSnapshot = loadPreToolSubagentSnapshot(input, conversationId, mcpEnv, lastUserInput);
+  if (isSubagentSession(input, subagentSnapshot, mcpEnv, lastUserInput)) return { decision: "allow" };
+  if (USER_EXEMPTION_RE.test(lastUserInput)) return { decision: "allow" };
+  const rawPath = String(args.Path ?? args.path ?? "").trim();
+  if (!rawPath) return { decision: "allow" };
+  const canonTarget = canonicalizeGuardPath(rawPath, cwd);
+  let stat;
+  try {
+    stat = fs.statSync(canonTarget);
+  } catch {
+    return { decision: "allow" };
+  }
+  if (!stat.isFile()) return { decision: "allow" };
+  const startLine = parsePositiveLine(
+    args.StartLine ?? args.startLine ?? args.start_line ?? args.StartLineNumber ??
+      args.startLineNumber ?? args.start_line_number ?? args.Start ?? args.start,
+  );
+  const endLine = parsePositiveLine(
+    args.EndLine ?? args.endLine ?? args.end_line ?? args.EndLineNumber ??
+      args.endLineNumber ?? args.end_line_number ?? args.End ?? args.end,
+  );
+  const hasRange = startLine !== undefined || endLine !== undefined;
+  const spanLines = startLine !== undefined && endLine !== undefined && endLine >= startLine
+    ? endLine - startLine + 1
+    : undefined;
+  const normalized = canonTarget.replaceAll("\\", "/");
+  if (
+    /\/\.system_generated\/steps\/[^/]+\/output\.txt$/i.test(normalized) &&
+    stat.size > 10_240 &&
+    (!hasRange || spanLines === undefined || spanLines > 120)
+  ) {
+    return {
+      decision: "deny",
+      reason: `[commandcodex Orchestration Guard] read_file blocked oversized output.txt (${stat.size} bytes > 10240). Read a bounded slice (<=120 lines), or delegate broad log/output inspection to invoke_subagent(TypeName="research", Model="flash").`,
+    };
+  }
+  if (
+    /\/\.system_generated\/logs\/transcript(?:_full)?\.jsonl$/i.test(normalized) &&
+    stat.size > 10_240 &&
+    (!hasRange || spanLines === undefined || spanLines > 120)
+  ) {
+    const brainMatch = /\/brain\/([^/]+)\/\.system_generated\/logs\/transcript(?:_full)?\.jsonl$/i.exec(normalized);
+    const targetBrainId = brainMatch?.[1];
+    const currentHostId = conversationId ? splitScopedConversation(conversationId).hostId : "";
+    if (conversationId && targetBrainId && targetBrainId !== currentHostId) {
+      return {
+        decision: "deny",
+        reason: `[commandcodex Orchestration Guard] read_file blocked oversized historical transcript (${stat.size} bytes > 10240). Delegate cross-session log analysis to invoke_subagent(TypeName="research", Model="flash"), or read a bounded slice (<=120 lines).`,
+      };
+    }
+    return {
+      decision: "deny",
+      reason: `[commandcodex Orchestration Guard] read_file blocked oversized transcript (${stat.size} bytes > 10240). Delegate log analysis to invoke_subagent(TypeName="research", Model="flash"), or read a bounded slice (<=120 lines).`,
+    };
+  }
+  if (READ_MEDIA_EXTS.has(path.extname(normalized).toLowerCase())) return { decision: "allow" };
+  if (isReadExemptPath(normalized, canonTarget, artifactDir)) return { decision: "allow" };
+  if (
+    stat.size > 20_480 &&
+    (!hasRange || spanLines === undefined || spanLines > 260)
+  ) {
+    return {
+      decision: "deny",
+      reason: `[commandcodex Orchestration Guard] read_file blocked wide read of ${rawPath} (${stat.size} bytes > 20480). Read <=260 lines at a time, delegate broad exploration to invoke_subagent(TypeName="research", Model="flash"), or warm the worker via worker_send(allowed_paths:[]).`,
+    };
+  }
+  if (!conversationId) return { decision: "allow" };
+  const estLines = spanLines !== undefined
+    ? spanLines
+    : Math.min(800, Math.max(1, Math.ceil(stat.size / 45)));
+  const maxCalls = parseReadBudgetLimit(
+    readEnv("COMMANDCODEX_READ_GUARD_MAX_CALLS", mcpEnv),
+    8,
+  );
+  const maxLines = parseReadBudgetLimit(
+    readEnv("COMMANDCODEX_READ_GUARD_MAX_LINES", mcpEnv),
+    1600,
+  );
+  const stateFile = path.join(guardDir, `${encodeConversationKey(conversationId)}.json`);
+  const lockFile = `${stateFile}.lock`;
+  return withGuardLock(lockFile, () => {
+    try {
+      const nowMs = Date.now();
+      const now = new Date(nowMs).toISOString();
+      const existing = readJsonStrict(stateFile, conversationId);
+      const { state, dirty } = refreshTurnState(existing, conversationId, currentTurnKey, nowMs);
+      const rb = state.read_budget;
+      const prevCalls = Number.isInteger(rb?.calls) && rb.calls >= 0 ? rb.calls : 0;
+      const prevLines = Number.isFinite(rb?.lines) && rb.lines >= 0 ? rb.lines : 0;
+      const nextCalls = prevCalls + 1;
+      const nextLines = prevLines + estLines;
+      if (nextCalls > maxCalls || nextLines > maxLines) {
+        if (dirty) {
+          state.updated_at = now;
+          writeJsonAtomic(stateFile, state);
+        }
+        return {
+          decision: "deny",
+          reason: `[commandcodex Orchestration Guard] read_file budget exceeded for this turn (calls: ${nextCalls}/${formatBudgetLimit(maxCalls)}, lines: ${nextLines}/${formatBudgetLimit(maxLines)}). Use targeted slices, or delegate remaining exploration to invoke_subagent(TypeName="research", Model="flash") / worker_send(allowed_paths:[]).`,
+        };
+      }
+      const uniqueFiles = [
+        ...new Set([...(Array.isArray(rb?.unique_files) ? rb.unique_files : []), canonTarget]),
+      ];
+      state.read_budget = {
+        ...(currentTurnKey ? { turn_key: currentTurnKey } : {}),
+        calls: nextCalls,
+        lines: nextLines,
+        unique_files: uniqueFiles,
+        updated_at: now,
+      };
+      state.updated_at = now;
+      writeJsonAtomic(stateFile, state);
+      return { decision: "allow" };
+    } catch {
+      return { decision: "allow" };
+    }
+  });
+}
+
+function parsePlannerTokensFromLine(rawLine) {
+  const line = rawLine.trim();
+  if (!line || !line.includes("PLANNER_RESPONSE")) return undefined;
+  let parsed;
+  try {
+    parsed = JSON.parse(line);
+  } catch {
+    return undefined;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) ||
+      parsed.type !== "PLANNER_RESPONSE") return undefined;
+  const hasTop = parsed.input_tokens !== undefined || parsed.cache_read_tokens !== undefined;
+  const usage = !hasTop && parsed.usage && typeof parsed.usage === "object" ? parsed.usage : parsed;
+  const nonNeg = (value) =>
+    typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : 0;
+  const total = nonNeg(usage.input_tokens) + nonNeg(usage.cache_read_tokens);
+  return total > 0 ? total : undefined;
+}
+
+function emptyTranscriptSnapshot() {
+  return {
+    latestTokens: undefined,
+    userInputCount: 0,
+    lastUserStepIndex: undefined,
+    firstRecordType: undefined,
+    firstRecordSource: undefined,
+    totalRecords: 0,
+  };
+}
+
+function readTranscriptSnapshot(transcriptPath) {
+  if (typeof transcriptPath !== "string" || !transcriptPath.trim()) {
+    return emptyTranscriptSnapshot();
+  }
+  const candidates = [transcriptPath];
+  if (path.basename(transcriptPath) === "transcript.jsonl") {
+    candidates.push(path.join(path.dirname(transcriptPath), "transcript_full.jsonl"));
+  }
+  let raw;
+  for (const candidate of candidates) {
+    try {
+      raw = fs.readFileSync(candidate, "utf8");
+      break;
+    } catch {
+      // Try the next fallback transcript candidate.
+    }
+  }
+  if (typeof raw !== "string") return emptyTranscriptSnapshot();
+  const snapshot = emptyTranscriptSnapshot();
+  const lines = raw.split(/\r?\n/);
+  let firstRecord = true;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i].trim();
+    if (!line) continue;
+    let parsed;
+    try {
+      parsed = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
+    snapshot.totalRecords++;
+    if (firstRecord) {
+      firstRecord = false;
+      snapshot.firstRecordType = typeof parsed.type === "string" ? parsed.type : undefined;
+      snapshot.firstRecordSource = typeof parsed.source === "string" ? parsed.source : undefined;
+    }
+    if (parsed.type === "PLANNER_RESPONSE") {
+      const tokens = parsePlannerTokensFromLine(line);
+      if (tokens !== undefined) snapshot.latestTokens = tokens;
+    }
+    if (parsed.type === "USER_INPUT") {
+      snapshot.userInputCount++;
+      let stepIndex;
+      if (typeof parsed.step_index === "number") stepIndex = parsed.step_index;
+      else if (typeof parsed.step_index === "string" && parsed.step_index.trim()) {
+        stepIndex = Number(parsed.step_index.trim());
+      }
+      snapshot.lastUserStepIndex = Number.isFinite(stepIndex) ? stepIndex : i;
+    }
+  }
+  return snapshot;
+}
+
+function resolveTranscriptPath(input, conversationId, mcpEnv) {
+  const rawTranscriptPath = input?.transcriptPath ?? input?.transcript_path;
+  if (typeof rawTranscriptPath === "string" && rawTranscriptPath.trim()) {
+    return path.resolve(expand(rawTranscriptPath.trim()));
+  }
+  const appDataDir = expand(
+    readEnv("ANTIGRAVITY_APP_DATA_DIR", mcpEnv)?.trim() || "~/.gemini/antigravity-cli",
+  );
+  const { hostId } = splitScopedConversation(String(conversationId ?? "").trim());
+  if (!SAFE_HOST_KEY_RE.test(hostId)) return undefined;
+  return path.join(appDataDir, "brain", hostId, ".system_generated", "logs", "transcript.jsonl");
+}
+
+function hasExplicitSubagentFields(input) {
+  return (
+    input?.isSubagent === true ||
+    input?.is_subagent === true ||
+    Boolean(input?.parentConversationId ?? input?.parent_conversation_id)
+  );
+}
+
+function isSubagentSession(input, snapshot, mcpEnv, lastUserInput) {
+  if (String(readEnv("COMMANDCODEX_SUBAGENT_READ_GUARD", mcpEnv) ?? "").trim().toLowerCase() === "strict") {
+    return false;
+  }
+  if (hasExplicitSubagentFields(input)) return true;
+  return (
+    !String(lastUserInput ?? "").trim() &&
+    Boolean(snapshot) &&
+    snapshot.totalRecords > 0 &&
+    snapshot.userInputCount === 0 &&
+    snapshot.firstRecordType === "SYSTEM_MESSAGE" &&
+    snapshot.firstRecordSource === "SYSTEM"
+  );
+}
+
+function loadPreToolSubagentSnapshot(input, conversationId, mcpEnv, lastUserInput) {
+  if (!hasExplicitSubagentFields(input) && String(lastUserInput ?? "").trim()) return undefined;
+  const transcriptPath = resolveTranscriptPath(input, conversationId, mcpEnv);
+  return transcriptPath ? readTranscriptSnapshot(transcriptPath) : undefined;
+}
+
+function parseTurnDeltaTokens(raw) {
+  if (raw === undefined) return 35_000;
+  const trimmed = String(raw).trim();
+  if (!trimmed) return 35_000;
+  if (/^(?:0|off|false)$/i.test(trimmed)) return 0;
+  if (!/^\d+$/.test(trimmed)) return 35_000;
+  const value = Number.parseInt(trimmed, 10);
+  return Number.isSafeInteger(value) && value > 0 ? value : 0;
+}
+
+function handlePreInvocation(input, ctx) {
+  const { mcpEnv, guardDir } = ctx;
+  if (!isReadGuardEnabled(mcpEnv)) return {};
+  const conversationId = String(input.conversationId ?? input.conversation_id ?? "").trim();
+  if (!conversationId) return {};
+  const turnDeltaWarnTokens = parseTurnDeltaTokens(
+    readEnv("COMMANDCODEX_TURN_DELTA_WARN_TOKENS", mcpEnv),
+  );
+  if (turnDeltaWarnTokens <= 0) return {};
+  const lastUserInput = String(input.lastUserInput ?? input.last_user_input ?? "");
+  const currentTurnKey = computeTurnKey(lastUserInput);
+  const invRaw = input.invocationNum ?? input.invocation_num;
+  const invocationNum = typeof invRaw === "number"
+    ? invRaw
+    : typeof invRaw === "string" && /^\d+$/.test(invRaw.trim())
+      ? Number(invRaw.trim())
+      : undefined;
+  const transcriptPath = resolveTranscriptPath(input, conversationId, mcpEnv);
+  if (!transcriptPath) return {};
+  const snapshot = readTranscriptSnapshot(transcriptPath);
+  if (isSubagentSession(input, snapshot, mcpEnv, lastUserInput)) return {};
+  const currentTokens = snapshot.latestTokens;
+  const stateFile = path.join(guardDir, `${encodeConversationKey(conversationId)}.json`);
+  const lockFile = `${stateFile}.lock`;
+  return withGuardLock(lockFile, () => {
+    try {
+      const nowMs = Date.now();
+      const now = new Date(nowMs).toISOString();
+      const existing = readJsonStrict(stateFile, conversationId);
+      const { state } = refreshTurnState(existing, conversationId, currentTurnKey, nowMs);
+      const guard = state.turn_context_guard;
+      const stepIndex = snapshot.lastUserStepIndex;
+      let isNewTurn = false;
+      if (!guard || typeof guard !== "object" || (currentTurnKey && currentTurnKey !== guard.turn_key)) {
+        isNewTurn = true;
+      } else if (stepIndex !== undefined) {
+        isNewTurn = guard.user_step_index !== undefined && stepIndex !== guard.user_step_index;
+      } else {
+        isNewTurn = invocationNum === 0;
+      }
+      if (isNewTurn) {
+        delete state.read_budget;
+        delete state.turn_context_guard;
+        if (currentTurnKey) state.turn_key = currentTurnKey;
+        state.turn_context_guard = {
+          ...(currentTurnKey ? { turn_key: currentTurnKey } : {}),
+          ...(stepIndex !== undefined ? { user_step_index: stepIndex } : {}),
+          turn_start_tokens: currentTokens ?? 0,
+          warned_delta: false,
+          updated_at: now,
+        };
+        state.updated_at = now;
+        writeJsonAtomic(stateFile, state);
+        return {};
+      }
+      let activeGuard = guard;
+      let backfilled = false;
+      if (stepIndex !== undefined && guard.user_step_index === undefined) {
+        activeGuard = { ...guard, user_step_index: stepIndex, updated_at: now };
+        state.turn_context_guard = activeGuard;
+        backfilled = true;
+      }
+      if (
+        currentTokens !== undefined &&
+        currentTokens > 0 &&
+        (!Number.isFinite(activeGuard.turn_start_tokens) || activeGuard.turn_start_tokens <= 0)
+      ) {
+        state.turn_context_guard = { ...activeGuard, turn_start_tokens: currentTokens, updated_at: now };
+        state.updated_at = now;
+        writeJsonAtomic(stateFile, state);
+        return {};
+      }
+      if (
+        currentTokens !== undefined &&
+        activeGuard.turn_start_tokens > 0 &&
+        currentTokens >= activeGuard.turn_start_tokens + turnDeltaWarnTokens &&
+        !activeGuard.warned_delta
+      ) {
+        state.turn_context_guard = { ...activeGuard, warned_delta: true, updated_at: now };
+        state.updated_at = now;
+        writeJsonAtomic(stateFile, state);
+        return {
+          injectSteps: [{
+            systemMessage: {
+              systemMessage: `[commandcodex Context Guard] This turn grew rapidly (${activeGuard.turn_start_tokens} -> ${currentTokens} tokens, delta >= ${turnDeltaWarnTokens}). Delegate read-only log/codebase analysis to invoke_subagent(TypeName="research", Model="flash"), delegate edits via worker_send/worker_review, or hand off to a new session before context loss.`,
+            },
+          }],
+          terminationBehavior: "",
+        };
+      }
+      if (backfilled) {
+        state.updated_at = now;
+        writeJsonAtomic(stateFile, state);
+      }
+      return {};
+    } catch {
+      return {};
+    }
+  });
+}
+
 function refreshTurnState(state, conversationId, currentTurnKey, nowMs) {
   const next = state && typeof state === "object" && state.conversation_id === conversationId
     ? { ...state }
@@ -536,10 +1070,15 @@ function refreshTurnState(state, conversationId, currentTurnKey, nowMs) {
       delete next.direct_patch;
     }
     const cw = next.closeout_window;
-    if (cw && cw.turn_key !== undefined && cw.turn_key !== currentTurnKey) {
-      delete next.closeout_window;
+    if (cw && cw.turn_key !== currentTurnKey) {
+      const keepExhausted = shouldKeepExhaustedCloseout(cw, next, nowMs);
+      if (!keepExhausted && cw.turn_key !== undefined) {
+        delete next.closeout_window;
+      }
     }
     next.turn_key = currentTurnKey;
+    delete next.read_budget;
+    delete next.turn_context_guard;
   }
   return { state: next, dirty };
 }
@@ -554,6 +1093,778 @@ function planMentionsManagedSourceFile(planText, artifactDir) {
     }
   }
   return undefined;
+}
+
+function runCommandDeny(detail) {
+  return {
+    decision: "deny",
+    reason: `[commandcodex Orchestration Guard] run_command blocked ${detail}. Use bounded output (--stat/--name-only, | head -n <=150, bounded sed slices), or delegate read-only log/codebase analysis to invoke_subagent(TypeName="research", Model="flash") / worker_send(allowed_paths:[]).`,
+  };
+}
+
+function extractHeredocDelimiters(line) {
+  const delims = [];
+  let quote = null;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (quote) {
+      if (ch === "\\" && quote === '"' && i + 1 < line.length) {
+        i++;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    if (ch === "\\" && i + 1 < line.length) {
+      i++;
+      continue;
+    }
+    if (ch === "#" && (i === 0 || /\s/.test(line[i - 1]))) break;
+    if (ch === "<" && line[i + 1] === "<") {
+      if (line[i + 2] === "<") {
+        i += 2;
+        continue;
+      }
+      let j = i + 2;
+      let stripTabs = false;
+      if (line[j] === "-") {
+        stripTabs = true;
+        j++;
+      }
+      while (j < line.length && (line[j] === " " || line[j] === "\t")) j++;
+      let delim = "";
+      if (line[j] === "'" || line[j] === '"') {
+        const q = line[j++];
+        while (j < line.length && line[j] !== q) delim += line[j++];
+        if (line[j] === q) j++;
+      } else {
+        while (j < line.length && !/[\s;|&<>()]/.test(line[j])) delim += line[j++];
+      }
+      if (delim) delims.push({ delim, stripTabs });
+      i = j - 1;
+    }
+  }
+  return delims;
+}
+
+function stripHeredocBodies(command) {
+  const lines = command.split(/\r?\n/);
+  const out = [];
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i++];
+    out.push(line);
+    const delims = extractHeredocDelimiters(line);
+    for (const { delim, stripTabs } of delims) {
+      while (i < lines.length) {
+        const raw = lines[i++];
+        const candidate = stripTabs ? raw.replace(/^\t+/, "") : raw;
+        if (candidate.trim() === delim) break;
+      }
+    }
+  }
+  return out.join("\n");
+}
+
+function splitShellSegments(input, separators) {
+  const segments = [];
+  let cur = "";
+  let quote = null;
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i];
+    if (quote) {
+      cur += ch;
+      if (ch === "\\" && quote === '"' && i + 1 < input.length) {
+        cur += input[++i];
+      } else if (ch === quote) {
+        quote = null;
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      cur += ch;
+      continue;
+    }
+    if (ch === "\\" && i + 1 < input.length) {
+      cur += ch + input[++i];
+      continue;
+    }
+    let matched = "";
+    for (const sep of separators) {
+      if (input.startsWith(sep, i)) {
+        matched = sep;
+        break;
+      }
+    }
+    if (matched) {
+      segments.push(cur);
+      cur = "";
+      i += matched.length - 1;
+      continue;
+    }
+    cur += ch;
+  }
+  segments.push(cur);
+  return segments;
+}
+
+function tokenizeShellSegment(segment) {
+  const tokens = [];
+  let cur = "";
+  let quote = null;
+  let hasToken = false;
+  const push = () => {
+    if (hasToken) {
+      tokens.push(cur);
+      cur = "";
+      hasToken = false;
+    }
+  };
+  for (let i = 0; i < segment.length; i++) {
+    const ch = segment[i];
+    if (quote) {
+      if (ch === "\\" && quote === '"' && i + 1 < segment.length) {
+        cur += segment[++i];
+        continue;
+      }
+      if (ch === quote) {
+        quote = null;
+        continue;
+      }
+      cur += ch;
+      hasToken = true;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      hasToken = true;
+      continue;
+    }
+    if (ch === "\\" && i + 1 < segment.length) {
+      cur += segment[++i];
+      hasToken = true;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      push();
+      continue;
+    }
+    cur += ch;
+    hasToken = true;
+  }
+  push();
+  return tokens;
+}
+
+function stripCommandPrefix(tokens) {
+  let i = 0;
+  while (i < tokens.length) {
+    const tok = tokens[i];
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(tok)) {
+      i++;
+      continue;
+    }
+    if (tok === "env" || tok === "command") {
+      i++;
+      continue;
+    }
+    break;
+  }
+  return tokens.slice(i);
+}
+
+function hasStdoutRedirection(clause) {
+  let quote = null;
+  for (let i = 0; i < clause.length; i++) {
+    const ch = clause[i];
+    if (quote) {
+      if (ch === "\\" && quote === '"' && i + 1 < clause.length) {
+        i++;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    if (ch === "\\" && i + 1 < clause.length) {
+      i++;
+      continue;
+    }
+    if (ch !== ">") continue;
+    const endIdx = clause[i + 1] === ">" ? i + 1 : i;
+    const prev = i > 0 ? clause[i - 1] : "";
+    if (prev === "&") {
+      const after = clause.slice(endIdx + 1).trimStart();
+      if (/^\/dev\/null(?:\s|$|[;|&])/.test(after)) {
+        i = endIdx;
+        continue;
+      }
+      return true;
+    }
+    if (/^\d$/.test(prev) && (i - 1 === 0 || /[\s;|&(]/.test(clause[i - 2]))) {
+      if (prev === "1" && clause[endIdx + 1] !== "&") return true;
+      i = endIdx;
+      continue;
+    }
+    if (clause[endIdx + 1] === "&") {
+      i = endIdx;
+      continue;
+    }
+    return true;
+  }
+  return false;
+}
+
+function parseHeadTailArgs(args) {
+  const files = [];
+  let endOpts = false;
+  let bounded = true;
+  let hasLineSpec = false;
+  let hasByteSpec = false;
+  let num = 10;
+  let bytes;
+  let offset = false;
+  let reasonDesc = "";
+  const markUnbounded = (desc) => {
+    bounded = false;
+    if (!reasonDesc) reasonDesc = desc;
+  };
+  const applyLineValue = (value) => {
+    hasLineSpec = true;
+    const raw = value === undefined ? "" : String(value);
+    if (!raw) {
+      markUnbounded("unbounded options");
+      return;
+    }
+    if (raw.startsWith("+")) {
+      offset = true;
+      markUnbounded("+offset window");
+      return;
+    }
+    if (!/^\d+$/.test(raw)) {
+      markUnbounded(`line window (${raw})`);
+      return;
+    }
+    const parsed = Number.parseInt(raw, 10);
+    num = parsed;
+    if (!(parsed >= 1 && parsed <= 150)) {
+      markUnbounded(`${parsed} lines`);
+    }
+  };
+  const applyByteValue = (value) => {
+    hasByteSpec = true;
+    const raw = value === undefined ? "" : String(value);
+    if (!raw) {
+      markUnbounded("unbounded options");
+      return;
+    }
+    if (!/^\d+$/.test(raw)) {
+      markUnbounded(`byte window (${raw})`);
+      return;
+    }
+    bytes = Number.parseInt(raw, 10);
+    if (!(bytes >= 1 && bytes <= 10_240)) {
+      markUnbounded(`byte window (${bytes})`);
+    }
+  };
+  const harmlessFlags = new Set([
+    "-q", "--quiet", "--silent", "-v", "--verbose", "-z", "--zero-terminated",
+  ]);
+  for (let i = 0; i < args.length; i++) {
+    const tok = args[i];
+    if (!endOpts && tok === "--") {
+      endOpts = true;
+      continue;
+    }
+    if (!endOpts && tok.startsWith("-") && tok !== "-") {
+      if (harmlessFlags.has(tok)) continue;
+      if (tok === "-n" || tok === "--lines") {
+        if (i + 1 < args.length) applyLineValue(args[++i]);
+        else markUnbounded("unbounded options");
+        continue;
+      }
+      if (tok.startsWith("--lines=")) {
+        applyLineValue(tok.slice("--lines=".length));
+        continue;
+      }
+      if (/^-n.+/.test(tok)) {
+        applyLineValue(tok.slice(2));
+        continue;
+      }
+      if (/^-\d+$/.test(tok)) {
+        applyLineValue(tok.slice(1));
+        continue;
+      }
+      if (/^-\+\d+$/.test(tok)) {
+        applyLineValue(tok.slice(1));
+        continue;
+      }
+      if (tok === "-c" || tok === "--bytes") {
+        if (i + 1 < args.length) applyByteValue(args[++i]);
+        else markUnbounded("unbounded options");
+        continue;
+      }
+      if (tok.startsWith("--bytes=")) {
+        applyByteValue(tok.slice("--bytes=".length));
+        continue;
+      }
+      if (/^-c.+/.test(tok)) {
+        applyByteValue(tok.slice(2));
+        continue;
+      }
+      markUnbounded("unbounded options");
+      continue;
+    }
+    files.push(tok);
+  }
+  if (!reasonDesc) {
+    if (hasByteSpec && bytes !== undefined) reasonDesc = `byte window (${bytes})`;
+    else if (hasLineSpec && offset) reasonDesc = "+offset window";
+    else reasonDesc = `${num} lines`;
+  }
+  return {
+    files,
+    explicit: hasLineSpec || hasByteSpec,
+    bounded,
+    offset,
+    num,
+    bytes,
+    reasonDesc,
+  };
+}
+
+function isBoundedPipelineStage(stage) {
+  const tokens = stripCommandPrefix(tokenizeShellSegment(stage));
+  if (tokens.length === 0) return false;
+  const cmd = path.basename(tokens[0]).toLowerCase();
+  const args = tokens.slice(1);
+  if (cmd === "wc" || cmd === "jq" || cmd === "awk" || cmd === "python" || cmd === "python3" || cmd === "node") {
+    return true;
+  }
+  if (cmd === "grep") {
+    return args.some((arg) => arg === "--count" || /^-[A-Za-z]*c/.test(arg));
+  }
+  if (cmd === "head" || cmd === "tail") {
+    return parseHeadTailArgs(args).bounded;
+  }
+  return false;
+}
+
+function splitSimpleFileArgs(args) {
+  const files = [];
+  let endOpts = false;
+  for (const arg of args) {
+    if (!endOpts && arg === "--") {
+      endOpts = true;
+      continue;
+    }
+    if (!endOpts && arg.startsWith("-")) continue;
+    files.push(arg);
+  }
+  return files;
+}
+
+function parseSedArgs(args) {
+  const files = [];
+  const expressions = [];
+  let endOpts = false;
+  let inPlace = false;
+  let silent = false;
+  let hasScriptFile = false;
+  let gotExpression = false;
+  for (let i = 0; i < args.length; i++) {
+    const tok = args[i];
+    if (!endOpts && tok === "--") {
+      endOpts = true;
+      continue;
+    }
+    if (!endOpts && tok.startsWith("-") && tok !== "-") {
+      if (tok.startsWith("--")) {
+        if (tok === "--in-place" || tok.startsWith("--in-place=")) {
+          inPlace = true;
+        } else if (tok === "--quiet" || tok === "--silent") {
+          silent = true;
+        } else if (tok === "--expression") {
+          gotExpression = true;
+          if (i + 1 < args.length) expressions.push(args[++i]);
+        } else if (tok.startsWith("--expression=")) {
+          gotExpression = true;
+          expressions.push(tok.slice("--expression=".length));
+        } else if (tok === "--file") {
+          gotExpression = true;
+          hasScriptFile = true;
+          if (i + 1 < args.length) i++;
+        } else if (tok.startsWith("--file=")) {
+          gotExpression = true;
+          hasScriptFile = true;
+        } else if (tok === "--line-length") {
+          i++;
+        }
+        continue;
+      }
+      if (tok === "-l") {
+        i++;
+        continue;
+      }
+      for (let j = 1; j < tok.length; j++) {
+        const ch = tok[j];
+        if (ch === "i") {
+          inPlace = true;
+          break;
+        }
+        if (ch === "n") {
+          silent = true;
+          continue;
+        }
+        if (ch === "f") {
+          gotExpression = true;
+          hasScriptFile = true;
+          if (j + 1 < tok.length) {
+            break;
+          }
+          if (i + 1 < args.length) i++;
+          break;
+        }
+        if (ch === "e") {
+          gotExpression = true;
+          if (j + 1 < tok.length) {
+            expressions.push(tok.slice(j + 1));
+            break;
+          }
+          if (i + 1 < args.length) expressions.push(args[++i]);
+          break;
+        }
+      }
+      continue;
+    }
+    if (!gotExpression) {
+      gotExpression = true;
+      expressions.push(tok);
+    } else {
+      files.push(tok);
+    }
+  }
+  return { files, expressions, inPlace, silent, hasScriptFile };
+}
+
+function sedRangeSpan(expressions, hasScriptFile = false) {
+  if (hasScriptFile || !Array.isArray(expressions) || expressions.length === 0) return undefined;
+  let totalSpan = 0;
+  let matchedPrint = false;
+  for (const expr of expressions) {
+    const text = String(expr);
+    for (const rawClause of text.split(/[;\n]/)) {
+      const clause = rawClause.trim();
+      if (!clause) continue;
+      if (/^(?:\d+\s*)?[qQ]$/.test(clause)) continue;
+      const range = /^(\d+)\s*,\s*(\d+)\s*p$/.exec(clause);
+      if (range) {
+        const start = Number(range[1]);
+        const end = Number(range[2]);
+        if (start < 1) return undefined;
+        if (end >= start) totalSpan += end - start + 1;
+        matchedPrint = true;
+        continue;
+      }
+      const single = /^(\d+)\s*p$/.exec(clause);
+      if (single) {
+        const line = Number(single[1]);
+        if (line < 1) return undefined;
+        totalSpan += 1;
+        matchedPrint = true;
+        continue;
+      }
+      return undefined;
+    }
+  }
+  return matchedPrint ? totalSpan : undefined;
+}
+
+function inspectGuardFileArg(rawArg, effectiveCwd, artifactDir) {
+  if (!rawArg || rawArg.startsWith("-") || rawArg.startsWith("/dev/")) return undefined;
+  const canonTarget = canonicalizeGuardPath(rawArg, effectiveCwd);
+  let stat;
+  try {
+    stat = fs.statSync(canonTarget);
+  } catch {
+    return undefined;
+  }
+  if (!stat.isFile()) return undefined;
+  const normalized = canonTarget.replaceAll("\\", "/");
+  const base = path.posix.basename(normalized);
+  const isLogOutput = base.toLowerCase() === "output.txt" || /^transcript(?:_full)?\.jsonl$/i.test(base);
+  if (!isLogOutput) {
+    if (READ_MEDIA_EXTS.has(path.extname(normalized).toLowerCase())) return undefined;
+    if (isReadExemptPath(normalized, canonTarget, artifactDir)) return undefined;
+  }
+  const threshold = isLogOutput ? 10_240 : 20_480;
+  const lineLimit = isLogOutput ? 120 : 260;
+  if (stat.size <= threshold) return undefined;
+  return { canonTarget, normalized, base, isLogOutput, size: stat.size, threshold, lineLimit, display: rawArg };
+}
+
+function checkGitUnboundedOutput(args) {
+  let i = 0;
+  while (i < args.length) {
+    const tok = args[i];
+    if (tok === "-C" || tok === "-c" || tok === "--git-dir" || tok === "--work-tree") {
+      i += 2;
+      continue;
+    }
+    if (tok === "--no-pager" || tok === "-P") {
+      i++;
+      continue;
+    }
+    if (tok.startsWith("--git-dir=") || tok.startsWith("--work-tree=")) {
+      i++;
+      continue;
+    }
+    break;
+  }
+  const subcmd = args[i];
+  if (!subcmd) return undefined;
+  const rest = args.slice(i + 1);
+  if (subcmd === "diff") {
+    let patchMode = "default";
+    let summary = false;
+    for (let i = 0; i < rest.length; i++) {
+      const arg = rest[i];
+      if (arg === "--") break;
+      if (arg === "--quiet" || arg === "-q" || arg === "--check") {
+        return undefined;
+      }
+      if (arg === "--no-patch") {
+        patchMode = "suppress";
+        continue;
+      }
+      if (
+        arg === "--patch" ||
+        arg === "-p" ||
+        arg === "-u" ||
+        arg === "--unified" ||
+        arg.startsWith("--unified=")
+      ) {
+        patchMode = "patch";
+        continue;
+      }
+      if (/^-U\d+$/.test(arg)) {
+        patchMode = "patch";
+        continue;
+      }
+      if (arg === "-U") {
+        patchMode = "patch";
+        if (i + 1 < rest.length && /^\d+$/.test(rest[i + 1])) i++;
+        continue;
+      }
+      if (/^-[SGLXOICM].+/.test(arg)) {
+        continue;
+      }
+      if (!arg.startsWith("--") && /^-[A-Za-z]/.test(arg)) {
+        for (let j = 1; j < arg.length; j++) {
+          const ch = arg[j];
+          if (ch === "p" || ch === "u") {
+            patchMode = "patch";
+          } else if (ch === "s") {
+            patchMode = "suppress";
+          } else if (ch === "U") {
+            patchMode = "patch";
+            if (j + 1 < arg.length) break;
+            if (i + 1 < rest.length && /^\d+$/.test(rest[i + 1])) i++;
+            break;
+          } else if ("SGLXOICIM".includes(ch)) {
+            if (j + 1 < arg.length) break;
+            if ("SGLXOIC".includes(ch) && i + 1 < rest.length && !rest[i + 1].startsWith("-")) i++;
+            break;
+          }
+        }
+        continue;
+      }
+      if (
+        arg === "--stat" ||
+        arg.startsWith("--stat=") ||
+        arg === "--numstat" ||
+        arg === "--shortstat" ||
+        arg === "--dirstat" ||
+        arg.startsWith("--dirstat=") ||
+        arg === "--summary" ||
+        arg === "--name-only" ||
+        arg === "--name-status" ||
+        arg === "--raw"
+      ) {
+        summary = true;
+      }
+    }
+    if (patchMode === "suppress") return undefined;
+    if (patchMode === "patch") {
+      return runCommandDeny("unbounded git diff patch output; use --stat/--name-only or pipe to | head -n <=150");
+    }
+    if (summary) return undefined;
+    return runCommandDeny("unbounded git diff output; use --stat/--name-only or pipe to | head -n <=150");
+  }
+  if (subcmd === "log") {
+    let patchEnabled = false;
+    for (let i = 0; i < rest.length; i++) {
+      const arg = rest[i];
+      if (arg === "--") break;
+      if (arg === "--no-patch") {
+        patchEnabled = false;
+        continue;
+      }
+      if (arg === "--patch" || arg === "--unified" || arg.startsWith("--unified=")) {
+        patchEnabled = true;
+        continue;
+      }
+      if (arg.startsWith("--")) continue;
+      if (/^-[SGLIn].+$/.test(arg)) continue;
+      if (/^-[CM]\d/.test(arg)) continue;
+      if (/^-U\d+$/.test(arg)) {
+        patchEnabled = true;
+        continue;
+      }
+      if (/^-(?:S|G|L|n)$/.test(arg)) {
+        if (i + 1 < rest.length && !rest[i + 1].startsWith("-")) i++;
+        continue;
+      }
+      if (arg === "-I") {
+        if (i + 1 < rest.length) i++;
+        continue;
+      }
+      if (arg === "-U") {
+        patchEnabled = true;
+        if (i + 1 < rest.length && /^\d+$/.test(rest[i + 1])) i++;
+        continue;
+      }
+      if (!/^-[A-Za-z]/.test(arg)) continue;
+      for (let j = 1; j < arg.length; j++) {
+        const ch = arg[j];
+        if (ch === "p" || ch === "u") {
+          patchEnabled = true;
+        } else if (ch === "s") {
+          patchEnabled = false;
+        } else if (ch === "U") {
+          patchEnabled = true;
+          if (j + 1 < arg.length) break;
+          if (i + 1 < rest.length && /^\d+$/.test(rest[i + 1])) i++;
+          break;
+        } else if (ch === "I") {
+          if (j + 1 < arg.length) break;
+          if (i + 1 < rest.length) i++;
+          break;
+        } else if ("SGLn".includes(ch)) {
+          if (j + 1 < arg.length) break;
+          if (i + 1 < rest.length && !rest[i + 1].startsWith("-")) i++;
+          break;
+        } else if ("CM".includes(ch)) {
+          break;
+        }
+      }
+    }
+    if (patchEnabled) {
+      return runCommandDeny("unbounded git log -p output; use --stat/--name-only or pipe to | head -n <=150");
+    }
+    return undefined;
+  }
+  return undefined;
+}
+
+function handleRunCommandGuard(args, ctx) {
+  const { mcpEnv, cwd, artifactDir, lastUserInput, input, conversationId } = ctx;
+  try {
+    if (!isReadGuardEnabled(mcpEnv)) return { decision: "allow" };
+    const subagentSnapshot = loadPreToolSubagentSnapshot(input, conversationId, mcpEnv, lastUserInput);
+    if (isSubagentSession(input, subagentSnapshot, mcpEnv, lastUserInput)) return { decision: "allow" };
+    if (USER_EXEMPTION_RE.test(lastUserInput)) return { decision: "allow" };
+    const rawCmd = args.CommandLine ?? args.commandLine ?? args.command ?? args.cmd;
+    if (typeof rawCmd !== "string" || !rawCmd.trim()) return { decision: "allow" };
+    const command = stripHeredocBodies(rawCmd);
+    const clauses = splitShellSegments(command, ["&&", "||", ";", "\n"]);
+    let effectiveCwd = cwd || process.cwd();
+    for (const clauseRaw of clauses) {
+      const clause = clauseRaw.trim();
+      if (!clause) continue;
+      const prefixed = stripCommandPrefix(tokenizeShellSegment(clause));
+      if (prefixed.length > 0 && path.basename(prefixed[0]) === "cd") {
+        const target = prefixed[1];
+        if (target && !target.startsWith("-") && !target.includes("$")) {
+          effectiveCwd = path.resolve(effectiveCwd, expand(target));
+        }
+        continue;
+      }
+      if (hasStdoutRedirection(clause)) continue;
+      const stages = splitShellSegments(clause, ["|"])
+        .map((stage) => stage.trim())
+        .filter((stage) => stage.length > 0);
+      if (stages.length === 0) continue;
+      if (stages.length > 1 && stages.slice(1).some((stage) => isBoundedPipelineStage(stage))) {
+        continue;
+      }
+      const tokens = stripCommandPrefix(tokenizeShellSegment(stages[0]));
+      if (tokens.length === 0) continue;
+      const cmd = path.basename(tokens[0]).toLowerCase();
+      const cmdArgs = tokens.slice(1);
+      if (cmd === "git") {
+        const denied = checkGitUnboundedOutput(cmdArgs);
+        if (denied) return denied;
+        continue;
+      }
+      if (cmd === "cat" || cmd === "less" || cmd === "more" || cmd === "nl") {
+        for (const fileArg of splitSimpleFileArgs(cmdArgs)) {
+          const info = inspectGuardFileArg(fileArg, effectiveCwd, artifactDir);
+          if (info) {
+            return runCommandDeny(
+              `unbounded file read via ${cmd} on ${info.display} (${info.size} bytes > ${info.threshold}); read a bounded slice instead`,
+            );
+          }
+        }
+        continue;
+      }
+      if (cmd === "head" || cmd === "tail") {
+        const parsed = parseHeadTailArgs(cmdArgs);
+        if (!parsed.bounded) {
+          for (const fileArg of parsed.files) {
+            const info = inspectGuardFileArg(fileArg, effectiveCwd, artifactDir);
+            if (info) {
+              return runCommandDeny(
+                `unbounded ${cmd} ${parsed.reasonDesc} on ${info.display} (${info.size} bytes > ${info.threshold}); use -n <= 150 or -c <= 10240 instead`,
+              );
+            }
+          }
+        }
+        continue;
+      }
+      if (cmd === "sed") {
+        const parsed = parseSedArgs(cmdArgs);
+        if (parsed.inPlace) continue;
+        for (const fileArg of parsed.files) {
+          const info = inspectGuardFileArg(fileArg, effectiveCwd, artifactDir);
+          if (!info) continue;
+          if (!parsed.silent) {
+            return runCommandDeny(
+              `unbounded sed output on ${info.display} (${info.size} bytes > ${info.threshold}); use a bounded range such as sed -n '1,${Math.min(info.lineLimit, 120)}p'`,
+            );
+          }
+          const span = sedRangeSpan(parsed.expressions, parsed.hasScriptFile);
+          if (span === undefined || span > info.lineLimit) {
+            return runCommandDeny(
+              `oversized sed range${span !== undefined ? ` (${span} lines > ${info.lineLimit})` : ""} on ${info.display} (${info.size} bytes > ${info.threshold}); use a range <= ${info.lineLimit} lines`,
+            );
+          }
+        }
+        continue;
+      }
+    }
+    return { decision: "allow" };
+  } catch {
+    return { decision: "allow" };
+  }
 }
 
 function emit(obj) {
@@ -571,11 +1882,6 @@ function handlePreTool(input, ctx) {
     return { decision: "allow" };
   }
 
-  const conversationId = String(input.conversationId ?? input.conversation_id ?? "").trim();
-  if (!conversationId) {
-    return { decision: "allow" };
-  }
-
   const toolName = String(
     input.toolName ?? input.tool_name ?? input.toolCall?.name ?? input.tool ?? "",
   ).trim();
@@ -590,6 +1896,50 @@ function handlePreTool(input, ctx) {
   const artifactDir = input.artifactDirectoryPath ?? input.artifact_directory_path ?? "";
   const cwd = typeof input.cwd === "string" && input.cwd.trim() ? input.cwd.trim() : process.cwd();
   const currentTurnKey = computeTurnKey(lastUserInput);
+  const conversationId = String(input.conversationId ?? input.conversation_id ?? "").trim();
+
+  if (toolName === "invoke_subagent") {
+    if (!isReadGuardEnabled(mcpEnv)) return { decision: "allow" };
+    if (args.TypeName === "research") {
+      const rawModel = args.Model;
+      const missingModel =
+        rawModel === undefined ||
+        rawModel === null ||
+        String(rawModel).trim() === "" ||
+        String(rawModel).trim() === "inherit";
+      if (missingModel) {
+        return { decision: "allow", overwrite: { ...args, Model: "flash" } };
+      }
+    }
+    return { decision: "allow" };
+  }
+
+  if (toolName === "run_command") {
+    return handleRunCommandGuard(args, {
+      mcpEnv,
+      cwd,
+      artifactDir,
+      lastUserInput,
+      input,
+      conversationId,
+    });
+  }
+
+  if (toolName === "read_file") {
+    return handleReadFileGuard(input, args, {
+      mcpEnv,
+      guardDir,
+      conversationId,
+      cwd,
+      artifactDir,
+      currentTurnKey,
+      lastUserInput,
+    });
+  }
+  if (!conversationId) {
+    return { decision: "allow" };
+  }
+
   const stateFile = path.join(guardDir, `${encodeConversationKey(conversationId)}.json`);
   const lockFile = `${stateFile}.lock`;
 
@@ -619,11 +1969,33 @@ function handlePreTool(input, ctx) {
         };
       }
       if (canonFiles.length >= 1) {
+        let blocked;
         withGuardLock(lockFile, () => {
           const nowMs = Date.now();
           const now = new Date(nowMs).toISOString();
           const existing = readJson(stateFile);
-          const { state } = refreshTurnState(existing, conversationId, currentTurnKey, nowMs);
+          const { state, dirty } = refreshTurnState(existing, conversationId, currentTurnKey, nowMs);
+          const workspaceStates = collectGuardStatesForHost(conversationId, guardDir, [state]);
+          for (const canonFile of canonFiles) {
+            const rework = findBlockingReworkInStates(workspaceStates, canonFile, nowMs);
+            if (rework) {
+              if (dirty) {
+                state.updated_at = now;
+                writeJsonAtomic(stateFile, state);
+              }
+              blocked = reworkDeny(rework);
+              return;
+            }
+            const exhausted = findBlockingExhaustedInStates(workspaceStates, canonFile, nowMs);
+            if (exhausted) {
+              if (dirty) {
+                state.updated_at = now;
+                writeJsonAtomic(stateFile, state);
+              }
+              blocked = exhaustedDeny(exhausted);
+              return;
+            }
+          }
           state.direct_patch = {
             ...(currentTurnKey ? { turn_key: currentTurnKey } : {}),
             cwd: canonicalizeGuardPath(cwd),
@@ -636,6 +2008,7 @@ function handlePreTool(input, ctx) {
           state.updated_at = now;
           writeJsonAtomic(stateFile, state);
         });
+        if (blocked) return blocked;
       }
       return { decision: "allow" };
     }
@@ -735,6 +2108,24 @@ function handlePreTool(input, ctx) {
     const existing = readJson(stateFile);
     const { state, dirty } = refreshTurnState(existing, conversationId, currentTurnKey, nowMs);
 
+    const workspaceStates = collectGuardStatesForHost(conversationId, guardDir, [state]);
+    const blockingRework = findBlockingReworkInStates(workspaceStates, canonTarget, nowMs);
+    if (blockingRework) {
+      if (dirty) {
+        state.updated_at = now;
+        writeJsonAtomic(stateFile, state);
+      }
+      return reworkDeny(blockingRework);
+    }
+    const blockingExhausted = findBlockingExhaustedInStates(workspaceStates, canonTarget, nowMs);
+    if (blockingExhausted) {
+      if (dirty) {
+        state.updated_at = now;
+        writeJsonAtomic(stateFile, state);
+      }
+      return exhaustedDeny(blockingExhausted);
+    }
+
     const cw = state.closeout_window;
     const cwCwd =
       cw !== undefined && typeof cw.cwd === "string" && cw.cwd.trim()
@@ -746,7 +2137,6 @@ function handlePreTool(input, ctx) {
       isInsideDir(canonTarget, cwCwd) &&
       (!cw.turn_key || !currentTurnKey || cw.turn_key === currentTurnKey) &&
       nowMs - Date.parse(cw.opened_at) <= CLOSEOUT_TTL_MS;
-    let cwExceededReason;
     if (cwValid) {
       if (hasLiveJobForHost(splitScopedConversation(conversationId).hostId, mcpEnv)) {
         return {
@@ -759,7 +2149,8 @@ function handlePreTool(input, ctx) {
         writeJsonAtomic(stateFile, state);
         return { decision: "allow" };
       }
-      cwExceededReason = res.exceededReason;
+      writeJsonAtomic(stateFile, state);
+      return postSendDeny(res.exceededReason);
     }
 
     const { hostId, lane: activeLane } = splitScopedConversation(conversationId);
@@ -815,9 +2206,11 @@ function handlePreTool(input, ctx) {
             return { action: "skip" };
           }
           if (laneCw.turn_key !== currentTurnKey) {
-            delete laneState.closeout_window;
-            laneState.updated_at = now;
-            writeJsonAtomic(candidate.laneFile, laneState);
+            if (!shouldKeepExhaustedCloseout(laneCw, laneState, nowMs)) {
+              delete laneState.closeout_window;
+              laneState.updated_at = now;
+              writeJsonAtomic(candidate.laneFile, laneState);
+            }
             return { action: "skip" };
           }
           if (hasLiveJobForHost(hostId, mcpEnv)) {
@@ -828,6 +2221,7 @@ function handlePreTool(input, ctx) {
             writeJsonAtomic(candidate.laneFile, laneState);
             return { action: "allow" };
           }
+          writeJsonAtomic(candidate.laneFile, laneState);
           return { action: "exceeded", reason: res.exceededReason };
         });
         if (outcome.action === "deny_live") {
@@ -843,8 +2237,12 @@ function handlePreTool(input, ctx) {
           }
           return { decision: "allow" };
         }
-        if (outcome.action === "exceeded" && !cwExceededReason) {
-          cwExceededReason = outcome.reason;
+        if (outcome.action === "exceeded") {
+          if (dirty) {
+            state.updated_at = now;
+            writeJsonAtomic(stateFile, state);
+          }
+          return postSendDeny(outcome.reason);
         }
       }
     }
@@ -896,12 +2294,6 @@ function handlePreTool(input, ctx) {
     if (dirty) {
       state.updated_at = now;
       writeJsonAtomic(stateFile, state);
-    }
-    if (cwExceededReason) {
-      return {
-        decision: "deny",
-        reason: `[commandcodex Orchestration Guard] Post-send ${cwExceededReason}. Delegate remaining work via worker_send or obtain a direct_patch ticket.`,
-      };
     }
     return {
       decision: "deny",
@@ -1158,13 +2550,17 @@ function handleStop(input, ctx) {
   return { decision: "allow" };
 }
 
+function defaultResult(mode) {
+  return mode === "pre-invocation" ? {} : { decision: "allow" };
+}
+
 function main() {
   const mode = process.argv[2];
   let raw = "";
   try {
     raw = fs.readFileSync(0, "utf8");
   } catch {
-    emit({ decision: "allow" });
+    emit(defaultResult(mode));
     return;
   }
 
@@ -1172,11 +2568,11 @@ function main() {
   try {
     input = JSON.parse(raw);
     if (!input || typeof input !== "object" || Array.isArray(input)) {
-      emit({ decision: "allow" });
+      emit(defaultResult(mode));
       return;
     }
   } catch {
-    emit({ decision: "allow" });
+    emit(defaultResult(mode));
     return;
   }
 
@@ -1191,12 +2587,15 @@ function main() {
     ? handleStop(input, { mcpEnv, guardDir })
     : mode === "pre-tool"
       ? handlePreTool(input, { mcpEnv, guardDir })
-      : { decision: "allow" };
+      : mode === "pre-invocation"
+        ? handlePreInvocation(input, { mcpEnv, guardDir })
+        : defaultResult(mode);
   emit(result);
 }
 
+const hookMode = process.argv[2];
 try {
   main();
 } catch {
-  emit({ decision: "allow" });
+  emit(defaultResult(hookMode));
 }

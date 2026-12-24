@@ -10,6 +10,7 @@ export interface JsonlSnapshot {
   sessionId?: string;
   usage?: TokenUsage;
   turnUsage?: TokenUsage;
+  contextTokens?: number;
   lastAgentMessage?: string;
   commandsRun: string[];
   filesTouched: string[];
@@ -170,6 +171,7 @@ export class JsonlStreamParser {
   private buffer = "";
   private sessionId?: string;
   private usage?: TokenUsage;
+  private lastContextTokens?: number;
   private lastAgentMessage?: string;
   private fallbackAgentMessage?: string;
   private readonly commandsRun: string[] = [];
@@ -417,9 +419,23 @@ export class JsonlStreamParser {
     }
 
     if (type === "system") {
-      if (asString(obj.subtype) === "init") {
+      const subtype = asString(obj.subtype);
+      if (subtype === "init") {
         pushBounded(this.recentActivity, `session started${sessionId ? `: ${sessionId}` : ""}`, MAX_ACTIVITY);
         return { kind: "thread_started", timestamp, sessionId, raw: obj };
+      }
+      if (subtype === "usage_update") {
+        const meta = asRecord(obj._meta);
+        const contextUsed =
+          asNumber(meta?.["codebuddy.ai/contextUsed"]) ??
+          asNumber(
+            asRecord(
+              asRecord(asRecord(meta?.["codebuddy.ai/turnUsage"])?.stage)?.usage,
+            )?.input_tokens,
+          );
+        if (contextUsed !== undefined && Number.isFinite(contextUsed) && contextUsed > 0) {
+          this.lastContextTokens = Math.round(contextUsed);
+        }
       }
       return { kind: "unknown", timestamp, sessionId, raw: obj };
     }
@@ -685,6 +701,13 @@ export class JsonlStreamParser {
       if (sid) this.sessionId = sid;
       const stepUsage = parseAgyUsage(su?.usage);
       if (stepUsage) this.usage = stepUsage;
+      if (
+        stepUsage?.input_tokens !== undefined &&
+        Number.isFinite(stepUsage.input_tokens) &&
+        stepUsage.input_tokens > 0
+      ) {
+        this.lastContextTokens = Math.round(stepUsage.input_tokens);
+      }
       const stepType = asString(su?.step_type);
       const state = asString(su?.state);
       if (stepType === "agent_response") {
@@ -1058,6 +1081,7 @@ export class JsonlStreamParser {
       sessionId: this.sessionId,
       usage: this.usage,
       ...(turnUsage ? { turnUsage } : {}),
+      ...(this.lastContextTokens !== undefined ? { contextTokens: this.lastContextTokens } : {}),
       lastAgentMessage: this.lastAgentMessage ?? this.fallbackAgentMessage,
       commandsRun: [...this.commandsRun],
       filesTouched: [...this.filesTouched],

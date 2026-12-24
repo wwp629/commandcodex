@@ -4,7 +4,12 @@ import os from "node:os";
 import path from "node:path";
 import { z } from "zod";
 import type { GenericWorkerConfig } from "./drivers/generic.js";
-import { parseContextWarnTokens } from "./jobs/context-watermark.js";
+import {
+  parseContextWarnTokens,
+  parseReviewWarnTurns,
+  parseReviewWarnTurnInputTokens,
+  parseWorkerContextWarnTokens,
+} from "./jobs/context-watermark.js";
 import type { AppConfig, BriefDetail, PermissionMode, ReasoningEffort, RoleFallbackSpec, RoleModelSpec, RolePresetSpec, SessionRoutingState, WorkerRole } from "./types.js";
 
 const VALID_PERMISSION_MODES = new Set<PermissionMode>([
@@ -285,6 +290,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     0,
     maxWaitSeconds,
   );
+  const bindingsFile = path.resolve(expandHome(
+    env.COMMANDCODEX_BINDINGS_FILE?.trim() || path.join(stateDir, "bindings.json"),
+    homeDir,
+  ));
 
   return {
     waitDir: path.resolve(expandHome(env.COMMANDCODEX_WAIT_DIR?.trim() || defaultWaitDir(), homeDir)),
@@ -297,10 +306,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
       env.COMMANDCODEX_RUNS_DIR?.trim() || path.join(stateDir, "runs"),
       homeDir,
     )),
-    bindingsFile: path.resolve(expandHome(
-      env.COMMANDCODEX_BINDINGS_FILE?.trim() || path.join(stateDir, "bindings.json"),
-      homeDir,
-    )),
+    bindingsFile,
+    guardDir: env.COMMANDCODEX_GUARD_DIR?.trim()
+      ? path.resolve(expandHome(env.COMMANDCODEX_GUARD_DIR.trim(), homeDir))
+      : path.join(path.dirname(bindingsFile), "guards"),
     handoffsDir: path.resolve(expandHome(
       env.COMMANDCODEX_HANDOFFS_DIR?.trim() || path.join(stateDir, "handoffs"),
       homeDir,
@@ -344,6 +353,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     ),
     executorCharter: parseExecutorCharter(env.COMMANDCODEX_EXECUTOR_CHARTER),
     contextWarnTokens: parseContextWarnTokens(env.COMMANDCODEX_CONTEXT_WARN_TOKENS),
+    workerContextWarnTokens: parseWorkerContextWarnTokens(env.COMMANDCODEX_WORKER_CONTEXT_WARN_TOKENS),
+    reviewWarnTurns: parseReviewWarnTurns(env.COMMANDCODEX_REVIEW_WARN_TURNS),
+    reviewWarnTurnInputTokens: parseReviewWarnTurnInputTokens(env.COMMANDCODEX_REVIEW_WARN_TURN_INPUT_TOKENS),
     defaultDetail: parseBriefDetail(env.COMMANDCODEX_DEFAULT_DETAIL),
     waitQuietHb: /^(true|1|on)$/i.test(env.COMMANDCODEX_WAIT_QUIET_HB?.trim() ?? ""),
   };

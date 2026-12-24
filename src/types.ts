@@ -248,6 +248,9 @@ export interface HandoffPacket {
   session_id: string;
   review_worker?: string;
   review_session_id?: string;
+  review_turn_count?: number;
+  last_review_context_tokens?: number;
+  last_review_turn_input_tokens?: number;
   recent_jobs: Array<{
     job_id: string;
     kind: JobKind;
@@ -270,6 +273,9 @@ export interface HandoffRecord {
   review_worker?: string;
   review_session_id?: string;
   latest_review_job_id?: string;
+  review_turn_count?: number;
+  last_review_context_tokens?: number;
+  last_review_turn_input_tokens?: number;
   max_timeline_sequence: number;
   untransferred_lanes?: string[];
   packet: HandoffPacket;
@@ -301,6 +307,11 @@ export interface SessionBinding {
   last_git_head?: string;
   last_git_files?: string[];
   adopted_lineage?: AdoptedLineageEntry[];
+  last_worker_context_tokens?: number;
+  last_worker_context_session_id?: string;
+  review_turn_count?: number;
+  last_review_context_tokens?: number;
+  last_review_turn_input_tokens?: number;
   created_at: string;
   updated_at: string;
 }
@@ -339,6 +350,7 @@ export interface JobMeta extends TurnEvidence {
   usage?: TokenUsage;
   turn_usage?: TokenUsage;
   session_usage?: TokenUsage;
+  worker_context_tokens?: number;
   pid?: number;
   pid_identity?: string;
   pgid?: number;
@@ -351,11 +363,33 @@ export interface JobMeta extends TurnEvidence {
   logs_truncated?: boolean;
 }
 
-export interface ContextHygieneHint {
-  host_input_tokens: number;
-  threshold_tokens: number;
-  recommended_action: "handoff";
+export interface WorkerContextHygieneHint {
+  worker: string;
+  session_id: string;
+  slot?: "execute" | "review";
+  context_tokens?: number;
+  threshold_tokens?: number;
+  review_turn_count?: number;
+  review_turn_input_tokens?: number;
+  review_threshold_turns?: number;
+  review_threshold_turn_input_tokens?: number;
+  review_triggered_by?: Array<"turns" | "turn_input_tokens">;
+  recommended_action: "new_session" | "fresh_session";
   message: string;
+}
+
+export interface ContextHygieneHint {
+  host_input_tokens?: number;
+  threshold_tokens?: number;
+  recommended_action:
+    | "handoff"
+    | "new_worker_session"
+    | "handoff_and_new_worker_session"
+    | "fresh_session"
+    | "handoff_and_fresh_session";
+  message: string;
+  worker_context?: WorkerContextHygieneHint;
+  review_context?: WorkerContextHygieneHint;
 }
 
 export interface JobBrief extends TurnEvidence {
@@ -511,6 +545,7 @@ export interface AppConfig {
   agyBin?: string;
   runsDir: string;
   bindingsFile: string;
+  guardDir?: string;
   handoffsDir?: string;
   rolesConfigFile?: string;
   maxLogBytes: number;
@@ -527,6 +562,9 @@ export interface AppConfig {
   maxBriefChars?: number;
   executorCharter?: string;
   contextWarnTokens?: number;
+  workerContextWarnTokens?: number;
+  reviewWarnTurns?: number;
+  reviewWarnTurnInputTokens?: number;
   defaultDetail?: BriefDetail;
   waitQuietHb?: boolean;
 }
@@ -548,6 +586,7 @@ export interface GuardCloseoutWindow {
   touched_files: string[];
   used_lines: number;
   max_lines: number;
+  exhausted?: boolean;
   opened_at: string;
 }
 
@@ -561,6 +600,41 @@ export interface GuardCodeReviewGate {
   updated_at: string;
 }
 
+export interface GuardReviewReworkState {
+  review_job_id: string;
+  cwd: string;
+  repo_root?: string;
+  blocking_count: number;
+  updated_at: string;
+}
+
+export interface GuardReadBudgetState {
+  turn_key?: string;
+  calls: number;
+  lines: number;
+  unique_files: string[];
+  updated_at: string;
+}
+
+export interface GuardTurnContextState {
+  turn_key?: string;
+  user_step_index?: number;
+  turn_start_tokens: number;
+  warned_delta?: boolean;
+  updated_at: string;
+}
+
+export interface GuardContextHygieneState {
+  last_warned_host_tokens?: number;
+  last_warned_host_job_id?: string;
+  last_warned_worker_tokens?: Record<string, number>;
+  last_warned_worker_job_id?: Record<string, string>;
+  last_warned_review_turns?: Record<string, number>;
+  last_warned_review_turn_input_tokens?: Record<string, number>;
+  evaluated_job_ids?: string[];
+  updated_at: string;
+}
+
 export interface ConversationGuardState {
   conversation_id: string;
   turn_key?: string;
@@ -569,5 +643,9 @@ export interface ConversationGuardState {
   code_review_gate?: GuardCodeReviewGate;
   session_routing?: SessionRoutingState;
   rate_limit_cooldowns?: Record<string, RateLimitCooldownEntry>;
+  context_hygiene?: GuardContextHygieneState;
+  review_rework_required?: GuardReviewReworkState;
+  read_budget?: GuardReadBudgetState;
+  turn_context_guard?: GuardTurnContextState;
   updated_at: string;
 }

@@ -28,7 +28,21 @@ import {
   type GitFingerprint,
 } from "../git/inspector.js";
 import { activityFields } from "./activity.js";
-import { ContextHygieneTracker, DEFAULT_CONTEXT_WARN_TOKENS, parseContextWarnTokens } from "./context-watermark.js";
+import {
+  ContextHygieneTracker,
+  DEFAULT_CONTEXT_WARN_TOKENS,
+  DEFAULT_REVIEW_WARN_TURNS,
+  DEFAULT_REVIEW_WARN_TURN_INPUT_TOKENS,
+  DEFAULT_WORKER_CONTEXT_WARN_TOKENS,
+  buildReviewTurnContextHint,
+  buildWorkerContextHygieneHint,
+  filterContextHygieneHint,
+  parseContextWarnTokens,
+  parseReviewWarnTurns,
+  parseReviewWarnTurnInputTokens,
+  parseWorkerContextWarnTokens,
+  resolveWorkerContextTokens,
+} from "./context-watermark.js";
 import { isJobHeartbeatAlive, WaitBridge, type WaitRunningContext } from "./wait-bridge.js";
 import { acquireFileLock, adoptFileLock, type FileLock } from "../store/file-lock.js";
 import {
@@ -65,6 +79,7 @@ import type {
   ReviewResult,
   ReviewScope,
   BindingOrigin,
+  GuardContextHygieneState,
   ParsedEvent,
   DriverExitResult,
   FallbackLaunchSpec,
@@ -87,6 +102,7 @@ import type {
   SessionRoutingState,
   TokenUsage,
   TurnUsageUnavailableReason,
+  WorkerContextHygieneHint,
   WorkerDriver,
   WorkerHandle,
   WorkerProcessRef,
@@ -944,7 +960,7 @@ export class JobManager {
     options: JobManagerOptions = {},
   ) {
     this.waitBridge = new WaitBridge(config.waitDir, { quietHb: config.waitQuietHb });
-    this.guardDir = resolveGuardDir(config.bindingsFile);
+    this.guardDir = config.guardDir ? path.resolve(expandHome(config.guardDir)) : resolveGuardDir(config.bindingsFile, {});
     this.guardStore = new GuardStore(this.guardDir);
     this.handoffStore = new HandoffStore(
       config.handoffsDir ?? path.join(path.dirname(config.bindingsFile), "handoffs"),
@@ -1462,6 +1478,7 @@ export class JobManager {
       const existing = this.bindingStore.get(conversationId);
       const sessionId = input.sessionId.trim();
       const sameSession = existing?.session_id === sessionId && existing.worker === driver.name;
+      const keepReviewSlot = Boolean(existing?.review_worker && existing?.review_session_id);
       const turns = this.store.queryRuns({ conversationId, sessionId, worker: driver.name, limit: Infinity });
       const binding: SessionBinding = {
         conversation_id: conversationId,
@@ -1476,11 +1493,16 @@ export class JobManager {
         review_session_id: existing?.review_session_id,
         review_worker: existing?.review_worker,
         latest_review_job_id: existing?.latest_review_job_id,
+        review_turn_count: keepReviewSlot ? existing?.review_turn_count : undefined,
+        last_review_context_tokens: keepReviewSlot ? existing?.last_review_context_tokens : undefined,
+        last_review_turn_input_tokens: keepReviewSlot ? existing?.last_review_turn_input_tokens : undefined,
         active_job_id: null,
         last_session_turn_job_id: undefined,
         last_session_usage: undefined,
         last_session_usage_job_id: undefined,
         adopted_lineage: sameSession ? existing?.adopted_lineage : undefined,
+        last_worker_context_tokens: sameSession ? existing?.last_worker_context_tokens : undefined,
+        last_worker_context_session_id: sameSession ? existing?.last_worker_context_session_id : undefined,
         created_at: existing?.created_at ?? now,
         updated_at: now,
       };
@@ -1497,15 +1519,254 @@ export class JobManager {
     return this.config.defaultDetail ?? "compact";
   }
 
-  private withContextHygiene(brief: JobBrief): JobBrief {
+  private resolveContextHygieneThresholds(): {
+    warnTokens: number;
+    workerWarnTokens: number;
+    reviewWarnTurns: number;
+    reviewWarnTurnInputTokens: number;
+  } {
     const envRaw = process.env.COMMANDCODEX_CONTEXT_WARN_TOKENS;
     const envTokens = envRaw !== undefined ? parseContextWarnTokens(envRaw) : undefined;
     const warnTokens =
       envTokens === 0
         ? 0
         : (this.config.contextWarnTokens ?? envTokens ?? DEFAULT_CONTEXT_WARN_TOKENS);
-    const hint = this.contextHygieneTracker.evaluate(brief, { warnTokens });
-    return hint ? { ...brief, context_hygiene: hint } : brief;
+    const workerEnvRaw = process.env.COMMANDCODEX_WORKER_CONTEXT_WARN_TOKENS;
+    const workerEnvTokens = workerEnvRaw !== undefined ? parseWorkerContextWarnTokens(workerEnvRaw) : undefined;
+    const workerWarnTokens =
+      workerEnvTokens === 0
+        ? 0
+        : (this.config.workerContextWarnTokens ?? workerEnvTokens ?? DEFAULT_WORKER_CONTEXT_WARN_TOKENS);
+    const reviewTurnsEnvRaw = process.env.COMMANDCODEX_REVIEW_WARN_TURNS;
+    const reviewTurnsEnv = reviewTurnsEnvRaw !== undefined ? parseReviewWarnTurns(reviewTurnsEnvRaw) : undefined;
+    const reviewWarnTurns =
+      reviewTurnsEnv === 0
+        ? 0
+        : (this.config.reviewWarnTurns ?? reviewTurnsEnv ?? DEFAULT_REVIEW_WARN_TURNS);
+    const reviewTokensEnvRaw = process.env.COMMANDCODEX_REVIEW_WARN_TURN_INPUT_TOKENS;
+    const reviewTokensEnv = reviewTokensEnvRaw !== undefined
+      ? parseReviewWarnTurnInputTokens(reviewTokensEnvRaw)
+      : undefined;
+    const reviewWarnTurnInputTokens =
+      reviewTokensEnv === 0
+        ? 0
+        : (this.config.reviewWarnTurnInputTokens ?? reviewTokensEnv ?? DEFAULT_REVIEW_WARN_TURN_INPUT_TOKENS);
+    return { warnTokens, workerWarnTokens, reviewWarnTurns, reviewWarnTurnInputTokens };
+  }
+
+  private computeTaskHygieneMetrics(
+    meta: JobMeta | undefined,
+    binding: SessionBinding | undefined,
+  ): { reviewTurnCount?: number; reviewTurnInputTokens?: number; workerContextTokens?: number } {
+    if (!meta) return {};
+    const workerContextTokens =
+      typeof meta.worker_context_tokens === "number" &&
+      Number.isFinite(meta.worker_context_tokens) &&
+      meta.worker_context_tokens > 0
+        ? Math.round(meta.worker_context_tokens)
+        : undefined;
+    if (meta.kind !== "review") return { workerContextTokens };
+    const sameReviewSlot = Boolean(
+      binding &&
+      meta.session_id &&
+      binding.review_worker === meta.worker &&
+      binding.review_session_id === meta.session_id,
+    );
+    const reviewTurnCount =
+      typeof meta.turn_number === "number" && Number.isFinite(meta.turn_number) && meta.turn_number > 0
+        ? Math.round(meta.turn_number)
+        : (sameReviewSlot ? (binding?.review_turn_count ?? 0) + 1 : 1);
+    const turnInput = meta.turn_usage?.input_tokens;
+    const reviewTurnInputTokens =
+      typeof turnInput === "number" && Number.isFinite(turnInput) && turnInput >= 0
+        ? Math.round(turnInput)
+        : undefined;
+    return { reviewTurnCount, reviewTurnInputTokens, workerContextTokens };
+  }
+
+  private filterPersistedContextHygiene(brief: JobBrief): JobBrief {
+    if (brief.context_hygiene === undefined) return brief;
+    const { warnTokens, workerWarnTokens, reviewWarnTurns, reviewWarnTurnInputTokens } =
+      this.resolveContextHygieneThresholds();
+    const filtered = filterContextHygieneHint(brief.context_hygiene, {
+      hostEnabled: warnTokens > 0,
+      workerEnabled: workerWarnTokens > 0,
+      reviewTurnsEnabled: reviewWarnTurns > 0,
+      reviewTurnInputEnabled: reviewWarnTurnInputTokens > 0,
+    });
+    if (filtered !== undefined) return { ...brief, context_hygiene: filtered };
+    const { context_hygiene: _omitted, ...rest } = brief;
+    return rest;
+  }
+
+  private withContextHygiene(
+    brief: JobBrief,
+    currentMeta?: JobMeta,
+    taskMetrics?: { reviewTurnCount?: number; reviewTurnInputTokens?: number; workerContextTokens?: number },
+  ): JobBrief {
+    try {
+      const { warnTokens, workerWarnTokens, reviewWarnTurns, reviewWarnTurnInputTokens } =
+        this.resolveContextHygieneThresholds();
+      if (brief.context_hygiene !== undefined) return this.filterPersistedContextHygiene(brief);
+      if (
+        warnTokens === 0 &&
+        workerWarnTokens === 0 &&
+        reviewWarnTurns === 0 &&
+        reviewWarnTurnInputTokens === 0
+      ) {
+        return brief;
+      }
+      const meta = currentMeta ?? this.store.getMeta(brief.job_id);
+      const binding = meta?.conversation_id ? this.bindingStore.get(meta.conversation_id) : undefined;
+      const metrics = taskMetrics ?? this.computeTaskHygieneMetrics(meta, binding);
+      const hint = this.contextHygieneTracker.evaluate(brief, {
+        warnTokens,
+        workerWarnTokens,
+        reviewWarnTurns,
+        reviewWarnTurnInputTokens,
+        reviewTurnCount: metrics.reviewTurnCount,
+        reviewTurnInputTokens: metrics.reviewTurnInputTokens,
+        workerContextTokens: metrics.workerContextTokens ?? meta?.worker_context_tokens,
+        isolated: meta?.isolated,
+        guardStore: this.guardStore,
+      });
+      return hint ? { ...brief, context_hygiene: hint } : brief;
+    } catch {
+      return brief;
+    }
+  }
+
+  private adoptWorkerContextWarning(
+    binding: SessionBinding | undefined,
+    conversationId: string,
+  ): { worker_context_warning?: WorkerContextHygieneHint; review_context_warning?: WorkerContextHygieneHint } {
+    try {
+      if (!binding) return {};
+      const { workerWarnTokens, reviewWarnTurns, reviewWarnTurnInputTokens } =
+        this.resolveContextHygieneThresholds();
+      let workerWarning: WorkerContextHygieneHint | undefined;
+      let reviewWarning: WorkerContextHygieneHint | undefined;
+      const workerCooldowns: Array<{ key: string; tokens: number }> = [];
+      let reviewTurnsCooldown: { key: string; value: number } | undefined;
+      let reviewTokensCooldown: { key: string; value: number } | undefined;
+
+      if (workerWarnTokens > 0 && binding.session_id) {
+        const tokens = resolveWorkerContextTokens({
+          worker: binding.worker,
+          sessionId: binding.session_id,
+          recordedContextTokens: binding.last_worker_context_tokens,
+        });
+        if (tokens !== undefined) {
+          const warning = buildWorkerContextHygieneHint({
+            worker: binding.worker,
+            sessionId: binding.session_id,
+            contextTokens: tokens,
+            warnTokens: workerWarnTokens,
+            slot: "execute",
+          });
+          if (warning) {
+            workerWarning = warning;
+            workerCooldowns.push({ key: `${binding.worker}:${binding.session_id}`, tokens });
+          }
+        }
+      }
+
+      const reviewWorker = binding.review_worker?.trim();
+      const reviewSessionId = binding.review_session_id?.trim();
+      if (reviewWorker && reviewSessionId) {
+        const directTokens = resolveWorkerContextTokens({
+          worker: reviewWorker,
+          sessionId: reviewSessionId,
+          recordedContextTokens: binding.last_review_context_tokens,
+        });
+        const useDirect = directTokens !== undefined && workerWarnTokens > 0;
+        if (useDirect) {
+          const warning = buildWorkerContextHygieneHint({
+            worker: reviewWorker,
+            sessionId: reviewSessionId,
+            contextTokens: directTokens,
+            warnTokens: workerWarnTokens,
+            slot: "review",
+          });
+          if (warning) {
+            reviewWarning = warning;
+            workerCooldowns.push({ key: `${reviewWorker}:${reviewSessionId}`, tokens: directTokens });
+          }
+        } else {
+          const turns = binding.review_turn_count;
+          const turnInput = binding.last_review_turn_input_tokens;
+          const turnsTriggered =
+            reviewWarnTurns > 0 && typeof turns === "number" && turns >= reviewWarnTurns;
+          const tokensTriggered =
+            reviewWarnTurnInputTokens > 0 && typeof turnInput === "number" && turnInput >= reviewWarnTurnInputTokens;
+          if (turnsTriggered || tokensTriggered) {
+            const warning = buildReviewTurnContextHint({
+              worker: reviewWorker,
+              sessionId: reviewSessionId,
+              reviewTurnCount: turns,
+              reviewTurnInputTokens: turnInput,
+              thresholdTurns: reviewWarnTurns,
+              thresholdTurnInputTokens: reviewWarnTurnInputTokens,
+            });
+            if (warning) {
+              reviewWarning = warning;
+              if (turnsTriggered && typeof turns === "number") {
+                reviewTurnsCooldown = { key: `${reviewWorker}:${reviewSessionId}`, value: turns };
+              }
+              if (tokensTriggered && typeof turnInput === "number") {
+                reviewTokensCooldown = { key: `${reviewWorker}:${reviewSessionId}`, value: turnInput };
+              }
+            }
+          }
+        }
+      }
+
+      if (workerWarning || reviewWarning) {
+        try {
+          this.guardStore.updateContextHygiene(conversationId, (prev) => {
+            const next: GuardContextHygieneState = {
+              ...(prev ?? {}),
+              ...(prev?.last_warned_worker_tokens ? { last_warned_worker_tokens: { ...prev.last_warned_worker_tokens } } : {}),
+              ...(prev?.last_warned_worker_job_id ? { last_warned_worker_job_id: { ...prev.last_warned_worker_job_id } } : {}),
+              ...(prev?.last_warned_review_turns ? { last_warned_review_turns: { ...prev.last_warned_review_turns } } : {}),
+              ...(prev?.last_warned_review_turn_input_tokens
+                ? { last_warned_review_turn_input_tokens: { ...prev.last_warned_review_turn_input_tokens } }
+                : {}),
+              ...(prev?.evaluated_job_ids ? { evaluated_job_ids: [...prev.evaluated_job_ids] } : {}),
+              updated_at: prev?.updated_at ?? new Date().toISOString(),
+            };
+            for (const entry of workerCooldowns) {
+              next.last_warned_worker_tokens = {
+                ...(next.last_warned_worker_tokens ?? {}),
+                [entry.key]: entry.tokens,
+              };
+            }
+            if (reviewTurnsCooldown) {
+              next.last_warned_review_turns = {
+                ...(next.last_warned_review_turns ?? {}),
+                [reviewTurnsCooldown.key]: reviewTurnsCooldown.value,
+              };
+            }
+            if (reviewTokensCooldown) {
+              next.last_warned_review_turn_input_tokens = {
+                ...(next.last_warned_review_turn_input_tokens ?? {}),
+                [reviewTokensCooldown.key]: reviewTokensCooldown.value,
+              };
+            }
+            return { next, result: undefined };
+          });
+        } catch {
+          // Best-effort cooldown persistence.
+        }
+      }
+
+      return {
+        ...(workerWarning ? { worker_context_warning: workerWarning } : {}),
+        ...(reviewWarning ? { review_context_warning: reviewWarning } : {}),
+      };
+    } catch {
+      return {};
+    }
   }
 
   async wait(
@@ -2212,12 +2473,16 @@ export class JobManager {
     if (active) return this.buildRunningBrief(active);
     const summary = meta.status === "running" ? undefined : this.store.getSummary(meta.job_id);
     const base = summary ?? this.briefFromStoredMeta(meta);
-    return { ...base, ...activityFields(meta),
+    const brief: JobBrief = { ...base, ...activityFields(meta),
       warnings: mergeWarnings(base.warnings, meta.warnings),
       takeover_command: meta.session_id ? this.resolveTakeoverCommand(meta.worker, meta.session_id, meta.cwd) : undefined };
+    return meta.status === "running" ? brief : this.filterPersistedContextHygiene(brief);
   }
 
-  private updateLatestJob(active: ActiveJob): void {
+  private updateLatestJob(
+    active: ActiveJob,
+    taskMetrics?: { reviewTurnCount?: number; reviewTurnInputTokens?: number; workerContextTokens?: number },
+  ): void {
     const meta = active.meta;
     if (meta.isolated) return;
     if (!active.launched) return this.clearActiveJob(meta);
@@ -2226,21 +2491,62 @@ export class JobManager {
     const paired = !reviewer && meta.review_session_mode !== "fresh";
     this.bindingStore.update(meta.conversation_id, (binding) => {
       const separatePairedReview = paired && meta.kind === "review" && meta.worker !== binding.worker;
-      return {
+      const setsReviewSlot = Boolean((reviewer || separatePairedReview) && meta.status === "completed" && meta.session_id &&
+        (meta.session_id !== binding.session_id || meta.worker !== binding.worker));
+      const sameReviewSlot = Boolean(
+        meta.kind === "review" && meta.session_id &&
+        binding.review_worker === meta.worker &&
+        binding.review_session_id === meta.session_id,
+      );
+      const reviewMetrics = meta.kind === "review" && meta.status === "completed"
+        ? (taskMetrics ?? this.computeTaskHygieneMetrics(meta, binding))
+        : undefined;
+      const reviewMetricFields = reviewMetrics && meta.session_id && (setsReviewSlot || sameReviewSlot)
+        ? {
+            review_turn_count: sameReviewSlot
+              ? (reviewMetrics.reviewTurnCount ?? (binding.review_turn_count ?? 0) + 1)
+              : (reviewMetrics.reviewTurnCount ?? 1),
+            ...(reviewMetrics.reviewTurnInputTokens !== undefined
+              ? { last_review_turn_input_tokens: reviewMetrics.reviewTurnInputTokens }
+              : sameReviewSlot && binding.last_review_turn_input_tokens !== undefined
+                ? { last_review_turn_input_tokens: binding.last_review_turn_input_tokens }
+                : {}),
+            ...(reviewMetrics.workerContextTokens !== undefined
+              ? { last_review_context_tokens: reviewMetrics.workerContextTokens }
+              : sameReviewSlot && binding.last_review_context_tokens !== undefined
+                ? { last_review_context_tokens: binding.last_review_context_tokens }
+                : {}),
+          }
+        : {};
+      const next: SessionBinding = {
         ...binding, latest_job_id: meta.job_id,
         active_job_id: meta.status === "running" ? meta.job_id : null,
-        ...((reviewer || separatePairedReview) && meta.status === "completed" && meta.session_id &&
-            (meta.session_id !== binding.session_id || meta.worker !== binding.worker) ? {
+        ...(setsReviewSlot && meta.session_id ? {
           review_session_id: meta.session_id, review_worker: meta.worker, latest_review_job_id: meta.job_id,
         } : {}),
+        ...reviewMetricFields,
         ...(paired && binding.worker === meta.worker && binding.session_id === meta.session_id ? {
           last_session_turn_job_id: active.meta.job_id, last_permission_mode: active.meta.permission_mode,
         } : {}),
         ...(paired && active.meta.session_usage && binding.worker === meta.worker && binding.session_id === active.meta.session_id ? {
           last_session_usage: active.meta.session_usage, last_session_usage_job_id: active.meta.job_id,
         } : {}),
+        ...(paired && binding.worker === meta.worker && binding.session_id === meta.session_id &&
+            meta.session_id !== undefined && meta.worker_context_tokens !== undefined ? {
+          last_worker_context_tokens: meta.worker_context_tokens,
+          last_worker_context_session_id: meta.session_id,
+        } : {}),
         updated_at: new Date().toISOString(),
       };
+      if (reviewMetrics && meta.session_id && setsReviewSlot && !sameReviewSlot) {
+        if (reviewMetrics.reviewTurnInputTokens === undefined) {
+          delete next.last_review_turn_input_tokens;
+        }
+        if (reviewMetrics.workerContextTokens === undefined) {
+          delete next.last_review_context_tokens;
+        }
+      }
+      return next;
     });
   }
 
@@ -2593,6 +2899,9 @@ export class JobManager {
       session_id: binding.session_id,
       ...(binding.review_worker ? { review_worker: binding.review_worker } : {}),
       ...(binding.review_session_id ? { review_session_id: binding.review_session_id } : {}),
+      ...(binding.review_turn_count !== undefined ? { review_turn_count: binding.review_turn_count } : {}),
+      ...(binding.last_review_context_tokens !== undefined ? { last_review_context_tokens: binding.last_review_context_tokens } : {}),
+      ...(binding.last_review_turn_input_tokens !== undefined ? { last_review_turn_input_tokens: binding.last_review_turn_input_tokens } : {}),
       recent_jobs: recentJobs,
       ...(latestReview ? { latest_review: latestReview } : {}),
       ...(untransferredLanes.length ? { untransferred_lanes: untransferredLanes } : {}),
@@ -2637,6 +2946,9 @@ export class JobManager {
         ...(binding.review_worker ? { review_worker: binding.review_worker } : {}),
         ...(binding.review_session_id ? { review_session_id: binding.review_session_id } : {}),
         ...(binding.latest_review_job_id ? { latest_review_job_id: binding.latest_review_job_id } : {}),
+        ...(binding.review_turn_count !== undefined ? { review_turn_count: binding.review_turn_count } : {}),
+        ...(binding.last_review_context_tokens !== undefined ? { last_review_context_tokens: binding.last_review_context_tokens } : {}),
+        ...(binding.last_review_turn_input_tokens !== undefined ? { last_review_turn_input_tokens: binding.last_review_turn_input_tokens } : {}),
         max_timeline_sequence: maxTimelineSequence,
         ...(untransferredLanes.length ? { untransferred_lanes: untransferredLanes } : {}),
         packet,
@@ -2650,6 +2962,9 @@ export class JobManager {
         session_id: record.session_id,
         review_worker: record.review_worker ?? null,
         review_session_id: record.review_session_id ?? null,
+        review_turn_count: record.review_turn_count ?? null,
+        last_review_context_tokens: record.last_review_context_tokens ?? null,
+        last_review_turn_input_tokens: record.last_review_turn_input_tokens ?? null,
         untransferred_lanes: untransferredLanes,
         packet: record.packet,
         expires_at: record.expires_at,
@@ -2784,6 +3099,7 @@ export class JobManager {
             effective_roles: buildEffectiveRoles(this.config, sessionRouting),
             packet, ...(packetRefreshed ? { packet_refreshed: true } : {}),
             untransferred_lanes: untransferredLanes,
+            ...this.adoptWorkerContextWarning(targetBinding, conversationId),
           };
         }
         if (!sourceBinding) throw new Error(`Source binding "${fromId}" not found`);
@@ -2900,6 +3216,7 @@ export class JobManager {
           packet,
           ...(packetRefreshed ? { packet_refreshed: true } : {}),
           untransferred_lanes: untransferredLanes,
+          ...this.adoptWorkerContextWarning(transferResult.binding, conversationId),
         };
       });
     } finally {
@@ -3138,14 +3455,47 @@ export class JobManager {
     const sameSession = Boolean(prev && prev.worker === active.meta.worker && prev.session_id === active.meta.session_id);
     const defaultExecuteWorker = resolveRoleRouting("send", "execute", this.config, this.guardStore.getEffectiveSessionRouting(active.meta.conversation_id)).worker ?? this.config.defaultWorker;
     const seedSeparateReviewer = !prev && active.meta.kind === "review" && active.meta.worker !== defaultExecuteWorker;
+    const workerContextTokens =
+      typeof active.meta.worker_context_tokens === "number" &&
+      Number.isFinite(active.meta.worker_context_tokens) &&
+      active.meta.worker_context_tokens > 0
+        ? Math.round(active.meta.worker_context_tokens)
+        : undefined;
+    const reviewWorker = seedSeparateReviewer ? active.meta.worker : prev?.review_worker;
+    const reviewSessionId = seedSeparateReviewer ? active.meta.session_id : prev?.review_session_id;
+    const reviewSlotReady = Boolean(reviewWorker && reviewSessionId);
+    const sameReviewSlot = Boolean(
+      reviewSlotReady && prev &&
+      prev.review_worker === reviewWorker && prev.review_session_id === reviewSessionId,
+    );
+    const reviewMetrics = active.meta.kind === "review"
+      ? this.computeTaskHygieneMetrics(active.meta, prev)
+      : undefined;
     const binding: SessionBinding = {
       conversation_id: active.meta.conversation_id,
       worker: active.meta.worker,
       session_id: active.meta.session_id,
       cwd: active.meta.cwd,
-      review_session_id: seedSeparateReviewer ? active.meta.session_id : prev?.review_session_id,
-      review_worker: seedSeparateReviewer ? active.meta.worker : prev?.review_worker,
+      review_session_id: reviewSessionId,
+      review_worker: reviewWorker,
       latest_review_job_id: seedSeparateReviewer ? active.meta.job_id : prev?.latest_review_job_id,
+      review_turn_count: reviewSlotReady
+        ? (sameReviewSlot
+            ? (active.meta.kind === "review"
+                ? (reviewMetrics?.reviewTurnCount ?? prev?.review_turn_count)
+                : prev?.review_turn_count)
+            : (active.meta.kind === "review" ? (reviewMetrics?.reviewTurnCount ?? 1) : undefined))
+        : undefined,
+      last_review_context_tokens: reviewSlotReady
+        ? (sameReviewSlot
+            ? (reviewMetrics?.workerContextTokens ?? prev?.last_review_context_tokens)
+            : (active.meta.kind === "review" ? reviewMetrics?.workerContextTokens : undefined))
+        : undefined,
+      last_review_turn_input_tokens: reviewSlotReady
+        ? (sameReviewSlot
+            ? (reviewMetrics?.reviewTurnInputTokens ?? prev?.last_review_turn_input_tokens)
+            : (active.meta.kind === "review" ? reviewMetrics?.reviewTurnInputTokens : undefined))
+        : undefined,
       turn_count: active.meta.kind === "review"
         ? (prev?.session_id === active.meta.session_id ? prev.turn_count : 0)
         : (active.resumedSession && prev?.session_id === active.meta.session_id ? prev.turn_count : 1),
@@ -3164,6 +3514,11 @@ export class JobManager {
       last_git_head: fp?.head ?? (active.resumedSession ? prev?.last_git_head : undefined),
       last_git_files: fp?.files ?? (active.resumedSession ? prev?.last_git_files : undefined),
       adopted_lineage: sameSession ? prev?.adopted_lineage : undefined,
+      last_worker_context_tokens: workerContextTokens ??
+        (sameSession ? prev?.last_worker_context_tokens : undefined),
+      last_worker_context_session_id: workerContextTokens !== undefined
+        ? active.meta.session_id
+        : sameSession ? prev?.last_worker_context_session_id : undefined,
       created_at: active.existingCreatedAt ?? (active.resumedSession ? prev?.created_at : undefined) ?? now,
       updated_at: now,
     };
@@ -4339,6 +4694,13 @@ export class JobManager {
       if (snap.usage) {
         this.recordUsage(active, snap.usage, snap.turnUsage);
       }
+      if (
+        snap.contextTokens !== undefined &&
+        Number.isFinite(snap.contextTokens) &&
+        snap.contextTokens > 0
+      ) {
+        active.meta.worker_context_tokens = Math.round(snap.contextTokens);
+      }
 
       const finishedAt = new Date().toISOString();
       if (status === "running") {
@@ -4646,8 +5008,31 @@ export class JobManager {
         status === "completed" &&
         active.meta.conversation_id &&
         active.meta.review_result &&
+        !active.meta.review_result.parse_error &&
         active.meta.review_result.verdict !== "INCOMPLETE"
       ) {
+        const reviewResult = active.meta.review_result;
+        const blockingCount = reviewResult.blocking_count ?? 0;
+        if (reviewResult.verdict === "REQUEST_CHANGES" && blockingCount > 0) {
+          this.guardStore.recordReviewChangesRequested(active.meta.conversation_id, {
+            reviewJobId: active.meta.job_id,
+            cwd: active.meta.cwd,
+            repoRoot: active.before?.root,
+            blockingCount,
+          });
+          resumeHint = [
+            resumeHint,
+            `[Review rework] Blocking findings (${blockingCount}) detected in review ${active.meta.job_id}; delegate the fix (including regression tests) via worker_send to reuse the warm worker session instead of local edits, then re-verify with previous_review_job=${JSON.stringify(active.meta.job_id)}.`,
+          ].filter(Boolean).join("\n");
+        } else if (
+          reviewResult.verdict === "APPROVE" ||
+          (reviewResult.verdict === "REQUEST_CHANGES" && blockingCount === 0)
+        ) {
+          this.guardStore.clearReviewRework(active.meta.conversation_id, {
+            cwd: active.meta.cwd,
+            repoRoot: active.before?.root,
+          });
+        }
         const coversAll = !active.meta.review_paths?.length;
         const gateRes = this.guardStore.clearCodeReviewGate(active.meta.conversation_id, {
           cwd: active.meta.cwd,
@@ -4701,7 +5086,11 @@ export class JobManager {
         hint: withFallbackHint(resumeHint, active.meta),
       };
 
-      brief = this.withContextHygiene(brief);
+      const hygieneMetrics = this.computeTaskHygieneMetrics(
+        active.meta,
+        active.meta.conversation_id ? this.bindingStore.get(active.meta.conversation_id) : undefined,
+      );
+      brief = this.withContextHygiene(brief, active.meta, hygieneMetrics);
       if (artifactErrors.length) brief.error = boundError([active.meta.error, ...artifactErrors].filter(Boolean).join("; "));
       try {
         this.store.writeSummary(active.meta.job_id, brief);
@@ -4711,7 +5100,7 @@ export class JobManager {
         );
       }
       try {
-        this.updateLatestJob(active);
+        this.updateLatestJob(active, hygieneMetrics);
         latestJobUpdated = true;
       } catch (err) {
         console.error("[commandcodex] latest job persistence failed:", err);
@@ -4760,7 +5149,7 @@ export class JobManager {
         try { this.updateLatestJob(active); }
         catch (err) { console.error("[commandcodex] latest job persistence failed:", err); }
       }
-      const terminal = this.withContextHygiene(brief ?? this.briefFromStoredMeta(active.meta));
+      const terminal = this.withContextHygiene(brief ?? this.briefFromStoredMeta(active.meta), active.meta);
       if (!bridgeTerminalWritten) {
         try { this.store.writeMeta(active.meta); } catch {}
         this.waitBridge.writeTerminal(terminal);
@@ -4946,6 +5335,7 @@ export class JobManager {
       delete active.meta.turn_usage_unavailable_reason;
       delete active.meta.usage_delta_since_last_recorded;
       delete active.meta.usage_delta_since_job_id;
+      delete active.meta.worker_context_tokens;
       active.meta.session_id = nextSessionId;
       active.meta.parent_job_id = nextParentJobId;
       active.meta.turn_number = nextTurnNumber;

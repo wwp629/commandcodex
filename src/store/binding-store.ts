@@ -39,6 +39,11 @@ const bindingSchema = z.object({
   last_git_head: z.string().optional(),
   last_git_files: z.array(z.string()).optional(),
   adopted_lineage: z.array(adoptedLineageEntrySchema).max(MAX_ADOPTED_LINEAGE).optional(),
+  last_worker_context_tokens: z.number().int().nonnegative().optional(),
+  last_worker_context_session_id: z.string().trim().min(1).optional(),
+  review_turn_count: z.number().int().nonnegative().optional(),
+  last_review_context_tokens: z.number().int().nonnegative().optional(),
+  last_review_turn_input_tokens: z.number().int().nonnegative().optional(),
   created_at: z.string().datetime(),
   updated_at: z.string().datetime(),
 });
@@ -241,6 +246,11 @@ export class BindingStore {
           max_timeline_sequence: opts.maxTimelineSequence,
           adopted_at: now,
         }),
+        last_worker_context_tokens: source.last_worker_context_tokens,
+        last_worker_context_session_id: source.last_worker_context_session_id,
+        review_turn_count: source.review_turn_count,
+        last_review_context_tokens: source.last_review_context_tokens,
+        last_review_turn_input_tokens: source.last_review_turn_input_tokens,
         created_at: source.created_at,
         updated_at: now,
       });

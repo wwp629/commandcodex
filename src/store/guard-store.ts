@@ -2,12 +2,19 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { expandHome } from "../config.js";
-import type { ConversationGuardState, RateLimitCooldownEntry, SessionRoutingState } from "../types.js";
+import type {
+  ConversationGuardState,
+  GuardContextHygieneState,
+  GuardReviewReworkState,
+  RateLimitCooldownEntry,
+  SessionRoutingState,
+} from "../types.js";
 import { acquireFileLock, withFileLock, type FileLock } from "./file-lock.js";
 
 const SCOPED_LANE_RE = /^(.*)#lane:([a-z0-9][a-z0-9_-]{0,31})$/;
 const SAFE_HOST_KEY_RE = /^[a-zA-Z0-9_-]{1,64}$/;
 const DIRECT_PATCH_TTL_MS = 5 * 60_000;
+const REVIEW_REWORK_TTL_MS = 30 * 60_000;
 const EXEMPT_EXTS = new Set([".md", ".mdx", ".txt", ".rst"]);
 const EXEMPT_PATH_SEGMENTS = [
   "/.gemini/",
@@ -81,6 +88,48 @@ function isInsideDir(targetPath: string, dirPath: string): boolean {
   return targetPath === dirPath || targetPath.startsWith(normDir);
 }
 
+/** Return true when two guard-state workspaces refer to the same repository tree. */
+export function sameGuardWorkspace(
+  aCwd: string,
+  aRoot?: string,
+  bCwd?: string,
+  bRoot?: string,
+): boolean {
+  if (!aCwd?.trim() || !bCwd?.trim()) return false;
+  const canonA = canonicalizeGuardPath(aCwd);
+  const canonARoot = aRoot?.trim() ? canonicalizeGuardPath(aRoot) : undefined;
+  const canonB = canonicalizeGuardPath(bCwd);
+  const canonBRoot = bRoot?.trim() ? canonicalizeGuardPath(bRoot) : undefined;
+  return canonARoot !== undefined && canonBRoot !== undefined
+    ? canonARoot === canonBRoot
+    : canonA === canonB ||
+      (canonBRoot !== undefined &&
+        (isInsideDir(canonA, canonBRoot) || isInsideDir(canonBRoot, canonA))) ||
+      (canonARoot !== undefined &&
+        (isInsideDir(canonB, canonARoot) || isInsideDir(canonARoot, canonB)));
+}
+
+function targetInGuardWorkspace(
+  targetPath: string,
+  workspaceCwd: string,
+  workspaceRoot?: string,
+): boolean {
+  const canonTarget = canonicalizeGuardPath(targetPath);
+  if (workspaceCwd?.trim() && isInsideDir(canonTarget, canonicalizeGuardPath(workspaceCwd))) {
+    return true;
+  }
+  if (workspaceRoot?.trim() && isInsideDir(canonTarget, canonicalizeGuardPath(workspaceRoot))) {
+    return true;
+  }
+  return false;
+}
+
+function isActiveReviewRework(rr: GuardReviewReworkState | undefined, nowMs: number): rr is GuardReviewReworkState {
+  if (!rr || typeof rr !== "object") return false;
+  const updated = Date.parse(rr.updated_at);
+  return Number.isFinite(updated) && nowMs - updated <= REVIEW_REWORK_TTL_MS;
+}
+
 /** Return true for doc, temp, artifact, or agent-internal paths exempt from orchestration guardrails. */
 export function isExemptSourcePath(filePath: string, artifactDir?: string, baseCwd?: string): boolean {
   const canonFile = canonicalizeGuardPath(filePath, baseCwd);
@@ -103,6 +152,27 @@ function readJsonFile<T>(filePath: string): T | undefined {
   }
 }
 
+function readGuardStateStrict(
+  filePath: string,
+  conversationId: string,
+): ConversationGuardState | undefined {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(filePath, "utf8")) as ConversationGuardState;
+    if (
+      !parsed ||
+      typeof parsed !== "object" ||
+      Array.isArray(parsed) ||
+      parsed.conversation_id !== conversationId
+    ) {
+      throw new Error(`Invalid guard state for "${conversationId}"`);
+    }
+    return parsed;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw err;
+  }
+}
+
 function writeJsonAtomic(filePath: string, value: unknown): void {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
   const tmpPath = `${filePath}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
@@ -113,6 +183,40 @@ function writeJsonAtomic(filePath: string, value: unknown): void {
     try { fs.unlinkSync(tmpPath); } catch {}
     throw err;
   }
+}
+
+const MAX_EVALUATED_HYGIENE_JOBS = 64;
+const MAX_HYGIENE_WORKER_KEYS = 16;
+
+function trimContextHygiene(
+  state: GuardContextHygieneState,
+  updatedAt: string,
+): GuardContextHygieneState {
+  const trimmed: GuardContextHygieneState = { ...state, updated_at: updatedAt };
+  if (state.evaluated_job_ids) {
+    trimmed.evaluated_job_ids = [...new Set(state.evaluated_job_ids)].slice(-MAX_EVALUATED_HYGIENE_JOBS);
+  }
+  if (state.last_warned_worker_tokens) {
+    trimmed.last_warned_worker_tokens = Object.fromEntries(
+      Object.entries(state.last_warned_worker_tokens).slice(-MAX_HYGIENE_WORKER_KEYS),
+    );
+  }
+  if (state.last_warned_worker_job_id) {
+    trimmed.last_warned_worker_job_id = Object.fromEntries(
+      Object.entries(state.last_warned_worker_job_id).slice(-MAX_HYGIENE_WORKER_KEYS),
+    );
+  }
+  if (state.last_warned_review_turns) {
+    trimmed.last_warned_review_turns = Object.fromEntries(
+      Object.entries(state.last_warned_review_turns).slice(-MAX_HYGIENE_WORKER_KEYS),
+    );
+  }
+  if (state.last_warned_review_turn_input_tokens) {
+    trimmed.last_warned_review_turn_input_tokens = Object.fromEntries(
+      Object.entries(state.last_warned_review_turn_input_tokens).slice(-MAX_HYGIENE_WORKER_KEYS),
+    );
+  }
+  return trimmed;
 }
 
 /** File-backed per-conversation guardrail state shared between MCP server and AGY hooks. */
@@ -147,8 +251,13 @@ export class GuardStore {
 
   /**
    * Copy transferable guard state from source to target under sorted dual locks.
-   * Keeps session_routing, code_review_gate (clearing stop_reminded_job_id), and active rate_limit_cooldowns;
-   * discards ephemeral turn_key, direct_patch, and closeout_window tickets.
+   * Reads both guard files strictly (only ENOENT is treated as absent; corrupt JSON or
+   * mismatched conversation_id aborts the transfer). When the source exists, preserves the
+   * target's own ephemeral turn_key/read_budget/turn_context_guard/context_hygiene, drops the
+   * target's old direct_patch/closeout_window, and migrates the source's session_routing,
+   * active review_rework_required, code_review_gate (clearing stop_reminded_job_id), and active
+   * rate_limit_cooldowns. When the source is absent but the target still carries direct_patch or
+   * closeout_window, clears those stale authorizations while preserving the target's other fields.
    */
   copyForTransfer(
     fromConversationId: string,
@@ -163,20 +272,43 @@ export class GuardStore {
       for (const lockPath of lockPaths) {
         locks.push(acquireFileLock(lockPath));
       }
-      const rawFrom = readJsonFile<ConversationGuardState>(fromPath);
-      const fromState = rawFrom?.conversation_id === fromConversationId ? rawFrom : undefined;
-      const rawTo = readJsonFile<ConversationGuardState>(toPath);
-      const previousTarget = rawTo?.conversation_id === toConversationId ? rawTo : undefined;
-      if (!fromState) {
-        return { copied: false, previousTarget };
-      }
+      const fromState = readGuardStateStrict(fromPath, fromConversationId);
+      const previousTarget = readGuardStateStrict(toPath, toConversationId);
       const now = new Date(nowMs).toISOString();
+      if (!fromState) {
+        if (!previousTarget || (!previousTarget.direct_patch && !previousTarget.closeout_window)) {
+          return { copied: false, previousTarget };
+        }
+        const { direct_patch: _droppedDp, closeout_window: _droppedCw, ...rest } = previousTarget;
+        const next: ConversationGuardState = {
+          ...structuredClone(rest),
+          conversation_id: toConversationId,
+          updated_at: now,
+        };
+        writeJsonAtomic(toPath, next);
+        return { copied: true, previousTarget };
+      }
       const next: ConversationGuardState = {
         conversation_id: toConversationId,
         updated_at: now,
       };
+      if (previousTarget?.turn_key !== undefined) {
+        next.turn_key = previousTarget.turn_key;
+      }
+      if (previousTarget?.read_budget !== undefined) {
+        next.read_budget = structuredClone(previousTarget.read_budget);
+      }
+      if (previousTarget?.turn_context_guard !== undefined) {
+        next.turn_context_guard = structuredClone(previousTarget.turn_context_guard);
+      }
+      if (previousTarget?.context_hygiene !== undefined) {
+        next.context_hygiene = structuredClone(previousTarget.context_hygiene);
+      }
       if (fromState.session_routing) {
         next.session_routing = structuredClone(fromState.session_routing);
+      }
+      if (isActiveReviewRework(fromState.review_rework_required, nowMs)) {
+        next.review_rework_required = structuredClone(fromState.review_rework_required);
       }
       if (fromState.code_review_gate) {
         const { stop_reminded_job_id: _dropped, ...gate } = fromState.code_review_gate;
@@ -216,6 +348,121 @@ export class GuardStore {
     });
   }
 
+  private collectHostGuardFileEntries(conversationId: string): Array<{
+    filePath: string;
+    conversationId: string;
+    state: ConversationGuardState;
+  }> {
+    const { hostId } = splitScopedConversation(conversationId);
+    const hostKey = encodeConversationKey(hostId);
+    const names = (() => {
+      try {
+        return fs.readdirSync(this.dir);
+      } catch {
+        return [] as string[];
+      }
+    })();
+    const files = new Set<string>([path.join(this.dir, `${hostKey}.json`)]);
+    for (const name of names) {
+      if (name.startsWith(`${hostKey}__lane_`) && name.endsWith(".json")) {
+        files.add(path.join(this.dir, name));
+      }
+    }
+    const entries: Array<{ filePath: string; conversationId: string; state: ConversationGuardState }> = [];
+    for (const filePath of [...files].sort()) {
+      const state = readJsonFile<ConversationGuardState>(filePath);
+      if (!state || typeof state !== "object" || typeof state.conversation_id !== "string") continue;
+      if (state.conversation_id !== hostId && !state.conversation_id.startsWith(`${hostId}#lane:`)) continue;
+      if (this.fileFor(state.conversation_id) !== filePath) continue;
+      entries.push({ filePath, conversationId: state.conversation_id, state });
+    }
+    return entries;
+  }
+
+  private collectHostGuardStates(
+    conversationId: string,
+    extra?: ConversationGuardState,
+  ): ConversationGuardState[] {
+    const states: ConversationGuardState[] = [];
+    if (extra) states.push(extra);
+    for (const entry of this.collectHostGuardFileEntries(conversationId)) states.push(entry.state);
+    return states;
+  }
+
+  private collectReviewReworkSnapshots(
+    conversationId: string,
+    info: { cwd: string; repoRoot?: string },
+    excludeFilePath?: string,
+  ): Array<{ filePath: string; conversationId: string; reviewJobId: string; updatedAt: string }> {
+    const snapshots: Array<{ filePath: string; conversationId: string; reviewJobId: string; updatedAt: string }> = [];
+    for (const entry of this.collectHostGuardFileEntries(conversationId)) {
+      if (excludeFilePath && entry.filePath === excludeFilePath) continue;
+      const rr = entry.state.review_rework_required;
+      if (!rr || typeof rr !== "object") continue;
+      if (!sameGuardWorkspace(rr.cwd, rr.repo_root, info.cwd, info.repoRoot)) continue;
+      snapshots.push({
+        filePath: entry.filePath,
+        conversationId: entry.conversationId,
+        reviewJobId: rr.review_job_id,
+        updatedAt: rr.updated_at,
+      });
+    }
+    return snapshots.sort((a, b) => a.filePath.localeCompare(b.filePath));
+  }
+
+  private clearReviewReworkSnapshots(
+    snapshots: Array<{ filePath: string; conversationId: string; reviewJobId: string; updatedAt: string }>,
+    info: { cwd: string; repoRoot?: string },
+  ): void {
+    for (const snap of snapshots) {
+      withFileLock(`${snap.filePath}.lock`, () => {
+        const current = readJsonFile<ConversationGuardState>(snap.filePath);
+        if (!current || typeof current !== "object" || current.conversation_id !== snap.conversationId) return;
+        const rr = current.review_rework_required;
+        if (
+          !rr ||
+          rr.review_job_id !== snap.reviewJobId ||
+          rr.updated_at !== snap.updatedAt ||
+          !sameGuardWorkspace(rr.cwd, rr.repo_root, info.cwd, info.repoRoot)
+        ) {
+          return;
+        }
+        const next: ConversationGuardState = { ...current, updated_at: new Date().toISOString() };
+        delete next.review_rework_required;
+        writeJsonAtomic(snap.filePath, next);
+      });
+    }
+  }
+
+  private findBlockingRework(
+    states: ConversationGuardState[],
+    targetPath: string,
+    nowMs: number,
+  ): GuardReviewReworkState | undefined {
+    for (const state of states) {
+      const rr = state.review_rework_required;
+      if (!isActiveReviewRework(rr, nowMs)) continue;
+      if (targetInGuardWorkspace(targetPath, rr.cwd, rr.repo_root)) return rr;
+    }
+    return undefined;
+  }
+
+  private findBlockingExhaustedCloseout(
+    states: ConversationGuardState[],
+    targetPath: string,
+    nowMs: number,
+  ): ConversationGuardState["closeout_window"] | undefined {
+    for (const state of states) {
+      const cw = state.closeout_window;
+      if (!cw || cw.exhausted !== true) continue;
+      if (state.code_review_gate?.needs_review !== true) continue;
+      const opened = Date.parse(cw.opened_at);
+      if (!Number.isFinite(opened) || nowMs - opened > REVIEW_REWORK_TTL_MS) continue;
+      if (targetInGuardWorkspace(targetPath, cw.cwd, state.code_review_gate?.repo_root)) return cw;
+    }
+    return undefined;
+  }
+
   grantDirectPatch(
     conversationId: string,
     cwd: string,
@@ -245,6 +492,22 @@ export class GuardStore {
       const now = new Date(nowMs).toISOString();
       const existing = readJsonFile<ConversationGuardState>(filePath);
       const validExisting = existing?.conversation_id === conversationId ? existing : undefined;
+      const workspaceStates = this.collectHostGuardStates(conversationId, validExisting);
+      const blockTargets = [canonCwd, ...canonicalFiles];
+      for (const target of blockTargets) {
+        const blockingRework = this.findBlockingRework(workspaceStates, target, nowMs);
+        if (blockingRework) {
+          throw new Error(
+            `Cannot grant direct_patch while code review "${blockingRework.review_job_id}" has ${blockingRework.blocking_count} blocking finding(s); delegate the fix via worker_send to reuse the warm worker session.`,
+          );
+        }
+        const blockingExhausted = this.findBlockingExhaustedCloseout(workspaceStates, target, nowMs);
+        if (blockingExhausted) {
+          throw new Error(
+            `Post-send closeout window was already exhausted for "${blockingExhausted.send_job_id}"; delegate remaining edits via worker_send instead of requesting direct_patch.`,
+          );
+        }
+      }
       const prevDp = validExisting?.direct_patch;
       const canMerge =
         grantedBy === "worker_session" &&
@@ -270,6 +533,13 @@ export class GuardStore {
           ? Math.max(maxLines, 80)
           : maxLines;
 
+      const existingRework = validExisting?.review_rework_required;
+      const preservedRework =
+        existingRework &&
+        isActiveReviewRework(existingRework, nowMs) &&
+        !sameGuardWorkspace(existingRework.cwd, existingRework.repo_root, canonCwd, undefined)
+          ? existingRework
+          : undefined;
       const next: ConversationGuardState = {
         conversation_id: conversationId,
         ...(validExisting?.turn_key ? { turn_key: validExisting.turn_key } : {}),
@@ -277,6 +547,10 @@ export class GuardStore {
         ...(validExisting?.code_review_gate ? { code_review_gate: validExisting.code_review_gate } : {}),
         ...(validExisting?.session_routing ? { session_routing: validExisting.session_routing } : {}),
         ...(validExisting?.rate_limit_cooldowns ? { rate_limit_cooldowns: validExisting.rate_limit_cooldowns } : {}),
+        ...(validExisting?.context_hygiene ? { context_hygiene: validExisting.context_hygiene } : {}),
+        ...(validExisting?.read_budget ? { read_budget: validExisting.read_budget } : {}),
+        ...(validExisting?.turn_context_guard ? { turn_context_guard: validExisting.turn_context_guard } : {}),
+        ...(preservedRework ? { review_rework_required: preservedRework } : {}),
         direct_patch: {
           turn_key: undefined,
           cwd: canonCwd,
@@ -311,7 +585,7 @@ export class GuardStore {
     if (files.length === 0) return undefined;
 
     const filePath = this.fileFor(conversationId);
-    return withFileLock(`${filePath}.lock`, () => {
+    const updated = withFileLock(`${filePath}.lock`, () => {
       const now = new Date().toISOString();
       const existing = readJsonFile<ConversationGuardState>(filePath);
       const current = existing?.conversation_id === conversationId ? existing : undefined;
@@ -319,13 +593,8 @@ export class GuardStore {
       const prevCanonCwd = prevGate?.cwd ? canonicalizeGuardPath(prevGate.cwd) : undefined;
       const prevCanonRoot = prevGate?.repo_root ? canonicalizeGuardPath(prevGate.repo_root) : undefined;
       const sameWorkspace = Boolean(
-        prevGate?.needs_review && (
-          prevCanonRoot !== undefined && canonRepoRoot !== undefined
-            ? prevCanonRoot === canonRepoRoot
-            : prevCanonCwd === canonCwd ||
-              (canonRepoRoot !== undefined && prevCanonCwd !== undefined && isInsideDir(prevCanonCwd, canonRepoRoot)) ||
-              (prevCanonRoot !== undefined && isInsideDir(canonCwd, prevCanonRoot))
-        ),
+        prevGate?.needs_review &&
+          sameGuardWorkspace(prevGate.cwd, prevGate.repo_root, info.cwd, info.repoRoot),
       );
       const mergedFiles = sameWorkspace && prevGate
         ? [...new Set([...prevGate.changed_source_files, ...files])]
@@ -345,19 +614,29 @@ export class GuardStore {
         }
       }
 
+      const currentRework = current?.review_rework_required;
+      const preserveRework =
+        currentRework &&
+        !sameGuardWorkspace(currentRework.cwd, currentRework.repo_root, canonCwd, canonRepoRoot)
+          ? currentRework
+          : undefined;
       const next: ConversationGuardState = {
         conversation_id: conversationId,
         ...(effectiveTurnKey ? { turn_key: effectiveTurnKey } : {}),
         ...(current?.direct_patch ? { direct_patch: current.direct_patch } : {}),
         ...(current?.session_routing ? { session_routing: current.session_routing } : {}),
         ...(current?.rate_limit_cooldowns ? { rate_limit_cooldowns: current.rate_limit_cooldowns } : {}),
+        ...(current?.context_hygiene ? { context_hygiene: current.context_hygiene } : {}),
+        ...(current?.read_budget ? { read_budget: current.read_budget } : {}),
+        ...(current?.turn_context_guard ? { turn_context_guard: current.turn_context_guard } : {}),
+        ...(preserveRework ? { review_rework_required: preserveRework } : {}),
         closeout_window: {
           send_job_id: info.sendJobId,
           ...(effectiveTurnKey ? { turn_key: effectiveTurnKey } : {}),
           cwd: canonCwd,
           touched_files: [],
           used_lines: 0,
-          max_lines: 30,
+          max_lines: 20,
           opened_at: now,
         },
         code_review_gate: {
@@ -375,6 +654,52 @@ export class GuardStore {
       writeJsonAtomic(filePath, next);
       return next;
     });
+    const snapshots = this.collectReviewReworkSnapshots(conversationId, info, filePath);
+    this.clearReviewReworkSnapshots(snapshots, info);
+    return updated;
+  }
+
+  recordReviewChangesRequested(
+    conversationId: string,
+    info: { reviewJobId: string; cwd: string; repoRoot?: string; blockingCount: number },
+  ): ConversationGuardState {
+    const canonCwd = canonicalizeGuardPath(info.cwd);
+    const canonRepoRoot = info.repoRoot ? canonicalizeGuardPath(info.repoRoot) : undefined;
+    const filePath = this.fileFor(conversationId);
+    return withFileLock(`${filePath}.lock`, () => {
+      const now = new Date().toISOString();
+      const existing = readJsonFile<ConversationGuardState>(filePath);
+      const current = existing?.conversation_id === conversationId ? existing : undefined;
+      const next: ConversationGuardState = {
+        ...(current ?? { conversation_id: conversationId, updated_at: now }),
+        conversation_id: conversationId,
+        updated_at: now,
+      };
+      const cw = next.closeout_window;
+      if (cw && sameGuardWorkspace(cw.cwd, undefined, canonCwd, canonRepoRoot)) {
+        delete next.closeout_window;
+      }
+      next.review_rework_required = {
+        review_job_id: info.reviewJobId,
+        cwd: canonCwd,
+        ...(canonRepoRoot ? { repo_root: canonRepoRoot } : {}),
+        blocking_count: info.blockingCount,
+        updated_at: now,
+      };
+      writeJsonAtomic(filePath, next);
+      return next;
+    });
+  }
+
+  clearReviewRework(
+    conversationId: string,
+    info: { cwd: string; repoRoot?: string },
+  ): ConversationGuardState | undefined {
+    const filePath = this.fileFor(conversationId);
+    const snapshots = this.collectReviewReworkSnapshots(conversationId, info);
+    this.clearReviewReworkSnapshots(snapshots, info);
+    const current = readJsonFile<ConversationGuardState>(filePath);
+    return current?.conversation_id === conversationId ? current : undefined;
   }
 
   clearCodeReviewGate(
@@ -397,18 +722,9 @@ export class GuardStore {
       }
 
       const canonGateCwd = canonicalizeGuardPath(gate.cwd);
-      const canonGateRoot = gate.repo_root ? canonicalizeGuardPath(gate.repo_root) : undefined;
       const canonInfoCwd = canonicalizeGuardPath(info.cwd);
       const canonRepoRoot = info.repoRoot ? canonicalizeGuardPath(info.repoRoot) : undefined;
-      const workspaceMatches =
-        canonGateRoot !== undefined && canonRepoRoot !== undefined
-          ? canonGateRoot === canonRepoRoot
-          : canonGateCwd === canonInfoCwd ||
-            (canonRepoRoot !== undefined &&
-              (isInsideDir(canonGateCwd, canonRepoRoot) || isInsideDir(canonRepoRoot, canonGateCwd))) ||
-            (canonGateRoot !== undefined &&
-              (isInsideDir(canonInfoCwd, canonGateRoot) || isInsideDir(canonGateRoot, canonInfoCwd)));
-      if (!workspaceMatches) {
+      if (!sameGuardWorkspace(gate.cwd, gate.repo_root, info.cwd, info.repoRoot)) {
         return { cleared: false, remaining: gate.changed_source_files, state: current };
       }
 
@@ -484,6 +800,46 @@ export class GuardStore {
       roles: { ...(host.roles ?? {}), ...(direct.roles ?? {}) },
       updated_at: direct.updated_at,
     };
+  }
+
+  updateContextHygiene<T>(
+    conversationId: string,
+    fn: (prev?: GuardContextHygieneState) => { next?: GuardContextHygieneState; result: T },
+  ): T {
+    const { hostId } = splitScopedConversation(conversationId);
+    const filePath = this.fileFor(hostId);
+    return withFileLock(`${filePath}.lock`, () => {
+      const now = new Date().toISOString();
+      let validExisting: ConversationGuardState | undefined;
+      try {
+        const parsed = JSON.parse(fs.readFileSync(filePath, "utf8")) as ConversationGuardState;
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || parsed.conversation_id !== hostId) {
+          throw new Error(`Invalid guard state for "${hostId}"`);
+        }
+        validExisting = parsed;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+      }
+      const outcome = fn(validExisting?.context_hygiene);
+      if (!Object.hasOwn(outcome, "next")) {
+        return outcome.result;
+      }
+      const next: ConversationGuardState = {
+        ...(validExisting ?? { conversation_id: hostId, updated_at: now }),
+        conversation_id: hostId,
+        updated_at: now,
+      };
+      if (outcome.next === undefined) {
+        delete next.context_hygiene;
+      } else {
+        next.context_hygiene = trimContextHygiene(outcome.next, now);
+      }
+      if (next.context_hygiene === undefined && !validExisting) {
+        return outcome.result;
+      }
+      writeJsonAtomic(filePath, next);
+      return outcome.result;
+    });
   }
 
   private cooldownKey(worker: string, model?: string): string {
